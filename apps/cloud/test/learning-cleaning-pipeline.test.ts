@@ -3,7 +3,19 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { auditLogs, learningEpisodes, learningItems, learningRevisions, externalSessions } from '../src/db/schema.js';
+import {
+  auditLogs,
+  externalSessions,
+  hostEvents,
+  learningEpisodes,
+  learningItems,
+  learningRevisions,
+  projects,
+} from '../src/db/schema.js';
+import {
+  isFullAgentsMdDocument,
+  mergeLearningFragmentIntoAgentsMd,
+} from '../src/learning/agentsMdMerge.js';
 import {
   buildPersonalAssistantWirePreamble,
   FUNCTIONAL_ARCHETYPE_BASELINES,
@@ -141,6 +153,73 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     ).not.toBe(
       canonicalProjectRepoKey({ id: 'prj_other', name: 'BrandNewSaaS', repoPath: '/tmp/BrandNewSaaS' }),
     );
+  });
+
+  it('only treats document-scale AGENTS.md payloads as full docs so comment/divider-led fragments merge safely', () => {
+    expect(
+      isFullAgentsMdDocument(
+        '<coding_guidelines>\n# Rules\n\n## 1. Architecture\n- keep\n</coding_guidelines>',
+      ),
+    ).toBe(true);
+    expect(isFullAgentsMdDocument('# Rules\n\n## 1. Architecture\n- keep')).toBe(true);
+    expect(isFullAgentsMdDocument('---\nname: demo\n---\n\n# Demo')).toBe(true);
+    expect(isFullAgentsMdDocument('<!-- learned note -->\n- **Rule**: single')).toBe(false);
+    expect(isFullAgentsMdDocument('---\n- **Rule**: single')).toBe(false);
+    expect(isFullAgentsMdDocument('<coding_guidelines>\n- **Rule**: unclosed')).toBe(false);
+    expect(isFullAgentsMdDocument('# Single Title\n- **Rule**: one heading only')).toBe(false);
+
+    const curated = '<coding_guidelines>\n# Rules\n\n## 1. A\n- **Existing**: keep.\n</coding_guidelines>\n';
+    const fragment = '<!-- learned note -->\n- **New Rule**: merge me.';
+    const merged = mergeLearningFragmentIntoAgentsMd(curated, fragment);
+    expect(merged.changed).toBe(true);
+    expect(merged.content).toContain('- **Existing**: keep.');
+    expect(merged.content).toContain(fragment);
+    expect(merged.content.trim().endsWith('</coding_guidelines>')).toBe(true);
+  });
+
+  it('keeps assistant attempts authoritative and never mines system/tool messages as user corrections', () => {
+    const cleaned = cleanDialogueTurns([
+      {
+        role: 'user',
+        text: '移动端 375px 弹窗排版错位报错了，请修复',
+        sessionId: 's_hist_unit_1',
+        projectName: 'CC-AGENT',
+        timestamp: '2026-12-25T01:00:00Z',
+      },
+      {
+        role: 'system',
+        text: '不对，系统内部报错提示，不应被当成用户纠偏',
+        sessionId: 's_hist_unit_1',
+      },
+      {
+        role: 'tool',
+        text: '不对，tool output failed 报错',
+        sessionId: 's_hist_unit_1',
+        toolError: true,
+      },
+      {
+        role: 'assistant',
+        text: '已定位弹窗样式并在 375px 下补全溢出兜底。',
+        sessionId: 's_hist_unit_1',
+        timestamp: '2026-12-25T01:02:00Z',
+      },
+    ]);
+    expect(cleaned.droppedNoiseCount).toBe(1);
+    const arcs = correlateInteractionArcs(cleaned.turns, { sourceKind: 'cloud_history' });
+    expect(arcs).toHaveLength(1);
+    expect(arcs[0]!.agentAttemptSummary).toContain('已定位弹窗样式');
+    expect(arcs[0]!.agentAttemptSummary).not.toContain('tool output');
+    expect(arcs[0]!.interventions.join(' ')).not.toContain('系统内部报错');
+    expect(arcs[0]!.interventions.join(' ')).not.toContain('tool output');
+
+    const noiseOnly = correlateInteractionArcs(
+      cleanDialogueTurns([
+        { role: 'system', text: '不对，系统报错请修复', sessionId: 's_hist_unit_noise' },
+        { role: 'tool', text: '不对，工具报错 failed', sessionId: 's_hist_unit_noise', toolError: true },
+      ]).turns,
+      { sourceKind: 'cloud_history' },
+    );
+    expect(noiseOnly).toHaveLength(0);
   });
 
   it('Stage 1-3 unit: strips wakeups/logs, redacts secrets, correlates multi-turn arcs + git commits, and promotes cross-project clusters', () => {
@@ -476,6 +555,8 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       permissionLevel?: string;
     }> = [];
     const writtenFiles: Array<{ scope?: string; repoPath?: string; relPath: string; content: string }> = [];
+    let hostEventSeq = 0;
+    let extraEventSeq = 100000;
 
     async function apiJson<T>(
       pathname: string,
@@ -1089,15 +1170,23 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
 
       const batchIds = Array.from({ length: 6 }, (_, i) => `ep_half_${i}`);
       const externalId = 'ep_external';
-      await server.dbHandle.db.insert(learningEpisodes).values(
-        [...batchIds, externalId].map((id) => ({
+      const outsidePendingId = 'ep_outside_pending';
+      await server.dbHandle.db.insert(learningEpisodes).values([
+        ...[...batchIds, externalId].map((id) => ({
           id,
           dedupKey: id,
           signalType: 'user_correction',
           signalWeight: 20,
           userExcerpt: id,
         })),
-      );
+        {
+          id: outsidePendingId,
+          dedupKey: outsidePendingId,
+          signalType: 'user_correction',
+          signalWeight: 1,
+          userExcerpt: outsidePendingId,
+        },
+      ]);
 
       const refineAiRes = await apiJson<{
         triggered: boolean;
@@ -1171,7 +1260,6 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         return res.data.result.structuredContent;
       }
 
-      let seq = 0;
       async function settleDistiller(sessionId: string, action: string) {
         hostWs!.send(
           JSON.stringify(
@@ -1179,7 +1267,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
               hostId,
               taskId: foundationTaskId,
               sessionId,
-              seq: ++seq,
+              seq: ++hostEventSeq,
               eventType: 'status',
               payload: { status: 'idle', turn: 'completed' },
             }),
@@ -1246,7 +1334,10 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         );
       await mark(batchIds.slice(0, 2), 'distilled');
       await mark([batchIds[2]!, batchIds[0]!], 'skipped');
-      await mark([externalId, 'missing-episode'], 'skipped');
+      // A still-pending out-of-batch episode marked by the active session updates the ledger
+      // but must NOT be attributed as triaged or increment this session's mcpWriteCount.
+      const outsideMark = await mark([outsidePendingId, 'missing-episode'], 'skipped');
+      expect(outsideMark.updatedCount).toBe(1);
       const completed = await settleDistiller(half.data.sessionId, 'learning.ai_distill_completed');
       expect(completed).toMatchObject({ explicitlyTriaged: 3, mcpWriteCount: 2, remainingPending: 3 });
       const rows = await server.dbHandle.db
@@ -1258,6 +1349,11 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         'distilled', 'distilled', 'skipped', 'pending', 'pending', 'pending',
       ]);
       expect(rows.slice(3).every((row) => row.distilledAt === null)).toBe(true);
+      const [outsideRow] = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.id, outsidePendingId));
+      expect(outsideRow?.status).toBe('skipped');
 
       const nextSession = await vi.waitFor(async () => {
         const res = await apiJson<{ aiRefinement: { sessionId: string | null } }>('/api/learnings/foundation');
@@ -1275,6 +1371,73 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(stopped.data.config.lastRefineStatus).toBe('completed');
       expect(stopped.data.config.lastRefineNote).toContain(`已处理 0/${recordOnly.episodeCount} 条物料`);
       expect(stopped.data.config.lastRefineNote).toContain(`保留待炼 ${recordOnly.episodeCount} 条`);
+
+      // 6a-fallback. Zero-tool no-op with a viable fallback executor MUST dispatch a new fallback
+      // session instead of only exercising the no-available-candidate failure tail.
+      await server.dbHandle.db
+        .delete(quotaStatesTable)
+        .where(eq(quotaStatesTable.id, 'qs_test_droid_exhausted'));
+      const retryFallback = await apiJson<{
+        triggered: boolean;
+        sessionId?: string;
+        candidateCount: number;
+        executor?: { harness: string; usedFallback: boolean; fallbackSlotIndex?: number | null };
+      }>('/api/learnings/foundation/refine-ai', {
+        method: 'POST',
+        body: { batchSize: 5, maxBatches: 1 },
+      });
+      expect(retryFallback.status).toBe(202);
+      expect(retryFallback.data.triggered).toBe(true);
+      expect(retryFallback.data.candidateCount).toBeGreaterThanOrEqual(1);
+      expect(retryFallback.data.executor?.usedFallback).toBe(true);
+      expect(retryFallback.data.executor?.fallbackSlotIndex).toBe(1);
+      expect(retryFallback.data.executor?.harness).toBe('droid');
+      const retryFirstSession = retryFallback.data.sessionId!;
+      const aiDistillPromptMarker = '[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]';
+      const promptCountBeforeRetry = sentPrompts.filter((p) => p.prompt.includes(aiDistillPromptMarker)).length;
+      const retryNoop = await settleDistiller(retryFirstSession, 'learning.ai_distill_noop_preserved');
+      expect(retryNoop).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 0,
+        retryCount: 1,
+        preservedPending: true,
+      });
+      expect((retryNoop as { nextExecutor?: { harness?: string } }).nextExecutor?.harness).toBe('claude');
+      const retriedSession = await vi.waitFor(
+        async () => {
+          const res = await apiJson<{ aiRefinement: { running: boolean; sessionId: string | null } }>(
+            '/api/learnings/foundation',
+          );
+          expect(res.data.aiRefinement.running).toBe(true);
+          expect(res.data.aiRefinement.sessionId).toBeTruthy();
+          expect(res.data.aiRefinement.sessionId).not.toBe(retryFirstSession);
+          return res.data.aiRefinement.sessionId!;
+        },
+        { timeout: 3000 },
+      );
+      expect(
+        sentPrompts.filter((p) => p.prompt.includes(aiDistillPromptMarker)).length,
+      ).toBe(promptCountBeforeRetry + 1);
+      expect(sentPrompts[sentPrompts.length - 1]?.harness).toBe('claude');
+      await callLearningTool(
+        'consume_learning_episodes',
+        { action: 'mark', episodeIds: [batchIds[3]!], status: 'skipped' },
+        retriedSession,
+      );
+      const retriedCompleted = await settleDistiller(retriedSession, 'learning.ai_distill_completed');
+      expect(retriedCompleted).toMatchObject({ explicitlyTriaged: 1, mcpWriteCount: 1 });
+      await server.dbHandle.db
+        .insert(quotaStatesTable)
+        .values({
+          id: 'qs_test_droid_exhausted',
+          hostId,
+          harness: 'droid',
+          modelKey: 'droid-account',
+          status: 'exhausted',
+          usedPercent: 100,
+          source: 'active_rpc',
+        })
+        .onConflictDoNothing();
 
       // 6a-cron. Cloud-persisted `auto_foundation_default` schedule: toggling autoRefineEnabled provisions it
       //          and manual trigger executes `runScheduledFoundationAutomation` & writes `automation_runs`.
@@ -2024,6 +2187,542 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       failRead = false;
       await read();
       expect(await receipts()).toHaveLength(13);
+    });
+
+    async function callMcpTool<T = Record<string, unknown>>(
+      name: string,
+      args: Record<string, unknown>,
+      sessionId: string,
+      taskId?: string,
+    ): Promise<T> {
+      const res = await apiJson<{ result: { structuredContent: T } }>('/api/mcp/host', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${deviceToken}`,
+          ...(taskId ? { 'x-cc-task-id': taskId } : {}),
+          'x-cc-session-id': sessionId,
+        },
+        body: { jsonrpc: '2.0', id: 70, method: 'tools/call', params: { name, arguments: args } },
+      });
+      expect(res.status).toBe(200);
+      return res.data.result.structuredContent;
+    }
+
+    const foundationCarrierTaskId = () =>
+      `t-foundation-${hostId.replace(/^hst_/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'host'}`;
+
+    async function insertPendingEpisode(id: string, weight = 20) {
+      await server.dbHandle.db.insert(learningEpisodes).values({
+        id,
+        dedupKey: id,
+        signalType: 'user_correction',
+        signalWeight: weight,
+        userExcerpt: id,
+        status: 'pending',
+      });
+    }
+
+    async function settleDistillerSessionAndWait(
+      sessionId: string,
+      taskId: string,
+      expectedAction: string,
+    ) {
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId,
+            sessionId,
+            seq: ++hostEventSeq,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+      return vi.waitFor(
+        async () => {
+          const [audit] = await server.dbHandle.db
+            .select()
+            .from(auditLogs)
+            .where(and(eq(auditLogs.targetId, sessionId), eq(auditLogs.action, expectedAction)))
+            .limit(1);
+          expect(audit).toBeDefined();
+          return audit!.detailJson as Record<string, unknown>;
+        },
+        { timeout: 4000 },
+      );
+    }
+
+    it('merges comment-led AGENTS.md fragments into curated project rules and keeps CLAUDE/GEMINI sync on the merged document', async () => {
+      const [customProj] = await server.dbHandle.db
+        .select()
+        .from(projects)
+        .where(eq(projects.repoPath, '/Users/gordon/githome/custom-existing-repo'))
+        .limit(1);
+      expect(customProj).toBeTruthy();
+
+      const fragment =
+        '<!-- learned note -->\n- **Rule**: merge comment-led fragments instead of replacing AGENTS.md.';
+      const res = await apiJson<{
+        sync?: { writtenToHost: boolean; syncedFiles: string[] };
+      }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: customProj!.id,
+          category: 'project_rule',
+          kind: 'rule',
+          slug: 'comment-led-agents-fragment-merge',
+          title: '注释开头规则片段不得覆盖整份 AGENTS.md',
+          fixSummary: '片段仅合并',
+          targetPath: 'AGENTS.md',
+          contentMarkdown: fragment,
+          apply: true,
+        },
+      });
+      expect(res.status).toBe(201);
+      expect(res.data.sync?.writtenToHost).toBe(true);
+      expect(res.data.sync?.syncedFiles).toEqual(['CLAUDE.md', 'GEMINI.md']);
+
+      const lastWrite = [...writtenFiles]
+        .reverse()
+        .find((w) => w.repoPath === customProj!.repoPath && w.relPath === 'AGENTS.md');
+      expect(lastWrite).toBeTruthy();
+      expect(lastWrite!.content).toContain('# Existing Custom Repo Rules');
+      expect(lastWrite!.content).toContain('Do not overwrite me.');
+      expect(lastWrite!.content).toContain(fragment);
+      expect(lastWrite!.content.length).toBeGreaterThan(fragment.length);
+    });
+
+    it('single-flights overlapping AI distill launches and reconciles an in-flight session after cloud restart', async () => {
+      const marker = '[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]';
+      await insertPendingEpisode('ep_restart_1');
+      await insertPendingEpisode('ep_restart_2');
+
+      const promptsBefore = sentPrompts.filter((p) => p.prompt.includes(marker)).length;
+      const [refA, refB] = await Promise.all([
+        apiJson<{
+          triggered: boolean;
+          reason: string;
+          sessionId?: string;
+          candidateCount: number;
+        }>('/api/learnings/foundation/refine-ai', {
+          method: 'POST',
+          body: { batchSize: 5, maxBatches: 1 },
+        }),
+        apiJson<{
+          triggered: boolean;
+          reason: string;
+          sessionId?: string;
+          candidateCount: number;
+        }>('/api/learnings/foundation/refine-ai', {
+          method: 'POST',
+          body: { batchSize: 5, maxBatches: 1 },
+        }),
+      ]);
+      expect([refA.status, refB.status].sort()).toEqual([200, 202]);
+      const dispatched = [refA.data, refB.data].find((r) => r.triggered);
+      const rejected = [refA.data, refB.data].find((r) => !r.triggered);
+      expect(dispatched).toBeTruthy();
+      expect(dispatched!.reason).toBe('dispatched');
+      expect(dispatched!.sessionId).toBeTruthy();
+      expect(rejected).toMatchObject({
+        triggered: false,
+        reason: 'already_running',
+        sessionId: dispatched!.sessionId,
+      });
+      expect(sentPrompts.filter((p) => p.prompt.includes(marker)).length).toBe(promptsBefore + 1);
+
+      // Simulate a Cloud restart: a fresh service instance has no in-memory active state, but
+      // must reconcile the live learning_distiller session from DB/audit and refuse duplicate dispatch.
+      const restarted = new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: server.hub,
+        sessionService: {
+          onTaskTurnSettled: () => {},
+        } as unknown as ConstructorParameters<typeof LearningAndEvolutionService>[0]['sessionService'],
+      });
+      const restartedStatus = await restarted.getFoundationStatus();
+      expect(restartedStatus.aiRefinement.running).toBe(true);
+      expect(restartedStatus.aiRefinement.sessionId).toBe(dispatched!.sessionId);
+      const duplicateDispatch = await restarted.dispatchAiSemanticDistillation({
+        batchSize: 5,
+        maxBatches: 1,
+      });
+      expect(duplicateDispatch).toMatchObject({
+        triggered: false,
+        reason: 'already_running',
+        sessionId: dispatched!.sessionId,
+      });
+      expect(sentPrompts.filter((p) => p.prompt.includes(marker)).length).toBe(promptsBefore + 1);
+
+      const settled = await settleDistillerSessionAndWait(
+        dispatched!.sessionId!,
+        foundationCarrierTaskId(),
+        'learning.ai_distill_noop_preserved',
+      );
+      expect(settled).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 0 });
+      await vi.waitFor(async () => {
+        const res = await apiJson<{ aiRefinement: { running: boolean } }>('/api/learnings/foundation');
+        expect(res.data.aiRefinement.running).toBe(false);
+      });
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(inArray(learningEpisodes.id, ['ep_restart_1', 'ep_restart_2']));
+    });
+
+    it('credits mcpWriteCount only to trusted Host/MCP calls, not public sourceTaskId/sourceSessionId metadata', async () => {
+      await insertPendingEpisode('ep_trusted_write_1');
+      const dispatchRes = await apiJson<{ triggered: boolean; sessionId?: string }>(
+        '/api/learnings/foundation/refine-ai',
+        { method: 'POST', body: { batchSize: 5, maxBatches: 1 } },
+      );
+      expect(dispatchRes.status).toBe(202);
+      expect(dispatchRes.data.triggered).toBe(true);
+      const sessionId = dispatchRes.data.sessionId!;
+      const carrierTaskId = foundationCarrierTaskId();
+
+      // Public HTTP learning creation may persist source ids as metadata, but cannot forge MCP credit.
+      const publicRes = await apiJson<{
+        item: { sourceTaskId: string | null; sourceSessionId: string | null };
+      }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'global',
+          category: 'defect_guardrail',
+          kind: 'rule',
+          slug: 'public-source-metadata-no-credit',
+          title: '公开来源元数据不计入洗炼写入',
+          fixSummary: '仅可信 MCP 调用计入',
+          contentMarkdown: '# Guard\n- metadata only',
+          sourceTaskId: carrierTaskId,
+          sourceSessionId: sessionId,
+          apply: false,
+        },
+      });
+      expect(publicRes.status).toBe(201);
+      expect(publicRes.data.item.sourceTaskId).toBe(carrierTaskId);
+      expect(publicRes.data.item.sourceSessionId).toBe(sessionId);
+
+      const mcpRecord = await callMcpTool<{ item: { id: string } }>(
+        'record_learning',
+        {
+          scope: 'global',
+          category: 'defect_guardrail',
+          kind: 'rule',
+          slug: 'trusted-mcp-write-credit',
+          title: '可信 MCP 写入计入洗炼进度',
+          fixSummary: '仅 Host/MCP 调用计入',
+          contentMarkdown: '# Guard\n- mcp counted',
+          apply: false,
+        },
+        sessionId!,
+        carrierTaskId,
+      );
+      expect(mcpRecord.item.id).toBeTruthy();
+
+      const completed = await settleDistillerSessionAndWait(
+        sessionId!,
+        carrierTaskId,
+        'learning.ai_distill_completed',
+      );
+      expect(completed).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 1 });
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(eq(learningEpisodes.id, 'ep_trusted_write_1'));
+    });
+
+    it('waits for accepted in-flight same-session writes before settling distillation progress', async () => {
+      const raceService = new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: server.hub,
+        sessionService: {
+          onTaskTurnSettled: () => {},
+        } as unknown as ConstructorParameters<typeof LearningAndEvolutionService>[0]['sessionService'],
+      });
+      const makeState = (sessionId: string, taskId: string, episodeIds: string[]) => ({
+        sessionId,
+        taskId,
+        hostId,
+        projectId: newProjectId,
+        episodeIds,
+        triagedEpisodeIds: new Set<string>(),
+        requestedExecutor: {
+          hostId,
+          harness: 'codex' as const,
+          channelId: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+        },
+        actualExecutor: {
+          hostId,
+          hostName: null,
+          harness: 'codex' as const,
+          channelId: null,
+          channelName: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+          usedFallback: false,
+          fallbackSlotIndex: 0,
+          fallbackReason: null,
+        },
+        excludedKeys: new Set<string>(),
+        retryCount: 0,
+        maxRetries: 0,
+        mcpWriteCount: 0,
+        remainingBatches: 0,
+        batchSize: 5,
+        actor: 'system:ai-distiller',
+        startedAt: new Date().toISOString(),
+        pendingWrites: new Set<Promise<void>>(),
+      });
+
+      // Consume-update returns after settlement started waiting: must still be counted.
+      const epRaceId = 'ep_race_inflight_consume';
+      await insertPendingEpisode(epRaceId);
+      const consumeState = makeState('ses_race_consume', 't-foundation-race-consume', [epRaceId]);
+      (raceService as unknown as { activeAiDistillState: unknown }).activeAiDistillState = consumeState;
+      const consumePromise = raceService.consumeLearningEpisodes({
+        action: 'mark',
+        episodeIds: [epRaceId],
+        status: 'distilled',
+        actor: 'host:race-test',
+        sourceTaskId: 't-foundation-race-consume',
+        sourceSessionId: 'ses_race_consume',
+      });
+      const settleConsumePromise = (
+        raceService as unknown as {
+          handleAiDistillTurnSettled(info: {
+            hostId: string;
+            taskId: string;
+            sessionId: string;
+            sessionRole: string;
+            status: 'idle';
+          }): Promise<void>;
+        }
+      ).handleAiDistillTurnSettled({
+        hostId,
+        taskId: 't-foundation-race-consume',
+        sessionId: 'ses_race_consume',
+        sessionRole: 'learning_distiller',
+        status: 'idle',
+      });
+      await Promise.all([consumePromise, settleConsumePromise]);
+      const [consumeAudit] = await server.dbHandle.db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.targetId, 'ses_race_consume'),
+            eq(auditLogs.action, 'learning.ai_distill_completed'),
+          ),
+        )
+        .limit(1);
+      expect(consumeAudit).toBeDefined();
+      expect(consumeAudit!.detailJson).toMatchObject({
+        explicitlyTriaged: 1,
+        mcpWriteCount: 1,
+        remainingPending: 0,
+      });
+
+      // record_learning returns after settlement started waiting: must still increment mcpWriteCount.
+      const raceCarrierTaskId = foundationCarrierTaskId();
+      const recordState = makeState('ses_race_record', raceCarrierTaskId, []);
+      (raceService as unknown as { activeAiDistillState: unknown }).activeAiDistillState = recordState;
+      const recordPromise = raceService.recordLearning({
+        scope: 'global',
+        category: 'defect_guardrail',
+        kind: 'rule',
+        slug: 'race-inflight-record-credit',
+        title: '在途写入结算竞态不遗漏计数',
+        fixSummary: '结算前有界等待已受理写入',
+        contentMarkdown: '# Race\n- counted',
+        apply: false,
+        actor: 'host:race-test',
+        sourceTaskId: raceCarrierTaskId,
+        sourceSessionId: 'ses_race_record',
+      });
+      const settleRecordPromise = (
+        raceService as unknown as {
+          handleAiDistillTurnSettled(info: {
+            hostId: string;
+            taskId: string;
+            sessionId: string;
+            sessionRole: string;
+            status: 'idle';
+          }): Promise<void>;
+        }
+      ).handleAiDistillTurnSettled({
+        hostId,
+        taskId: raceCarrierTaskId,
+        sessionId: 'ses_race_record',
+        sessionRole: 'learning_distiller',
+        status: 'idle',
+      });
+      await Promise.all([recordPromise, settleRecordPromise]);
+      const [recordAudit] = await server.dbHandle.db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.targetId, 'ses_race_record'),
+            eq(auditLogs.action, 'learning.ai_distill_completed'),
+          ),
+        )
+        .limit(1);
+      expect(recordAudit).toBeDefined();
+      expect(recordAudit!.detailJson).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 1,
+      });
+    });
+
+    it('replays historical assistant attempts, separates role mapping, and preserves attempts on arc re-import', async () => {
+      const histSessionId = `sess_hist_${Date.now()}`;
+      const histUserText =
+        '不对，移动端 375px 弹窗排版错位报错了，请修复导出弹窗样式并补全兜底';
+      const histAssistantText = '已重构导出弹窗样式，并为 375px 窄屏补充了溢出兜底与对比度修复。';
+      const baseMs = Date.now() - 60_000;
+      const histUserTs = new Date(baseMs).toISOString();
+      await server.dbHandle.db.insert(hostEvents).values([
+        {
+          id: `hev_hist_u_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'user', text: histUserText },
+          createdAt: new Date(baseMs),
+        },
+        {
+          id: `hev_hist_sys_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'system', text: '不对，系统内部报错，绝不应作为用户纠偏' },
+          createdAt: new Date(baseMs + 1000),
+        },
+        {
+          id: `hev_hist_tool_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'tool', text: '不对，tool output 报错 failed' },
+          createdAt: new Date(baseMs + 2000),
+        },
+        {
+          id: `hev_hist_a_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'assistant', delta: true, text: histAssistantText.slice(0, 12) },
+          createdAt: new Date(baseMs + 3000),
+        },
+        {
+          id: `hev_hist_a2_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'assistant', delta: true, text: histAssistantText.slice(12) },
+          createdAt: new Date(baseMs + 3500),
+        },
+      ]);
+
+      const runRes = await apiJson('/api/learnings/pipeline/run', {
+        method: 'POST',
+        body: { includeExternalTranscripts: false, triggerAiDistill: false },
+      });
+      expect(runRes.status).toBe(200);
+
+      const histRows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        );
+      expect(histRows.length).toBeGreaterThanOrEqual(1);
+      const histEp = histRows[0]!;
+      const histArc = histEp.arcJson as Record<string, unknown>;
+      expect(String(histArc.agentAttemptSummary ?? '')).toContain('已重构导出弹窗样式');
+      expect(String(histArc.agentAttemptSummary ?? '')).not.toContain('tool output');
+      expect(histEp.userExcerpt).not.toContain('系统内部报错');
+      expect(histEp.userExcerpt).not.toContain('tool output');
+      expect(
+        (Array.isArray(histArc.interventions) ? histArc.interventions : []).join(' '),
+      ).not.toContain('系统内部报错');
+      expect(
+        (Array.isArray(histArc.interventions) ? histArc.interventions : []).join(' '),
+      ).not.toContain('tool output');
+      const cloudHistoryRows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.sourceKind, 'cloud_history'));
+      expect(
+        cloudHistoryRows.some(
+          (row) =>
+            row.userExcerpt.includes('系统内部报错') || row.userExcerpt.includes('tool output'),
+        ),
+      ).toBe(false);
+
+      // Re-importing the same arc without an assistant reply must not blank the stored attempt summary.
+      const reimport = await apiJson<{ persistedEpisodes: number }>(
+        '/api/learnings/pipeline/ingest-corpus',
+        {
+          method: 'POST',
+          body: {
+            sourceKind: 'cloud_history',
+            projectId: newProjectId,
+            projectName: 'MyBrandNewSaaS',
+            syncGlobalSkills: false,
+            turns: [
+              {
+                role: 'user',
+                text: histUserText,
+                sessionId: histSessionId,
+                timestamp: histUserTs,
+              },
+            ],
+          },
+        },
+      );
+      expect(reimport.status).toBe(200);
+      const [histEpAfter] = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        )
+        .limit(1);
+      expect(histEpAfter).toBeTruthy();
+      expect(
+        String((histEpAfter!.arcJson as Record<string, unknown>).agentAttemptSummary ?? ''),
+      ).toContain('已重构导出弹窗样式');
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        );
     });
   });
 });

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -392,6 +393,151 @@ func TestManagerApprovalHasOneWinner(t *testing.T) {
 				t.Fatalf("unexpected remote receipt count: %d", remoteEvents)
 			}
 		})
+	}
+}
+
+func TestManagerResolveApprovalOwnsDeliveryUnderLockAndRejectsConflicts(t *testing.T) {
+	var cbMu sync.Mutex
+	var captured SessionCallbacks
+	emitted := make(chan string, 4)
+	mgr := NewManager(nil, func(_ string, _ string, evType protocol.UnifiedEventType, payload any) {
+		if evType != protocol.UnifiedEventTypeApprovalRequest {
+			return
+		}
+		if m, ok := payload.(map[string]any); ok {
+			if id, _ := m["rpcRequestId"].(string); id != "" {
+				select {
+				case emitted <- id:
+				default:
+				}
+			}
+		}
+	}, nil)
+	mgr.Register(&fakeACPAdapter{
+		kind:   protocol.HarnessKindCodex,
+		closed: &atomic.Bool{},
+		onCB: func(cb SessionCallbacks) {
+			cbMu.Lock()
+			captured = cb
+			cbMu.Unlock()
+		},
+	})
+
+	const sessionID = "ses_approval_lock"
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID:    sessionID,
+		TaskID:       "task_approval_lock",
+		Harness:      protocol.HarnessKindCodex,
+		WorktreePath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer mgr.CloseAll()
+	cbMu.Lock()
+	cb := captured
+	cbMu.Unlock()
+
+	waitApproval := func(id string) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case got := <-emitted:
+				if got == id {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for approval request %s", id)
+			}
+		}
+	}
+
+	req1 := make(chan ApprovalResolution, 1)
+	req1Err := make(chan error, 1)
+	go func() {
+		res, err := cb.RequestApproval(context.Background(), ApprovalRequest{RPCRequestID: "rpc_approval_1"})
+		if err != nil {
+			req1Err <- err
+			return
+		}
+		req1 <- res
+	}()
+	waitApproval("rpc_approval_1")
+
+	if err := mgr.ResolveApproval(protocol.ApprovalDecisionCommand{
+		SessionID:    sessionID,
+		RpcRequestId: "rpc_approval_1",
+		Decision:     protocol.ApprovalDecisionKindAllowOnce,
+		Note:         "approve once",
+	}); err != nil {
+		t.Fatalf("first ResolveApproval should succeed: %v", err)
+	}
+	select {
+	case res := <-req1:
+		if res.Decision != protocol.ApprovalDecisionKindAllowOnce || res.Note != "approve once" {
+			t.Fatalf("unexpected resolution: %+v", res)
+		}
+	case err := <-req1Err:
+		t.Fatalf("RequestApproval returned error: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first approval resolution")
+	}
+
+	// A second decision for the already-delivered request must return an explicit conflict.
+	err := mgr.ResolveApproval(protocol.ApprovalDecisionCommand{
+		SessionID:    sessionID,
+		RpcRequestId: "rpc_approval_1",
+		Decision:     protocol.ApprovalDecisionKindDeny,
+	})
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+		t.Fatalf("expected approval conflict error, got %v", err)
+	}
+
+	// Session close competing with a pending approval must reject later decisions, never nil.
+	req2 := make(chan ApprovalResolution, 1)
+	go func() {
+		res, _ := cb.RequestApproval(context.Background(), ApprovalRequest{RPCRequestID: "rpc_approval_2"})
+		req2 <- res
+	}()
+	waitApproval("rpc_approval_2")
+	mgr.CloseSession(sessionID)
+	select {
+	case res := <-req2:
+		if res.Note != "session closed" {
+			t.Fatalf("expected session closed deny, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for closed approval deny")
+	}
+	if err := mgr.ResolveApproval(protocol.ApprovalDecisionCommand{
+		SessionID:    sessionID,
+		RpcRequestId: "rpc_approval_2",
+		Decision:     protocol.ApprovalDecisionKindAllowOnce,
+	}); err == nil {
+		t.Fatal("expected conflict/not-active error after session close")
+	}
+}
+
+func TestManagerResolveApprovalRejectsFullPendingChannel(t *testing.T) {
+	mgr := NewManager(nil, nil, nil)
+	pa := &pendingApproval{ch: make(chan ApprovalResolution, 1)}
+	pa.ch <- ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "resolved remotely"}
+	as := &activeSession{
+		id:        "ses_full_channel",
+		approvals: map[string]*pendingApproval{"rpc_full": pa},
+	}
+	mgr.sessions[as.id] = as
+
+	err := mgr.ResolveApproval(protocol.ApprovalDecisionCommand{
+		SessionID:    as.id,
+		RpcRequestId: "rpc_full",
+		Decision:     protocol.ApprovalDecisionKindAllowOnce,
+	})
+	if err == nil {
+		t.Fatal("expected conflict when approval channel is already full")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "conflict") {
+		t.Fatalf("expected explicit conflict error, got %v", err)
 	}
 }
 

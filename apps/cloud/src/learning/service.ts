@@ -18,6 +18,7 @@ import type { AppDb } from '../db/index.js';
 import { extractSessionContextPercent } from '../goals/types.js';
 import {
   approvals,
+  auditLogs,
   automationRuns,
   automations,
   executorSwitches,
@@ -940,6 +941,51 @@ export interface ResidentEvolutionStatus {
   aiDistillation: AiDistillationStatus;
 }
 
+interface ActiveAiDistillState {
+  batchId?: string;
+  starting?: boolean;
+  sessionId: string;
+  taskId: string;
+  hostId: string;
+  projectId: string;
+  episodeIds: string[];
+  triagedEpisodeIds: Set<string>;
+  requestedExecutor: DistillationExecutorSpec;
+  actualExecutor: ResolvedDistillationExecutor;
+  excludedKeys: Set<string>;
+  retryCount: number;
+  maxRetries: number;
+  mcpWriteCount: number;
+  remainingBatches: number;
+  batchSize: number;
+  actor: string;
+  startedAt: string;
+  pendingWrites: Set<Promise<void>>;
+}
+
+interface AiSemanticDistillationOptions {
+  projectId?: string | null;
+  executorOverride?: DistillationExecutorSpec | null;
+  batchSize?: number;
+  maxBatches?: number;
+  excludedKeys?: Set<string>;
+  retryCount?: number;
+  actor?: string;
+  ip?: string;
+  userAgent?: string;
+}
+
+interface ConsumeLearningEpisodesOptions {
+  action: 'list' | 'mark';
+  episodeIds?: string[];
+  status?: 'distilled' | 'skipped';
+  learningItemIds?: string[];
+  limit?: number;
+  actor: string;
+  sourceTaskId?: string | null;
+  sourceSessionId?: string | null;
+}
+
 export interface RecordLearningInput {
   scope?: LearningScope;
   category?: LearningCategory;
@@ -998,6 +1044,98 @@ function summarizeRawEvent(payload: unknown): string {
   else if (typeof p.error === 'string' && p.error.trim()) parts.push(p.error.trim());
   else if (typeof p.text === 'string' && p.text.trim()) parts.push(p.text.trim());
   return parts.join(' — ').replace(/\s+/g, ' ').slice(0, 200);
+}
+
+function mapHostEventMessageRole(rawRole: unknown): RawDialogueTurn['role'] {
+  const role = typeof rawRole === 'string' ? rawRole.trim().toLowerCase() : '';
+  if (!role || role === 'user' || role === 'human') return 'user';
+  if (role === 'assistant' || role === 'model') return 'assistant';
+  if (role === 'tool' || role === 'function' || role === 'tool_result') return 'tool';
+  if (role === 'system' || role === 'developer') return 'system';
+  if (role === 'reasoning' || role === 'thinking') return 'reasoning';
+  // Unknown non-empty roles are never human feedback and must not be mined as corrections.
+  return 'system';
+}
+
+function parseRecoveredResolvedExecutor(raw: unknown): ResolvedDistillationExecutor | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const harnessRaw = typeof obj.harness === 'string' ? obj.harness.trim().toLowerCase() : '';
+  if (!(HARNESS_KINDS as readonly string[]).includes(harnessRaw)) return null;
+  if (typeof obj.model !== 'string' || !obj.model.trim()) return null;
+  return {
+    hostId: typeof obj.hostId === 'string' ? obj.hostId : null,
+    hostName: typeof obj.hostName === 'string' ? obj.hostName : null,
+    harness: harnessRaw as HarnessKind,
+    channelId: typeof obj.channelId === 'string' ? obj.channelId : null,
+    channelName: typeof obj.channelName === 'string' ? obj.channelName : null,
+    model: obj.model,
+    effort: typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort : 'high',
+    usedFallback: Boolean(obj.usedFallback),
+    fallbackSlotIndex: typeof obj.fallbackSlotIndex === 'number' ? obj.fallbackSlotIndex : null,
+    fallbackReason: typeof obj.fallbackReason === 'string' ? obj.fallbackReason : null,
+  };
+}
+
+function parseRecoveredRequestedExecutor(raw: unknown): DistillationExecutorSpec | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const harnessRaw = typeof obj.harness === 'string' ? obj.harness.trim().toLowerCase() : '';
+  if (!(HARNESS_KINDS as readonly string[]).includes(harnessRaw)) return null;
+  if (typeof obj.model !== 'string' || !obj.model.trim()) return null;
+  return {
+    hostId: typeof obj.hostId === 'string' ? obj.hostId : null,
+    harness: harnessRaw as HarnessKind,
+    channelId: typeof obj.channelId === 'string' ? obj.channelId : null,
+    model: obj.model,
+    effort: typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort : 'high',
+  };
+}
+
+function mergeCorrelatedArcJson(
+  existingRaw: unknown,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const prev =
+    existingRaw && typeof existingRaw === 'object'
+      ? (existingRaw as Record<string, unknown>)
+      : {};
+  const pickString = (key: string): string => {
+    const next = typeof incoming[key] === 'string' ? (incoming[key] as string).trim() : '';
+    if (next) return incoming[key] as string;
+    const old = typeof prev[key] === 'string' ? (prev[key] as string).trim() : '';
+    return old ? (prev[key] as string) : '';
+  };
+  const pickArray = (key: string): unknown[] => {
+    const next = Array.isArray(incoming[key]) ? (incoming[key] as unknown[]) : [];
+    const old = Array.isArray(prev[key]) ? (prev[key] as unknown[]) : [];
+    return next.length > 0 ? next : old;
+  };
+  const touchedFiles = Array.from(
+    new Set([
+      ...(Array.isArray(prev.touchedFiles) ? (prev.touchedFiles as unknown[]) : []),
+      ...(Array.isArray(incoming.touchedFiles) ? (incoming.touchedFiles as unknown[]) : []),
+    ].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)),
+  ).slice(0, 20);
+  const projectName =
+    typeof incoming.projectName === 'string' && incoming.projectName.trim()
+      ? incoming.projectName
+      : typeof prev.projectName === 'string'
+        ? prev.projectName
+        : (incoming.projectName ?? prev.projectName ?? null);
+  return sanitizePgValue({
+    ...prev,
+    ...incoming,
+    initialGoal: pickString('initialGoal'),
+    agentAttemptSummary: pickString('agentAttemptSummary'),
+    resolutionSummary: pickString('resolutionSummary'),
+    interventions: pickArray('interventions'),
+    secondaryClusters: pickArray('secondaryClusters'),
+    correlatedCommits: pickArray('correlatedCommits'),
+    touchedFiles,
+    hadSecret: Boolean(incoming.hadSecret) || Boolean(prev.hadSecret),
+    projectName,
+  }) as Record<string, unknown>;
 }
 
 function mergeEvidenceLists(
@@ -1067,26 +1205,7 @@ export class LearningAndEvolutionService {
     return result;
   }
 
-  private activeAiDistillState: {
-    batchId: string;
-    starting: boolean;
-    sessionId: string;
-    taskId: string;
-    hostId: string;
-    projectId: string;
-    episodeIds: string[];
-    triagedEpisodeIds: Set<string>;
-    requestedExecutor: DistillationExecutorSpec;
-    actualExecutor: ResolvedDistillationExecutor;
-    excludedKeys: Set<string>;
-    retryCount: number;
-    maxRetries: number;
-    mcpWriteCount: number;
-    remainingBatches: number;
-    batchSize: number;
-    actor: string;
-    startedAt: string;
-  } | null = null;
+  private activeAiDistillState: ActiveAiDistillState | null = null;
   private lastAiDistillMeta: {
     lastRunAt: string | null;
     lastStatus: 'idle' | 'running' | 'completed' | 'failed' | null;
@@ -1831,8 +1950,182 @@ export class LearningAndEvolutionService {
       .catch(() => {});
   }
 
-  private async reconcileActiveAiDistillLiveness(): Promise<void> {
-    const state = this.activeAiDistillState;
+  private isTerminalDistillSession(status: string, endedAt: unknown): boolean {
+    return (
+      endedAt != null ||
+      ['idle', 'released', 'completed', 'failed', 'interrupted'].includes(status)
+    );
+  }
+
+  private async recoverActiveAiDistillStateFromDb(): Promise<{
+    state: ActiveAiDistillState;
+    stale: boolean;
+  } | null> {
+    if (this.activeAiDistillState) return null;
+    const recentSessions = await this.db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.role, 'learning_distiller'))
+      .orderBy(desc(sessions.startedAt))
+      .limit(5);
+    const liveSession = recentSessions.find(
+      (s) => !this.isTerminalDistillSession(s.status, s.endedAt),
+    );
+    if (!liveSession) return null;
+
+    const startedAtMs =
+      liveSession.startedAt instanceof Date
+        ? liveSession.startedAt.getTime()
+        : Date.parse(String(liveSession.startedAt));
+    const stale = Number.isFinite(startedAtMs) && Date.now() - startedAtMs > 12 * 60_000;
+
+    const [dispatchAudit] = await this.db
+      .select()
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.action, 'learning.ai_distill_dispatched'),
+          eq(auditLogs.targetId, liveSession.id),
+        ),
+      )
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(1);
+    const detail =
+      dispatchAudit?.detailJson && typeof dispatchAudit.detailJson === 'object'
+        ? (dispatchAudit.detailJson as Record<string, unknown>)
+        : {};
+
+    const batchSize =
+      typeof detail.batchSize === 'number' && Number.isFinite(detail.batchSize)
+        ? Math.min(40, Math.max(5, Math.round(detail.batchSize)))
+        : 30;
+    let episodeIds = Array.isArray(detail.episodeIds)
+      ? detail.episodeIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : [];
+    if (episodeIds.length === 0) {
+      const fallbackBatch = await this.db
+        .select({ id: learningEpisodes.id })
+        .from(learningEpisodes)
+        .where(and(eq(learningEpisodes.status, 'pending'), gte(learningEpisodes.signalWeight, 2)))
+        .orderBy(
+          desc(learningEpisodes.signalWeight),
+          desc(learningEpisodes.iterationDepth),
+          desc(learningEpisodes.createdAt),
+        )
+        .limit(batchSize);
+      episodeIds = fallbackBatch.map((b) => b.id);
+    }
+
+    const triagedEpisodeIds = new Set<string>();
+    if (episodeIds.length > 0) {
+      const episodeRows = await this.db
+        .select({ id: learningEpisodes.id, status: learningEpisodes.status })
+        .from(learningEpisodes)
+        .where(inArray(learningEpisodes.id, episodeIds));
+      for (const ep of episodeRows) {
+        if (ep.status !== 'pending') triagedEpisodeIds.add(ep.id);
+      }
+    }
+
+    const [taskRow] = await this.db
+      .select({ projectId: tasks.projectId })
+      .from(tasks)
+      .where(eq(tasks.id, liveSession.taskId))
+      .limit(1);
+
+    const sessionHarness = (HARNESS_KINDS as readonly string[]).includes(liveSession.harness)
+      ? (liveSession.harness as HarnessKind)
+      : 'codex';
+    const fallbackExec: ResolvedDistillationExecutor = {
+      hostId: liveSession.hostId,
+      hostName: null,
+      harness: sessionHarness,
+      channelId: liveSession.channelId ?? null,
+      channelName: null,
+      model: liveSession.model || 'gpt-5.4',
+      effort: liveSession.effort || 'high',
+      usedFallback: false,
+      fallbackSlotIndex: 0,
+      fallbackReason: null,
+    };
+    const actualExecutor =
+      parseRecoveredResolvedExecutor(detail.actualExecutor) ?? fallbackExec;
+    const requestedExecutor =
+      parseRecoveredRequestedExecutor(detail.requestedExecutor) ?? {
+        hostId: actualExecutor.hostId ?? liveSession.hostId,
+        harness: actualExecutor.harness,
+        channelId: actualExecutor.channelId,
+        model: actualExecutor.model,
+        effort: actualExecutor.effort,
+      };
+    const maxBatches =
+      typeof detail.maxBatches === 'number' && Number.isFinite(detail.maxBatches)
+        ? Math.min(3, Math.max(1, Math.round(detail.maxBatches)))
+        : 1;
+    const remainingBatches =
+      typeof detail.remainingBatches === 'number' && Number.isFinite(detail.remainingBatches)
+        ? Math.max(0, Math.round(detail.remainingBatches))
+        : Math.max(0, maxBatches - 1);
+
+    const state: ActiveAiDistillState = {
+      batchId:
+        typeof detail.batchId === 'string' && detail.batchId.trim()
+          ? detail.batchId
+          : liveSession.id,
+      starting: false,
+      sessionId: liveSession.id,
+      taskId: liveSession.taskId,
+      hostId: actualExecutor.hostId || liveSession.hostId,
+      projectId:
+        typeof detail.projectId === 'string' && detail.projectId.trim()
+          ? detail.projectId
+          : (taskRow?.projectId ?? `proj_chat_${liveSession.hostId}`),
+      episodeIds,
+      triagedEpisodeIds,
+      requestedExecutor,
+      actualExecutor,
+      excludedKeys: new Set<string>(),
+      retryCount: typeof detail.retryCount === 'number' ? Math.max(0, detail.retryCount) : 0,
+      maxRetries:
+        typeof detail.maxRetries === 'number' && detail.maxRetries > 0 ? detail.maxRetries : 3,
+      mcpWriteCount: triagedEpisodeIds.size > 0 ? 1 : 0,
+      remainingBatches,
+      batchSize,
+      actor:
+        typeof detail.actor === 'string' && detail.actor.trim()
+          ? detail.actor
+          : 'system:ai-distiller',
+      startedAt: Number.isFinite(startedAtMs)
+        ? new Date(startedAtMs).toISOString()
+        : new Date().toISOString(),
+      pendingWrites: new Set<Promise<void>>(),
+    };
+    return { state, stale };
+  }
+
+  private async reconcileActiveAiDistillLiveness(opts?: {
+    insideLock?: boolean;
+  }): Promise<void> {
+    if (!this.activeAiDistillState) {
+      const recovered = await this.recoverActiveAiDistillStateFromDb().catch(() => null);
+      if (!recovered) return;
+      this.activeAiDistillState = recovered.state;
+      if (recovered.stale) {
+        // Mark an orphaned stale in-flight session terminal before settling it, otherwise
+        // fallback dispatch would immediately rediscover the same session as active.
+        await this.db
+          .update(sessions)
+          .set({ status: 'failed', endedAt: new Date() })
+          .where(
+            and(
+              eq(sessions.id, recovered.state.sessionId),
+              isNull(sessions.endedAt),
+            ),
+          )
+          .catch(() => {});
+      }
+    }
+    let state = this.activeAiDistillState;
     if (!state || state.starting) return;
 
     const [ses] = await this.db
@@ -1840,26 +2133,68 @@ export class LearningAndEvolutionService {
       .from(sessions)
       .where(eq(sessions.id, state.sessionId))
       .limit(1);
+    state = this.activeAiDistillState;
+    if (!state || state.starting) return;
+
     const ageMs = Date.now() - Date.parse(state.startedAt);
     const isStaleTimeout = Number.isFinite(ageMs) && ageMs > 12 * 60_000;
-    const isTerminalInDb =
-      !ses ||
-      ses.endedAt != null ||
-      ['idle', 'released', 'completed', 'failed', 'interrupted'].includes(ses.status);
+    const isTerminalInDb = !ses || this.isTerminalDistillSession(ses.status, ses.endedAt);
 
     if (!isTerminalInDb && !isStaleTimeout) return;
+    if (!isTerminalInDb) {
+      await this.db
+        .update(sessions)
+        .set({ status: 'failed', endedAt: new Date() })
+        .where(and(eq(sessions.id, state.sessionId), isNull(sessions.endedAt)))
+        .catch(() => {});
+    }
 
     const settledStatus: 'idle' | 'failed' =
       ses && (ses.status === 'idle' || ses.status === 'released' || ses.status === 'completed')
         ? 'idle'
         : 'failed';
-    await this.handleAiDistillTurnSettled({
+    const settleInfo = {
       hostId: state.hostId,
       taskId: state.taskId,
       sessionId: state.sessionId,
       sessionRole: 'learning_distiller',
       status: settledStatus,
+    };
+    if (opts?.insideLock) {
+      await this.settleDistillationBatch(settleInfo);
+    } else {
+      await this.handleAiDistillTurnSettled(settleInfo);
+    }
+  }
+
+  private beginDistillWrite(state: ActiveAiDistillState): () => void {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    state.pendingWrites.add(gate);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      state.pendingWrites.delete(gate);
+      release();
+    };
+  }
+
+  private async waitForDistillWrites(
+    state: ActiveAiDistillState,
+    timeoutMs = 2_500,
+  ): Promise<void> {
+    if (!state.pendingWrites || state.pendingWrites.size === 0) return;
+    const snapshot = Array.from(state.pendingWrites);
+    await Promise.race([
+      Promise.allSettled(snapshot).then(() => undefined),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   }
 
   async runAutonomousFoundationCycle(opts?: {
@@ -1957,6 +2292,11 @@ export class LearningAndEvolutionService {
       .limit(1);
     if (existing) {
       if (existing.lastRefineStatus === 'running' && !this.activeAiDistillState) {
+        const recovered = await this.recoverActiveAiDistillStateFromDb().catch(() => null);
+        if (recovered) {
+          this.activeAiDistillState = recovered.state;
+          return existing;
+        }
         const now = new Date();
         await this.db
           .update(selfEvolutionConfig)
@@ -4951,25 +5291,21 @@ export class LearningAndEvolutionService {
     ].join('\n');
   }
 
-  async dispatchAiSemanticDistillation(opts?: {
-    projectId?: string | null;
-    executorOverride?: DistillationExecutorSpec | null;
-    batchSize?: number;
-    maxBatches?: number;
-    excludedKeys?: Set<string>;
-    retryCount?: number;
-    actor?: string;
-    ip?: string;
-    userAgent?: string;
-  }): Promise<AiDistillationDispatchResult> {
-    await this.reconcileActiveAiDistillLiveness();
+  async dispatchAiSemanticDistillation(
+    opts?: AiSemanticDistillationOptions,
+  ): Promise<AiDistillationDispatchResult> {
+    // Serialize launches and settlements so concurrent manual/cron triggers cannot read the same
+    // pending batch during session.start handshake or race with DB liveness recovery.
     return this.serializeDistillation(() => this.startDistillationBatch(opts));
   }
 
-  private async startDistillationBatch(opts?: NonNullable<Parameters<LearningAndEvolutionService['dispatchAiSemanticDistillation']>[0]> & {
-    episodeIds?: string[];
-    batchId?: string;
-  }): Promise<AiDistillationDispatchResult> {
+  private async startDistillationBatch(
+    opts?: AiSemanticDistillationOptions & {
+      episodeIds?: string[];
+      batchId?: string;
+    },
+  ): Promise<AiDistillationDispatchResult> {
+    await this.reconcileActiveAiDistillLiveness({ insideLock: true }).catch(() => {});
     if (this.activeAiDistillState) {
       return {
         triggered: false,
@@ -5077,6 +5413,7 @@ export class LearningAndEvolutionService {
       });
 
       const maxBatches = Math.min(3, Math.max(1, opts?.maxBatches ?? 1));
+      const remainingBatches = Math.max(0, maxBatches - 1);
       const startedAt = new Date().toISOString();
 
       const sessionId = 'ses_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
@@ -5095,10 +5432,11 @@ export class LearningAndEvolutionService {
         retryCount,
         maxRetries,
         mcpWriteCount: 0,
-        remainingBatches: Math.max(0, maxBatches - 1),
+        remainingBatches,
         batchSize,
         actor: opts?.actor || 'system:ai-distiller',
         startedAt,
+        pendingWrites: new Set<Promise<void>>(),
       };
       // Register the exact batch before the host can emit MCP calls or settlement.
       let started;
@@ -5120,10 +5458,17 @@ export class LearningAndEvolutionService {
         this.activeAiDistillState = null;
         excludedKeys.add(key);
         await recordAudit(this.db, {
-          actor: opts?.actor || 'system:ai-distiller', action: 'learning.ai_distill_start_failed',
-          targetType: 'session', targetId: sessionId,
-          detail: { batchId, retryCount, executor: resolvedExec, preservedPending: true,
-            reason: redactLearningSecrets(String(error)).text.slice(0, 240) },
+          actor: opts?.actor || 'system:ai-distiller',
+          action: 'learning.ai_distill_start_failed',
+          targetType: 'session',
+          targetId: sessionId,
+          detail: {
+            batchId,
+            retryCount,
+            executor: resolvedExec,
+            preservedPending: true,
+            reason: redactLearningSecrets(String(error)).text.slice(0, 240),
+          },
         });
         continue;
       }
@@ -5153,12 +5498,19 @@ export class LearningAndEvolutionService {
         detail: {
           taskId: carrier.task.id,
           hostId: execHostId,
+          projectId: contextProject.id,
           batchId,
-          retryCount,
+          episodeIds: batch.map((b) => b.id),
           candidateCount: batch.length,
+          batchSize,
           requestedExecutor,
           actualExecutor: resolvedExec,
           maxBatches,
+          maxRetries,
+          remainingBatches,
+          retryCount,
+          actor: opts?.actor || 'system:ai-distiller',
+          startedAt,
         },
         ip: opts?.ip,
         userAgent: opts?.userAgent,
@@ -5196,9 +5548,22 @@ export class LearningAndEvolutionService {
     return host + '::' + exec.harness.toLowerCase() + '::' + (exec.channelId ? 'ch_' + exec.channelId : 'native');
   }
 
-  private activeDistillFor(source: Pick<RecordLearningInput, 'sourceTaskId' | 'sourceSessionId'>) {
+  private activeDistillForTrustedMcp(source: {
+    actor?: string | null;
+    sourceTaskId?: string | null;
+    sourceSessionId?: string | null;
+    ip?: string | null;
+  }): ActiveAiDistillState | null {
     const state = this.activeAiDistillState;
-    return state && state.taskId === source.sourceTaskId && state.sessionId === source.sourceSessionId
+    if (!state) return null;
+    // Public HTTP learning writes persist caller-supplied sourceTaskId/sourceSessionId as
+    // metadata only; only Host/MCP tool invocations (actor `host:*`, no HTTP client IP) may
+    // credit distill writes.
+    const actor = (source.actor ?? '').trim();
+    if (!/^host:.+$/i.test(actor)) return null;
+    if (typeof source.ip === 'string' && source.ip.trim()) return null;
+    return state.taskId === (source.sourceTaskId ?? null) &&
+      state.sessionId === (source.sourceSessionId ?? null)
       ? state
       : null;
   }
@@ -5224,6 +5589,10 @@ export class LearningAndEvolutionService {
     if (!state || state.sessionId !== info.sessionId || state.taskId !== info.taskId ||
         state.hostId !== info.hostId || (info.sessionRole && info.sessionRole !== 'learning_distiller')) return;
 
+    this.activeAiDistillState = null;
+    // Accepted in-session MCP writes may still be finishing their DB mutation when a settle
+    // event or stale-timeout reconcile arrives; await them (bounded) before summarizing progress.
+    await this.waitForDistillWrites(state);
     const now = new Date();
 
     // Only this session's MCP writes establish progress. Other callers may also change the queue.
@@ -5249,7 +5618,6 @@ export class LearningAndEvolutionService {
       explicitlyTriaged === 0 &&
       state.mcpWriteCount === 0;
 
-    this.activeAiDistillState = null;
     if ((info.status === 'failed' || isZeroToolNoOp) && pending.length && state.retryCount < state.maxRetries) {
       const excludedKeys = new Set(state.excludedKeys);
       excludedKeys.add(this.distillationKey(state.actualExecutor, state.hostId));
@@ -5271,8 +5639,15 @@ export class LearningAndEvolutionService {
         await recordAudit(this.db, {
           actor: state.actor,
           action: isZeroToolNoOp ? 'learning.ai_distill_noop_preserved' : 'learning.ai_distill_retry_fallback',
-          targetType: 'session', targetId: state.sessionId,
-          detail: { ...detail, nextExecutor: retry.executor, nextSessionId: retry.sessionId, preservedPending: true },
+          targetType: 'session',
+          targetId: state.sessionId,
+          detail: {
+            ...detail,
+            retryCount: state.retryCount + 1,
+            nextExecutor: retry.executor,
+            nextSessionId: retry.sessionId,
+            preservedPending: true,
+          },
         });
         return;
       }
@@ -5545,12 +5920,15 @@ export class LearningAndEvolutionService {
         for (const ev of [...recent].reverse()) {
           const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
           if (ev.eventType === 'message') {
-            const role = p.role === 'assistant' ? 'assistant' : 'user';
+            const role = mapHostEventMessageRole(p.role);
             const msgText = typeof p.text === 'string' ? p.text : '';
             if (msgText.trim() && msgText.trim() !== text) {
               rawTurns.push({
                 role,
                 text: msgText,
+                ...(p.isError === true || p.status === 'error'
+                  ? { toolError: true }
+                  : {}),
                 timestamp: ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt),
                 taskId: input.taskId,
                 sessionId: ev.sessionId,
@@ -5620,6 +5998,16 @@ export class LearningAndEvolutionService {
     const insertedIds: string[] = [];
     const now = new Date();
     for (const arc of arcs) {
+      const [existing] = await db
+        .select({
+          id: learningEpisodes.id,
+          status: learningEpisodes.status,
+          arcJson: learningEpisodes.arcJson,
+        })
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.dedupKey, arc.dedupKey))
+        .limit(1);
+
       const safeArcJson = sanitizePgValue({
         initialGoal: arc.initialGoal,
         agentAttemptSummary: arc.agentAttemptSummary,
@@ -5630,7 +6018,22 @@ export class LearningAndEvolutionService {
         touchedFiles: arc.touchedFiles,
         hadSecret: arc.hadSecret,
         projectName: arc.projectName,
-      });
+      }) as Record<string, unknown>;
+
+      if (existing) {
+        // Re-imported arcs may lack assistant/tool context; preserve existing non-empty
+        // attempt/intervention fields instead of blanking them out.
+        const mergedArcJson = mergeCorrelatedArcJson(existing.arcJson, safeArcJson);
+        const arcChanged =
+          JSON.stringify(mergedArcJson) !== JSON.stringify(existing.arcJson ?? {});
+        if (arcChanged) {
+          await db
+            .update(learningEpisodes)
+            .set({ arcJson: mergedArcJson })
+            .where(eq(learningEpisodes.id, existing.id));
+        }
+        continue;
+      }
 
       const id = 'epi_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
       const inserted = await db
@@ -6007,16 +6410,28 @@ export class LearningAndEvolutionService {
     const rawTurns: RawDialogueTurn[] = [];
 
     // 1. Managed Cloud host_events across all projects:
-    // Query user turns and error events separately so high-volume streaming assistant chunks
-    // (100k+ rows in production) never crowd out human directives and errors.
-    const [userMessageEvents, errorEvents] = await Promise.all([
+    // Query non-assistant messages, assistant replies, and error events separately so
+    // high-volume streaming assistant chunks (100k+ rows in production) never crowd out
+    // human directives/errors while assistant attempts remain available for arc attribution.
+    const [nonAssistantMessageEvents, assistantMessageEvents, errorEvents] = await Promise.all([
       this.db
         .select()
         .from(hostEvents)
         .where(
           and(
             eq(hostEvents.eventType, 'message'),
-            sql`COALESCE(${hostEvents.payloadJson}->>'role', 'user') <> 'assistant'`,
+            sql`LOWER(COALESCE(${hostEvents.payloadJson}->>'role', 'user')) <> 'assistant'`,
+          ),
+        )
+        .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+        .limit(4000),
+      this.db
+        .select()
+        .from(hostEvents)
+        .where(
+          and(
+            eq(hostEvents.eventType, 'message'),
+            sql`LOWER(COALESCE(${hostEvents.payloadJson}->>'role', '')) = 'assistant'`,
           ),
         )
         .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
@@ -6029,13 +6444,16 @@ export class LearningAndEvolutionService {
         .limit(500),
     ]);
 
-    const events = [...userMessageEvents, ...errorEvents].sort((a, b) => {
-      const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt));
-      const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt));
-      if (ta !== tb) return ta - tb;
-      return (a.seq ?? 0) - (b.seq ?? 0);
-    });
+    const events = [...nonAssistantMessageEvents, ...assistantMessageEvents, ...errorEvents].sort(
+      (a, b) => {
+        const ta = a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt));
+        const tb = b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt));
+        if (ta !== tb) return ta - tb;
+        return (a.seq ?? 0) - (b.seq ?? 0);
+      },
+    );
 
+    const activeAssistantStreamIdx = new Map<string, number>();
     for (const ev of events) {
       if (ev.taskId && residentIds.has(ev.taskId)) continue;
       const task = ev.taskId ? taskById.get(ev.taskId) : undefined;
@@ -6043,8 +6461,45 @@ export class LearningAndEvolutionService {
       const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
       if (ev.eventType === 'message') {
         const text = typeof p.text === 'string' ? p.text : '';
-        if (isSystemWakeupOrProbeNoise(text)) continue;
-        const role = p.role === 'assistant' ? 'assistant' : 'user';
+        if (!text.trim()) continue;
+        const role = mapHostEventMessageRole(p.role);
+        if (role !== 'assistant' && isSystemWakeupOrProbeNoise(text)) continue;
+        const streamKey = `${ev.taskId ?? ''}::${ev.sessionId ?? ''}`;
+        if (role === 'assistant') {
+          const isDelta = p.delta === true;
+          if (!isDelta && isSystemWakeupOrProbeNoise(text)) continue;
+          const existingStreamIdx = activeAssistantStreamIdx.get(streamKey);
+          if (
+            isDelta &&
+            existingStreamIdx !== undefined &&
+            rawTurns[existingStreamIdx]?.role === 'assistant'
+          ) {
+            const prev = rawTurns[existingStreamIdx]!;
+            const mergedText = `${prev.text}${text}`;
+            rawTurns[existingStreamIdx] = {
+              ...prev,
+              text: mergedText.length > 8000 ? `${mergedText.slice(0, 8000)}…` : mergedText,
+            };
+            continue;
+          }
+          const nextIdx = rawTurns.length;
+          rawTurns.push({
+            role: 'assistant',
+            text,
+            timestamp: ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt),
+            taskId: ev.taskId,
+            sessionId: ev.sessionId,
+            projectId: task?.projectId ?? null,
+            projectName: proj?.name ?? null,
+            hostId: ev.hostId,
+            harness: task?.harness ?? '',
+            model: task?.model ?? '',
+          });
+          if (isDelta) activeAssistantStreamIdx.set(streamKey, nextIdx);
+          else activeAssistantStreamIdx.delete(streamKey);
+          continue;
+        }
+        if (role === 'user') activeAssistantStreamIdx.delete(streamKey);
         rawTurns.push({
           role,
           text,
@@ -6056,7 +6511,12 @@ export class LearningAndEvolutionService {
           hostId: ev.hostId,
           harness: task?.harness ?? '',
           model: task?.model ?? '',
-          ...(p.steer === true ? { signalTypeOverride: 'mid_turn_steer' as const } : {}),
+          ...(role === 'tool' && (p.isError === true || p.status === 'error')
+            ? { toolError: true }
+            : {}),
+          ...(role === 'user' && p.steer === true
+            ? { signalTypeOverride: 'mid_turn_steer' as const }
+            : {}),
         });
       } else if (ev.eventType === 'error') {
         rawTurns.push({
@@ -6235,16 +6695,27 @@ export class LearningAndEvolutionService {
     };
   }
 
-  async consumeLearningEpisodes(opts: {
-    action: 'list' | 'mark';
-    episodeIds?: string[];
-    status?: 'distilled' | 'skipped';
-    learningItemIds?: string[];
-    limit?: number;
-    actor: string;
-    sourceTaskId?: string | null;
-    sourceSessionId?: string | null;
-  }) {
+  async consumeLearningEpisodes(opts: ConsumeLearningEpisodesOptions) {
+    const distillState =
+      opts.action === 'mark'
+        ? this.activeDistillForTrustedMcp({
+            actor: opts.actor,
+            sourceTaskId: opts.sourceTaskId,
+            sourceSessionId: opts.sourceSessionId,
+          })
+        : null;
+    const release = distillState ? this.beginDistillWrite(distillState) : null;
+    try {
+      return await this.consumeLearningEpisodesTracked(opts, distillState);
+    } finally {
+      release?.();
+    }
+  }
+
+  private async consumeLearningEpisodesTracked(
+    opts: ConsumeLearningEpisodesOptions,
+    distillState: ActiveAiDistillState | null,
+  ) {
     if (opts.action === 'list') {
       return this.listEpisodes({ status: 'pending', limit: opts.limit ?? 30 });
     }
@@ -6275,9 +6746,11 @@ export class LearningAndEvolutionService {
       }
     }
 
-    const state = this.activeDistillFor(opts);
+    const state = distillState;
     if (!state && opts.sourceSessionId) {
-      const [source] = await this.db.select({ role: sessions.role }).from(sessions)
+      const [source] = await this.db
+        .select({ role: sessions.role })
+        .from(sessions)
         .where(eq(sessions.id, opts.sourceSessionId));
       if (source?.role === 'learning_distiller') {
         return { ok: true, updatedCount: 0, status: nextStatus, counts: await this.countEpisodes() };
@@ -6294,7 +6767,6 @@ export class LearningAndEvolutionService {
         .where(
           and(
             inArray(learningEpisodes.id, ids),
-            state ? inArray(learningEpisodes.id, state.episodeIds) : undefined,
             state ? eq(learningEpisodes.status, 'pending') : undefined,
           ),
         )
@@ -6338,7 +6810,7 @@ export class LearningAndEvolutionService {
 
       return changedEpisodes;
     });
-    if (state && state === this.activeAiDistillState) {
+    if (state) {
       const triaged = episodeRows.filter((ep) => state.episodeIds.includes(ep.id));
       for (const ep of triaged) state.triagedEpisodeIds.add(ep.id);
       if (triaged.length > 0) state.mcpWriteCount += 1;
@@ -7116,6 +7588,32 @@ export class LearningAndEvolutionService {
       note?: string;
     };
   }> {
+    const distillState = this.activeDistillForTrustedMcp({
+      actor: input.actor,
+      sourceTaskId: input.sourceTaskId,
+      sourceSessionId: input.sourceSessionId,
+      ip: input.ip,
+    });
+    const release = distillState ? this.beginDistillWrite(distillState) : null;
+    try {
+      return await this.recordLearningTracked(input, distillState);
+    } finally {
+      release?.();
+    }
+  }
+
+  private async recordLearningTracked(
+    input: RecordLearningInput,
+    distillState: ActiveAiDistillState | null,
+  ): Promise<{
+    item: LearningItemView;
+    sync?: {
+      writtenToHost: boolean;
+      syncedFiles: string[];
+      skillsRefreshed: boolean;
+      note?: string;
+    };
+  }> {
     const scope: LearningScope =
       input.scope === 'global' ||
       input.category === 'persona_style' ||
@@ -7458,10 +7956,9 @@ export class LearningAndEvolutionService {
       if (!committed?.currentRevisionId) throw new Error('Missing revision pointer');
       return committed;
     });
-    const state = this.activeDistillFor(input);
-    // A distiller may submit a standalone proposal, but only its registered session
-    // can advance the currently dispatched batch.
-    if (state) state.mcpWriteCount += 1;
+    // A distiller may submit a standalone proposal, but only its registered Host/MCP session
+    // can advance the currently dispatched batch (and only after the transaction commits).
+    if (distillState) distillState.mcpWriteCount += 1;
     await syncAfterCommit?.();
     if (scope === 'global' && shouldApply) {
       this.hostGlobalSyncDigest.clear();
@@ -8371,10 +8868,20 @@ export class LearningAndEvolutionService {
 
   async listProjectFindings(
     projectId: string,
-    opts?: { status?: OptimizationFindingStatus | null; surface?: OptimizationFindingSurface | null; limit?: number },
+    opts?: {
+      status?: OptimizationFindingStatus | null;
+      surface?: OptimizationFindingSurface | null;
+      limit?: number;
+      offset?: number;
+    },
   ): Promise<{
     items: ProjectOptimizationFindingView[];
     summary: ProjectOptimizationFindingsSummary;
+    total: number;
+    allTotal: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
   }> {
     return this.projectOptimizer.listFindings(projectId, opts);
   }

@@ -36,15 +36,15 @@ it('uses the stored disposal action and records rejection notes without optimiza
   try {
     render({ ...approval, rawInputJson: { disposalAction: 'merge_push_deploy', deployCommand: 'pnpm deploy' } });
     expect(container.textContent).toContain('确认验收处置');
-    expect(container.textContent).toContain('合入并推送目标分支，按配置执行部署');
+    expect(container.textContent).toContain('提交变更 → 合并目标分支 → 推送远端 → 执行部署命令');
     expect(container.textContent).toContain('工作区成果保留');
     expect(container.textContent).not.toContain('驳回丢弃');
-    await act(async () => button('批准合入并推送目标分支')?.click());
+    await act(async () => button('批准并提交、合并、推送、部署')?.click());
     expect(decide).toHaveBeenCalledWith(approval.id, 'allow_once', undefined);
 
     render({ ...approval, id: 'apr_merge', rawInputJson: { disposalAction: 'merge' } });
-    expect(button('批准合入目标分支')).toBeTruthy();
-    expect(container.textContent).not.toContain('按配置执行部署');
+    expect(button('批准并提交合并')).toBeTruthy();
+    expect(container.textContent).not.toContain('执行部署命令');
     act(() => button('附说明驳回')?.click());
     const input = container.querySelector<HTMLInputElement>('input[aria-label="驳回原因"]')!;
     expect(input.placeholder).toContain('验收契约');

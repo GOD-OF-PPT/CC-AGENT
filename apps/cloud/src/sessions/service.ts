@@ -2261,11 +2261,6 @@ export class SessionService {
 
     const systemEvent = Boolean(internalOpts?.systemEvent || internalOpts?.fromApprovalDecision || internalOpts?.wirePromptOverride || crossSession ||
       ['subtask-wakeup', 'system-wakeup', 'acceptance-decision', 'system:subtask_wakeup'].includes(actor));
-    if (!systemEvent) await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor, {
-      crossSession,
-      wirePromptOverride: internalOpts?.wirePromptOverride,
-      fromApprovalDecision: internalOpts?.fromApprovalDecision,
-    }).catch(() => {});
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     const handoffInv = extractHandoffSkillInvocation(systemEvent ? '' : prompt, systemEvent ? undefined : chips);
@@ -2635,9 +2630,19 @@ export class SessionService {
     sessionId?: string;
     releasedCount?: number;
   }> {
+    if (reason === 'task_cancelled') {
+      // Task cancellation owns every pending approval for the task,
+      // regardless of session or category, or whether a latest session still exists.
+      await this.expireCancelledTaskApprovals(task.id);
+    }
+
     const latest = await this.getLatestSession(task.id);
     if (!latest || latest.status === 'released' || latest.endedAt != null) {
-      if (latest) await this.expireReleasedSessionApprovals(task.id, latest.id);
+      if (reason === 'task_cancelled') {
+        await this.expireCancelledTaskApprovals(task.id);
+      } else if (latest) {
+        await this.expireReleasedSessionApprovals(task.id, latest.id);
+      }
       return { ok: true, released: false, alreadyReleased: true, sessionId: latest?.id };
     }
 
@@ -2657,7 +2662,11 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'released', endedAt: now })
         .where(eq(sessions.id, latest.id));
-      await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+      if (reason === 'task_cancelled') {
+        await this.expireCancelledTaskApprovals(task.id, now);
+      } else {
+        await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+      }
       return { ok: true, released: false, sessionId: latest.id };
     }
 
@@ -2670,30 +2679,53 @@ export class SessionService {
           { status: 409 },
         );
       }
+      if (reason === 'task_cancelled') {
+        const now = new Date();
+        await this.db
+          .update(sessions)
+          .set({ status: 'released', endedAt: now })
+          .where(eq(sessions.id, latest.id));
+        await this.expireCancelledTaskApprovals(task.id, now);
+        return { ok: true, released: false, sessionId: latest.id };
+      }
       return { ok: true, released: false, sessionId: latest.id };
     }
 
     this.clearSessionTimers(latest.id);
-    const resp = await this.hub.requestHost<{
+    let resp: {
       released?: boolean;
       alreadyClosed?: boolean;
       releasedCount?: number;
-    }>(
-      task.hostId,
-      createWSFrame<SessionCloseCommand>('session.close', {
-        sessionId: latest.id,
-        taskId: task.id,
-        reason,
-      }),
-      10_000,
-    );
+    };
+    try {
+      resp = await this.hub.requestHost<{
+        released?: boolean;
+        alreadyClosed?: boolean;
+        releasedCount?: number;
+      }>(
+        task.hostId,
+        createWSFrame<SessionCloseCommand>('session.close', {
+          sessionId: latest.id,
+          taskId: task.id,
+          reason,
+        }),
+        10_000,
+      );
+    } catch (err) {
+      if (reason !== 'task_cancelled') throw err;
+      resp = { released: false, alreadyClosed: false, releasedCount: 0 };
+    }
 
     const now = new Date();
     await this.db
       .update(sessions)
       .set({ status: 'released', endedAt: now })
       .where(eq(sessions.id, latest.id));
-    await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+    if (reason === 'task_cancelled') {
+      await this.expireCancelledTaskApprovals(task.id, now);
+    } else {
+      await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+    }
 
     const releasedCount = resp.releasedCount ?? (resp.alreadyClosed ? 0 : 1);
     if (releasedCount > 0) {
@@ -3191,10 +3223,41 @@ export class SessionService {
     }
   }
 
-  private async expireReleasedSessionApprovals(taskId: string, sessionId: string, now = new Date()) {
+  private async expireReleasedSessionApprovals(taskId: string, sessionId?: string, now = new Date()) {
     await expirePendingCliApprovals(
-      this.db, this.hub, { taskId, sessionId }, '已失效（宿主机会话已释放）', now,
+      this.db,
+      this.hub,
+      sessionId ? { taskId, sessionId } : { taskId },
+      '已失效（宿主机会话已释放）',
+      now,
     );
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
+  }
+
+  private async expireCancelledTaskApprovals(taskId: string, now = new Date()) {
+    const note = '已失效（宿主机会话已释放）';
+    const expired = await this.db
+      .update(approvals)
+      .set({ status: 'denied', decisionNote: note, resolvedAt: now })
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')))
+      .returning({
+        id: approvals.id,
+        taskId: approvals.taskId,
+        sessionId: approvals.sessionId,
+      });
+    for (const row of expired) {
+      this.hub.broadcastToClients(
+        createWSFrame('approval.updated', {
+          approvalId: row.id,
+          taskId: row.taskId,
+          sessionId: row.sessionId,
+          status: 'denied',
+          decision: 'deny',
+          note,
+          decisionNote: note,
+        }),
+      );
+    }
     await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
   }
 
@@ -3360,61 +3423,6 @@ export class SessionService {
   async hasPendingBlockingApproval(taskId: string, excludeApprovalId?: string): Promise<boolean> {
     const [row] = await this.pendingBlockingApprovalQuery(taskId, excludeApprovalId);
     return Boolean(row);
-  }
-
-  private async resolvePendingMcpAskHumanOnDirectReply(
-    taskId: string,
-    actor: string,
-    opts?: { crossSession?: CrossSessionMessageMeta; wirePromptOverride?: string; fromApprovalDecision?: boolean },
-  ): Promise<void> {
-    const cleanActor = (actor ?? '').trim();
-    if (
-      !cleanActor ||
-      cleanActor.startsWith('system') ||
-      cleanActor === 'queue-auto-drain' ||
-      cleanActor === 'mcp-orchestrator' ||
-      cleanActor.startsWith('host:') ||
-      opts?.crossSession ||
-      opts?.wirePromptOverride ||
-      opts?.fromApprovalDecision
-    ) {
-      return;
-    }
-
-    const pendingRows = await this.db
-      .select({ id: approvals.id, rpcRequestId: approvals.rpcRequestId, rawInputJson: approvals.rawInputJson })
-      .from(approvals)
-      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending'), eq(approvals.category, 'ask_human')));
-    const mcpAskRows = pendingRows.filter((r) => r.rpcRequestId.startsWith('mcp_'));
-    if (mcpAskRows.length === 0) return;
-
-    const now = new Date();
-    const note = '用户已在对话中直接回复';
-    await this.db
-      .update(approvals)
-      .set({ status: 'allowed', decisionNote: note, resolvedAt: now })
-      .where(and(inArray(approvals.id, mcpAskRows.map((r) => r.id)), eq(approvals.status, 'pending')));
-
-    for (const row of mcpAskRows) {
-      const raw = row.rawInputJson && typeof row.rawInputJson === 'object' ? (row.rawInputJson as Record<string, unknown>) : null;
-      const contractId = typeof raw?.contractId === 'string' ? raw.contractId.trim() : '';
-      if (contractId) {
-        const [contract] = await this.db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, contractId)).limit(1);
-        if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === row.id)) {
-          await this.db
-            .update(taskHandoffContracts)
-            .set({
-              ...(contract.status === 'escalated'
-                ? { status: 'armed', maxRounds: Math.max(contract.maxRounds, contract.currentRound + 1) }
-                : {}),
-              pendingApprovalId: null,
-              updatedAt: now,
-            })
-            .where(eq(taskHandoffContracts.id, contract.id));
-        }
-      }
-      this.hub.broadcastToClients(createWSFrame('approval.updated', { approvalId: row.id, taskId, status: 'allowed', decision: 'allow_once', note }));
-    }
   }
 
   async isTaskActivelyBusy(taskId: string): Promise<boolean> {
@@ -4215,7 +4223,6 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
-    await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor).catch(() => {});
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!

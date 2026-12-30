@@ -901,6 +901,79 @@ export class TakeoverConflictError extends Error {
   }
 }
 
+export type WorkspaceDiscoveryErrorCode =
+  | 'host_not_found'
+  | 'host_revoked'
+  | 'host_offline'
+  | 'scan_timeout'
+  | 'scan_failed';
+
+export type WorkspaceDiscoveryErrorStatus = 404 | 502 | 503 | 504;
+
+const WORKSPACE_DISCOVERY_STATUS: Record<WorkspaceDiscoveryErrorCode, WorkspaceDiscoveryErrorStatus> = {
+  host_not_found: 404,
+  host_revoked: 404,
+  host_offline: 503,
+  scan_timeout: 504,
+  scan_failed: 502,
+};
+
+export class WorkspaceDiscoveryError extends Error {
+  readonly code: WorkspaceDiscoveryErrorCode;
+  readonly status: WorkspaceDiscoveryErrorStatus;
+  readonly retryable: boolean;
+  readonly hostId?: string;
+
+  constructor(
+    code: WorkspaceDiscoveryErrorCode,
+    message: string,
+    opts?: { hostId?: string; retryable?: boolean; status?: WorkspaceDiscoveryErrorStatus },
+  ) {
+    super(message);
+    this.name = 'WorkspaceDiscoveryError';
+    this.code = code;
+    this.status = opts?.status ?? WORKSPACE_DISCOVERY_STATUS[code];
+    this.retryable = opts?.retryable ?? (code !== 'host_not_found' && code !== 'host_revoked');
+    this.hostId = opts?.hostId;
+  }
+}
+
+export interface HostSyncFailure {
+  hostId: string;
+  hostName: string | null;
+  code: WorkspaceDiscoveryErrorCode;
+  error: string;
+  status: WorkspaceDiscoveryErrorStatus;
+  retryable: boolean;
+}
+
+export interface SyncAllOnlineHostsResult {
+  ok: boolean;
+  syncedHosts: number;
+  totalDiscovered: number;
+  projectsDiscovered: number;
+  error?: string;
+  code?: WorkspaceDiscoveryErrorCode;
+  status?: WorkspaceDiscoveryErrorStatus;
+  retryable?: boolean;
+  failures?: HostSyncFailure[];
+}
+
+function hostSyncFailureOf(
+  err: WorkspaceDiscoveryError,
+  fallbackHostId?: string,
+  hostName?: string | null,
+): HostSyncFailure {
+  return {
+    hostId: err.hostId ?? fallbackHostId ?? '',
+    hostName: hostName ?? null,
+    code: err.code,
+    error: err.message,
+    status: err.status,
+    retryable: err.retryable,
+  };
+}
+
 export class ExternalSessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -2046,13 +2119,49 @@ export class ExternalSessionService {
       return inFlight;
     }
     if (!this.hub.isHostOnline(hostId)) {
-      return { discoveredSessions: 0, projectsDiscovered: 0 };
+      throw new WorkspaceDiscoveryError(
+        'host_offline',
+        `宿主机 ${hostId} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        { hostId },
+      );
     }
     const work = this.runDiscoverHostWorkspace(hostId, opts).finally(() => {
       this.discoveringHosts.delete(hostId);
     });
     this.discoveringHosts.set(hostId, work);
     return work;
+  }
+
+  private classifyHostDiscoveryError(
+    hostId: string,
+    hostName: string | undefined,
+    err: unknown,
+  ): WorkspaceDiscoveryError {
+    if (err instanceof WorkspaceDiscoveryError) {
+      return err;
+    }
+    const hostLabel = hostName?.trim() || hostId;
+    const raw = (err instanceof Error ? err.message : String(err ?? '')).replace(/\s+/g, ' ').trim();
+    const detail = raw.length > 240 ? `${raw.slice(0, 240)}…` : raw;
+    if (!this.hub.isHostOnline(hostId) || /offline|disconnected|not connected/i.test(raw)) {
+      return new WorkspaceDiscoveryError(
+        'host_offline',
+        `宿主机 ${hostLabel} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        { hostId },
+      );
+    }
+    if (/timed?\s*out|timeout/i.test(raw)) {
+      return new WorkspaceDiscoveryError(
+        'scan_timeout',
+        `宿主机 ${hostLabel} 项目扫描超时${detail ? `（${detail}）` : ''}；请确认宿主机响应正常后重试`,
+        { hostId },
+      );
+    }
+    return new WorkspaceDiscoveryError(
+      'scan_failed',
+      `宿主机 ${hostLabel} 项目扫描失败${detail ? `：${detail}` : ''}；请检查宿主机连接后重试`,
+      { hostId },
+    );
   }
 
   private async runDiscoverHostWorkspace(
@@ -2062,7 +2171,11 @@ export class ExternalSessionService {
     try {
       const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
       if (!hostRow || hostRow.revokedAt) {
-        return { discoveredSessions: 0, projectsDiscovered: 0 };
+        throw new WorkspaceDiscoveryError(
+          'host_not_found',
+          '未找到目标宿主机，可能已被移除或撤销授权；请刷新宿主机列表后重试',
+          { hostId },
+        );
       }
 
       const isWin = hostRow.os.toLowerCase().includes('win');
@@ -2085,10 +2198,18 @@ export class ExternalSessionService {
       };
       const hasScanMetaCap = this.hub.hasHostCapability(hostId, 'external.scan_meta');
 
-      if (this.hub.isHostOnline(hostId)) {
+      if (!this.hub.isHostOnline(hostId)) {
+        throw new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${hostRow.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId },
+        );
+      }
+      {
         const useDirectCodexWalk = isLegacyCodexScannerVersion(hostRow.version);
         const prevFingerprint =
           hasScanMetaCap && !opts?.forceScan ? this.lastScanFingerprintByHost.get(hostId) : undefined;
+        let scanError: unknown = null;
         const [scanRes, codexRes] = await Promise.all([
           this.hub
             .requestHost<{ items?: ExternalSessionSummary[]; unchanged?: boolean; fingerprint?: string }>(
@@ -2099,22 +2220,26 @@ export class ExternalSessionService {
               ),
               10_000,
             )
-            .catch(() => null),
+            .catch((err) => {
+              scanError = err;
+              return null;
+            }),
           useDirectCodexWalk
             ? this.discoverCodexFromHostFiles(hostId, hostRow).catch(() => directCodex)
             : Promise.resolve(directCodex),
         ]);
         directCodex = codexRes;
-        if (scanRes) {
-          if (typeof scanRes.fingerprint === 'string' && scanRes.fingerprint.trim()) {
-            this.lastScanFingerprintByHost.set(hostId, scanRes.fingerprint.trim());
-          }
-          scanSucceeded = true;
-          if (scanRes.unchanged === true && !directCodex.walkedSessionsDir) {
-            scanUnchanged = true;
-          } else {
-            scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
-          }
+        if (!scanRes) {
+          throw this.classifyHostDiscoveryError(hostId, hostRow.name, scanError);
+        }
+        if (typeof scanRes.fingerprint === 'string' && scanRes.fingerprint.trim()) {
+          this.lastScanFingerprintByHost.set(hostId, scanRes.fingerprint.trim());
+        }
+        scanSucceeded = true;
+        if (scanRes.unchanged === true && !directCodex.walkedSessionsDir) {
+          scanUnchanged = true;
+        } else {
+          scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
         }
         const combinedItems: UpsertExternalItem[] = [...scannedItems, ...directCodex.items];
         if (!scanUnchanged && combinedItems.length > 0) {
@@ -2741,34 +2866,153 @@ export class ExternalSessionService {
       }
 
       return { discoveredSessions, projectsDiscovered };
-    } catch {
-      return { discoveredSessions: 0, projectsDiscovered: 0 };
+    } catch (err) {
+      throw this.classifyHostDiscoveryError(hostId, undefined, err);
     }
   }
 
-  async syncAllOnlineHosts(targetHostId?: string): Promise<{
-    syncedHosts: number;
-    totalDiscovered: number;
-    projectsDiscovered: number;
-  }> {
-    const allHosts = targetHostId
-      ? await this.db.select().from(hosts).where(eq(hosts.id, targetHostId))
-      : await this.db.select().from(hosts);
+  async syncAllOnlineHosts(targetHostId?: string): Promise<SyncAllOnlineHostsResult> {
+    if (targetHostId) {
+      const [host] = await this.db.select().from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+      if (!host || host.revokedAt) {
+        const err = new WorkspaceDiscoveryError(
+          host ? 'host_revoked' : 'host_not_found',
+          host
+            ? `宿主机 ${host.name} 已被撤销授权，无法执行项目扫描`
+            : '未找到目标宿主机，可能已被移除或撤销授权；请刷新宿主机列表后重试',
+          { hostId: targetHostId },
+        );
+        const failure = hostSyncFailureOf(err, targetHostId, host?.name ?? null);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable,
+          failures: [failure],
+        };
+      }
+      if (!this.hub.isHostOnline(host.id)) {
+        const err = new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${host.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId: host.id },
+        );
+        const failure = hostSyncFailureOf(err, host.id, host.name);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable,
+          failures: [failure],
+        };
+      }
+      try {
+        const res = await this.discoverHostWorkspace(host.id);
+        return {
+          ok: true,
+          syncedHosts: 1,
+          totalDiscovered: res.discoveredSessions,
+          projectsDiscovered: res.projectsDiscovered,
+        };
+      } catch (err) {
+        const classified = this.classifyHostDiscoveryError(host.id, host.name, err);
+        const failure = hostSyncFailureOf(classified, host.id, host.name);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: classified.message,
+          code: classified.code,
+          status: classified.status,
+          retryable: classified.retryable,
+          failures: [failure],
+        };
+      }
+    }
+
+    const allHosts = await this.db.select().from(hosts);
+    const activeHosts = allHosts.filter((h) => !h.revokedAt);
     let syncedHosts = 0;
     let totalDiscovered = 0;
     let projectsDiscovered = 0;
-    for (const h of allHosts) {
-      if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
+    const failures: HostSyncFailure[] = [];
+
+    for (const h of activeHosts) {
+      if (!this.hub.isHostOnline(h.id)) {
+        const offlineErr = new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${h.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId: h.id },
+        );
+        failures.push(hostSyncFailureOf(offlineErr, h.id, h.name));
+        continue;
+      }
       try {
         const res = await this.discoverHostWorkspace(h.id, { forceScan: true });
         totalDiscovered += res.discoveredSessions;
         projectsDiscovered += res.projectsDiscovered;
         syncedHosts++;
-      } catch {
-        // ignore offline/timed-out host
+      } catch (err) {
+        const classified = this.classifyHostDiscoveryError(h.id, h.name, err);
+        failures.push(hostSyncFailureOf(classified, h.id, h.name));
       }
     }
-    return { syncedHosts, totalDiscovered, projectsDiscovered };
+
+    if (syncedHosts > 0) {
+      return {
+        ok: true,
+        syncedHosts,
+        totalDiscovered,
+        projectsDiscovered,
+        ...(failures.length > 0 ? { failures } : {}),
+      };
+    }
+    if (activeHosts.length === 0) {
+      return { ok: true, syncedHosts: 0, totalDiscovered: 0, projectsDiscovered: 0 };
+    }
+
+    const offlineCount = failures.filter((f) => f.code === 'host_offline').length;
+    if (offlineCount === activeHosts.length) {
+      return {
+        ok: false,
+        syncedHosts: 0,
+        totalDiscovered: 0,
+        projectsDiscovered: 0,
+        code: 'host_offline',
+        status: 503,
+        retryable: true,
+        error:
+          activeHosts.length === 1
+            ? `宿主机 ${activeHosts[0]!.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`
+            : `全部 ${activeHosts.length} 台宿主机当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        failures,
+      };
+    }
+    const primary =
+      failures.find((f) => f.code === 'scan_timeout') ??
+      failures.find((f) => f.code === 'scan_failed') ??
+      failures[0]!;
+    const extra = failures.length > 1 ? `（另有 ${failures.length - 1} 台宿主机扫描失败或离线）` : '';
+    return {
+      ok: false,
+      syncedHosts: 0,
+      totalDiscovered: 0,
+      projectsDiscovered: 0,
+      code: primary.code,
+      status: primary.status,
+      retryable: primary.retryable,
+      error: `${primary.error}${extra}`,
+      failures,
+    };
   }
 
   private sliceBackwardPageFromChunk(
@@ -4845,8 +5089,48 @@ export function createExternalSessionRoutes(
 
   router.post('/sync', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { hostId?: string };
-    const res = await extService.syncAllOnlineHosts(body.hostId?.trim() || undefined);
-    return c.json({ ok: true, ...res });
+    try {
+      const res = await extService.syncAllOnlineHosts(body.hostId?.trim() || undefined);
+      if (res.ok === false) {
+        const status = res.status ?? 503;
+        return c.json(
+          {
+            ok: false,
+            error: res.error ?? '同步宿主机项目失败，请稍后重试',
+            code: res.code ?? 'scan_failed',
+            retryable: res.retryable ?? true,
+            syncedHosts: res.syncedHosts,
+            totalDiscovered: res.totalDiscovered,
+            projectsDiscovered: res.projectsDiscovered,
+            ...(res.failures && res.failures.length > 0 ? { failures: res.failures } : {}),
+          },
+          status,
+        );
+      }
+      return c.json({
+        ok: true,
+        syncedHosts: res.syncedHosts,
+        totalDiscovered: res.totalDiscovered,
+        projectsDiscovered: res.projectsDiscovered,
+      });
+    } catch (err) {
+      const status = err instanceof WorkspaceDiscoveryError ? err.status : 503;
+      return c.json(
+        {
+          ok: false,
+          error:
+            err instanceof WorkspaceDiscoveryError
+              ? err.message
+              : '同步宿主机项目失败，请稍后重试',
+          code: err instanceof WorkspaceDiscoveryError ? err.code : 'scan_failed',
+          retryable: true,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+        },
+        status,
+      );
+    }
   });
 
   router.get('/:id/preview', async (c) => {

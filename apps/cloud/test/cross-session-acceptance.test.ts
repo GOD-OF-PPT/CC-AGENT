@@ -1363,7 +1363,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     await waitFor(async () => findDeliveredPrompt('确认完成后顺便输出迁移行数统计'));
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
 
-    // 4. Direct human reply in Composer auto-resolves pending `ask_human` card
+    // 4. Direct human reply in Composer must NOT implicitly approve pending `ask_human`; only explicit approval decision resolves it
     const ask2 = await callHostMcp<{ approvalId: string }>('ask_human', { question: '采用增量索引还是全量重建？' }, { taskId, sessionId: latestSesId() });
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
     const directReply = await apiJson<{ sessionId: string }>(`/api/tasks/${taskId}/messages`, {
@@ -1374,8 +1374,23 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
     await new Promise((r) => setTimeout(r, 80));
     const afterDirectReply = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string; decisionNote: string | null }> }>(`/api/tasks/${taskId}`);
-    expect(afterDirectReply.data.task.status).toBe('review');
-    expect(afterDirectReply.data.approvals.find((a) => a.id === ask2.approvalId)?.status).toBe('allowed');
+    expect(afterDirectReply.data.task.status).toBe('waiting_approval');
+    expect(afterDirectReply.data.approvals.find((a) => a.id === ask2.approvalId)?.status).toBe('pending');
+
+    const explicitAllow = await apiJson<{ ok: boolean; status: string }>(`/api/approvals/${ask2.approvalId}/decide`, {
+      method: 'POST',
+      body: { decision: 'allow_once', note: '用户确认采用 CONCURRENTLY 增量索引' },
+    });
+    expect(explicitAllow.status).toBe(200);
+    expect(explicitAllow.data.status).toBe('allowed');
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+    await waitFor(async () => {
+      const d = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}`);
+      return d.data.task.status === 'review' &&
+        d.data.approvals.find((a) => a.id === ask2.approvalId)?.status === 'allowed'
+        ? true
+        : null;
+    });
 
     // 5. Escalated cross-session acceptance: `deny_with_note` re-arms & wakes; pure `deny` cancels & settles to `review`
     const revRes = await apiJson<{ id: string }>('/api/tasks', {

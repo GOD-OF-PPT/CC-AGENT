@@ -1824,7 +1824,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: `sha_drain_${wtCounter}` } },
+                  { ok: true, data: { mergedHead: `sha_drain_${wtCounter}`, cleaned: true } },
                   { id: frame.id },
                 ),
               ),

@@ -296,52 +296,78 @@ function stripMarkdownLinksPlain(text: string): string {
 function parseResolvedNoteToAnswerMap(
   note: string | null | undefined,
   questions: readonly InteractiveQuestionItem[],
-): { summary: string | null; byIndex: Record<number, string> } {
+): { summary: string | null; byIndex: Record<number, string>; hasSecret: boolean } {
   const byIndex: Record<number, string> = {};
-  if (!note?.trim()) return { summary: null, byIndex };
+  const sensitive = questions.some(isSecretQuestion);
+  if (!note?.trim()) return { summary: null, byIndex, hasSecret: sensitive };
   const trimmed = note.trim();
-  const sensitive = questions.some((q) => q.isSecret);
   const fallback = sensitive ? '••••••' : trimmed;
-  if (!trimmed.startsWith('{')) return { summary: fallback, byIndex };
+  if (!trimmed.startsWith('{')) return { summary: fallback, byIndex, hasSecret: sensitive };
 
   // Old receipts may contain plaintext alongside a mask in the same summary.
   // Resolve each answer against the prompt before allowing it into the preview.
   try {
     const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    let hasSecret = sensitive;
+    const secretIds = new Set<string>();
     function add(index: number, value: unknown, flagged = false) {
       if (index < 0 || byIndex[index] !== undefined) return;
       const values = Array.isArray(value) ? value : [value];
-      const text = values.filter((v): v is string => typeof v === 'string' && !!v.trim()).join('、');
-      if (text) byIndex[index] = flagged || questions[index]?.isSecret ? '••••••' : text;
+      const text = values
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean)
+        .join('、');
+      const isSec = Boolean(flagged || (questions[index] && isSecretQuestion(questions[index]!)));
+      if (isSec) hasSecret = true;
+      if (text) byIndex[index] = isSec ? '••••••' : text;
     }
     if (Array.isArray(obj.answersByIndex)) {
       obj.answersByIndex.forEach((entry, position) => {
         if (!entry || typeof entry !== 'object') return;
         const row = entry as Record<string, unknown>;
-        const id = typeof row.id === 'string' ? row.id.trim() : undefined;
+        const id = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : undefined;
         const label = typeof row.question === 'string' ? row.question.trim() : undefined;
         const index = typeof row.index === 'number' ? row.index : id ? undefined : position;
+        const rowSecret = isSecretQuestion(row);
+        if (rowSecret) {
+          hasSecret = true;
+          if (id) secretIds.add(id);
+        }
         const target = questionIndex(questions, id, label, index);
         if (id && questions[target]?.id !== id) return;
-        add(target, row.answers, isSecretQuestion(row) || (index !== undefined && Boolean(questions[index]?.isSecret)));
+        add(
+          target,
+          row.answers,
+          rowSecret || (index !== undefined && Boolean(questions[index] && isSecretQuestion(questions[index]!))),
+        );
       });
     }
-    if (obj.answersById && typeof obj.answersById === 'object') {
+    if (obj.answersById && typeof obj.answersById === 'object' && !Array.isArray(obj.answersById)) {
       for (const [id, value] of Object.entries(obj.answersById)) {
-        const index = questions.findIndex((q) => q.id === id.trim());
-        if (index >= 0) add(index, value);
+        const cleanId = id.trim();
+        const index = questions.findIndex((q) => q.id === cleanId);
+        if (index >= 0) add(index, value, secretIds.has(cleanId));
       }
     }
-    if (obj.answers && typeof obj.answers === 'object') {
+    const answerLines: string[] = [];
+    if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
       for (const [key, value] of Object.entries(obj.answers)) {
         const matches = questions.filter((q) => q.question === key || q.id === key || q.header === key);
         if (matches.length === 1) add(questions.indexOf(matches[0]!), value);
+        const rawVal = String(value ?? '').trim();
+        if (rawVal) answerLines.push(`- ${key}: ${rawVal}`);
       }
     }
-    const summary = !sensitive && typeof obj.summary === 'string' ? obj.summary.trim() : fallback;
-    return { summary, byIndex };
+    const summary = hasSecret
+      ? '••••••'
+      : typeof obj.summary === 'string' && obj.summary.trim()
+        ? obj.summary.trim()
+        : answerLines.length > 0
+          ? answerLines.join('\n')
+          : fallback;
+    return { summary, byIndex, hasSecret };
   } catch {
-    return { summary: fallback, byIndex };
+    return { summary: fallback, byIndex, hasSecret: sensitive };
   }
 }
 
@@ -350,8 +376,9 @@ export function safeQuestionReceipt(
   note: string | null,
   questions: readonly InteractiveQuestionItem[],
 ): string | null {
-  if (!note || !questions.some(isSecretQuestion)) return note;
-  const { byIndex } = parseResolvedNoteToAnswerMap(note, questions);
+  if (!note) return note;
+  const { byIndex, hasSecret } = parseResolvedNoteToAnswerMap(note, questions);
+  if (!hasSecret) return note;
   if (!Object.keys(byIndex).length) return '••••••';
   const answersByIndex = questions.map((q, index) => ({
     index,
@@ -758,7 +785,7 @@ export function QuestionCard({
 
   const recommendedCount = Object.keys(recommendedByIdx).length;
 
-  const { resolvedSummary, answerByIndex } = useMemo(() => {
+  const { resolvedSummary, answerByIndex, noteHasSecret } = useMemo(() => {
     const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
     const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
     if (resolvedAnswers && resolvedAnswers.length > 0) {
@@ -770,6 +797,7 @@ export function QuestionCard({
     return {
       resolvedSummary: fromNote.summary,
       answerByIndex: mergedByIndex,
+      noteHasSecret: fromNote.hasSecret,
     };
   }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
 
@@ -857,7 +885,7 @@ export function QuestionCard({
               resolution.displayNote &&
               Object.keys(answerByIndex).length === 0 && (
                 <div className="v3-approval-receipt-note">
-                  备注：{hasSecret ? resolution.questionLabel : resolution.displayNote}
+                  备注：{hasSecret || noteHasSecret ? resolution.questionLabel : resolution.displayNote}
                 </div>
               )}
             {!resolution.isSystemInvalidationOrRemote &&
@@ -867,7 +895,7 @@ export function QuestionCard({
                   className="cc-code-block"
                   style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
                 >
-                  {resolvedSummary}
+                  {hasSecret || noteHasSecret ? '••••••' : resolvedSummary}
                 </pre>
               )}
           </div>

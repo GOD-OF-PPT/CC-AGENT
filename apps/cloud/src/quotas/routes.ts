@@ -448,43 +448,56 @@ export class QuotaService {
     // Metadata-only custom provider report from upgraded cc-host: enrich existing detail
     // without touching real gateway quota percentages, planType, resetAt, or sampledAt.
     if (item.source === 'provider_meta') {
-      if (current) {
-        const cur = current;
-        const curDetail =
-          cur.detailJson && typeof cur.detailJson === 'object' && !Array.isArray(cur.detailJson)
-            ? { ...(cur.detailJson as Record<string, unknown>) }
+      const target = [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey];
+      const mergeProviderMeta = (base: unknown) => {
+        const detail =
+          base && typeof base === 'object' && !Array.isArray(base)
+            ? { ...(base as Record<string, unknown>) }
             : {};
         for (const key of PROVIDER_META_ONLY_KEYS) {
           if (rawDetail[key] !== undefined) {
-            curDetail[key] = rawDetail[key];
+            detail[key] = rawDetail[key];
           }
         }
-        delete curDetail.rpcMismatch;
-        await this.db
-          .update(quotaStates)
-          .set({
-            detailJson: curDetail,
-            updatedAt: now,
-          })
-          .where(eq(quotaStates.id, cur.id));
-        this.hub.broadcastToClients(
-          createWSFrame('quota.report', {
-            hostId,
-            item: {
-              harness: cur.harness as QuotaSnapshotItem['harness'],
-              modelKey: cur.modelKey,
-              usedPercent: cur.usedPercent ?? undefined,
-              status: cur.status as QuotaSnapshotItem['status'],
-              resetAt: cur.resetAt instanceof Date ? cur.resetAt.toISOString() : undefined,
-              source: cur.source,
-              detail: curDetail,
-            },
-          }),
-        );
-      } else {
-        const metaDetail = { ...rawDetail };
-        delete metaDetail.sampledAt;
-        await this.db
+        delete detail.rpcMismatch;
+        return detail;
+      };
+
+      for (;;) {
+        if (current) {
+          const cur = current;
+          const curDetail = mergeProviderMeta(cur.detailJson);
+          const [saved] = await this.db
+            .update(quotaStates)
+            .set({
+              detailJson: curDetail,
+              updatedAt: now,
+            })
+            .where(and(eq(quotaStates.id, cur.id), unchangedQuota(cur)))
+            .returning();
+          if (!saved) {
+            [current] = await readQuota();
+            continue;
+          }
+          this.hub.broadcastToClients(
+            createWSFrame('quota.report', {
+              hostId,
+              item: {
+                harness: saved.harness as QuotaSnapshotItem['harness'],
+                modelKey: saved.modelKey,
+                usedPercent: saved.usedPercent ?? undefined,
+                status: saved.status as QuotaSnapshotItem['status'],
+                resetAt: saved.resetAt instanceof Date ? saved.resetAt.toISOString() : undefined,
+                source: saved.source,
+                detail: saved.detailJson,
+              },
+            }),
+          );
+          return;
+        }
+
+        const metaDetail = mergeProviderMeta(undefined);
+        const [saved] = await this.db
           .insert(quotaStates)
           .values({
             id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -498,13 +511,13 @@ export class QuotaService {
             detailJson: metaDetail,
             updatedAt: now,
           })
-          .onConflictDoUpdate({
-            target: [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey],
-            set: {
-              detailJson: metaDetail,
-              updatedAt: now,
-            },
-          });
+          .onConflictDoNothing({ target })
+          .returning();
+        if (!saved) {
+          // A concurrent paid snapshot won the first insert; re-read and merge via the metadata whitelist.
+          [current] = await readQuota();
+          continue;
+        }
         this.hub.broadcastToClients(
           createWSFrame('quota.report', {
             hostId,
@@ -512,12 +525,12 @@ export class QuotaService {
               ...item,
               usedPercent: undefined,
               status: 'unknown',
-              detail: metaDetail,
+              detail: saved.detailJson,
             },
           }),
         );
+        return;
       }
-      return;
     }
 
     // Guard: local `passive_stats` / heuristic `local_transcript_est` fallback (e.g. Claude stats-cache.json
@@ -600,10 +613,18 @@ export class QuotaService {
         ...values,
       });
       if (!freeRpc) {
-        if (current) {
-          await this.db.update(quotaStates).set(values).where(eq(quotaStates.id, current.id));
-        } else {
-          await insert().onConflictDoUpdate({ target, set: values });
+        const [saved] = current
+          ? await this.db
+              .update(quotaStates)
+              .set(values)
+              .where(and(pool, unchangedQuota(current)))
+              .returning()
+          : await insert().onConflictDoNothing({ target }).returning();
+        if (!saved) {
+          // A concurrent first report won the write; re-read so sticky metadata (e.g. provider_meta)
+          // is merged rather than overwritten by the conflict update.
+          [current] = await readQuota();
+          continue;
         }
         broadcastItem = { ...item, detail: detailJson };
         break;

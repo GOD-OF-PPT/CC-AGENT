@@ -1533,6 +1533,7 @@ export class WorkflowEngine {
       role: first.role ?? undefined,
       teamTemplateId: effectiveTeamTemplateId,
       autoStart: false,
+      queueAutoStart: true,
       source: 'workflow',
       sourceRefJson: {
         workflowId: wf.id,
@@ -2264,7 +2265,7 @@ export class WorkflowEngine {
       const [task] = await this.db.select().from(tasks).where(eq(tasks.id, env.taskId)).limit(1);
       if (task && _hostId && task.hostId !== _hostId) return;
       if (task) {
-        await this.markPassiveQuotaExhausted(_hostId || task.hostId, task, env.sessionId, p).catch(() => {});
+        await this.markPassiveQuotaExhausted(_hostId || task.hostId, task, env.sessionId, p);
       }
       const switched = await this.maybeAutoSwitch(env.taskId, env.sessionId);
       if (!switched && env.sessionId) {
@@ -2388,64 +2389,79 @@ export class WorkflowEngine {
 
     const now = new Date();
     const reasonText = String(payload.message ?? payload.error ?? payload.reason ?? 'rate_limit').slice(0, 240);
-    const [existing] = await this.db
-      .select()
-      .from(quotaStates)
-      .where(
-        and(
-          eq(quotaStates.hostId, hostId),
-          eq(quotaStates.harness, harness),
-          eq(quotaStates.modelKey, modelKey),
-        ),
-      )
-      .limit(1);
+    const target = [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey];
 
-    const prevDetail =
-      existing?.detailJson && typeof existing.detailJson === 'object'
-        ? { ...(existing.detailJson as Record<string, unknown>) }
-        : {};
-    const nextDetail: Record<string, unknown> = {
-      ...prevDetail,
-      reason: reasonText,
-      taskId: task.id,
-      ...(sessionId ? { sessionId } : {}),
-    };
-    if (channelId && prevDetail.factoryPools && typeof prevDetail.factoryPools === 'object') {
-      const fp = { ...(prevDetail.factoryPools as Record<string, unknown>) };
-      const poolKey = isDroidCoreModel(model) ? 'core' : 'standard';
-      const prevPool =
-        fp[poolKey] && typeof fp[poolKey] === 'object'
-          ? { ...(fp[poolKey] as Record<string, unknown>) }
+    for (;;) {
+      const [existing] = await this.db
+        .select()
+        .from(quotaStates)
+        .where(
+          and(
+            eq(quotaStates.hostId, hostId),
+            eq(quotaStates.harness, harness),
+            eq(quotaStates.modelKey, modelKey),
+          ),
+        )
+        .limit(1);
+
+      const prevDetail =
+        existing?.detailJson &&
+        typeof existing.detailJson === 'object' &&
+        !Array.isArray(existing.detailJson)
+          ? { ...(existing.detailJson as Record<string, unknown>) }
           : {};
-      fp[poolKey] = { ...prevPool, exhausted: true, effectiveRemainingPct: 0 };
-      nextDetail.factoryPools = fp;
-    }
+      const nextDetail: Record<string, unknown> = {
+        ...prevDetail,
+        reason: reasonText,
+        taskId: task.id,
+        ...(sessionId ? { sessionId } : {}),
+      };
+      if (channelId && prevDetail.factoryPools && typeof prevDetail.factoryPools === 'object') {
+        const fp = { ...(prevDetail.factoryPools as Record<string, unknown>) };
+        const poolKey = isDroidCoreModel(model) ? 'core' : 'standard';
+        const prevPool =
+          fp[poolKey] && typeof fp[poolKey] === 'object'
+            ? { ...(fp[poolKey] as Record<string, unknown>) }
+            : {};
+        fp[poolKey] = { ...prevPool, exhausted: true, effectiveRemainingPct: 0 };
+        nextDetail.factoryPools = fp;
+      }
 
-    if (existing) {
-      await this.db
-        .update(quotaStates)
-        .set({
+      if (existing) {
+        const [saved] = await this.db
+          .update(quotaStates)
+          .set({
+            usedPercent: 100,
+            status: 'exhausted',
+            source: 'passive_event',
+            resetAt: resetAt ?? existing.resetAt ?? null,
+            detailJson: nextDetail,
+            updatedAt: now,
+          })
+          .where(eq(quotaStates.id, existing.id))
+          .returning();
+        if (saved) break;
+        continue;
+      }
+
+      const [saved] = await this.db
+        .insert(quotaStates)
+        .values({
+          id: `quo_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          hostId,
+          harness,
+          modelKey,
           usedPercent: 100,
           status: 'exhausted',
           source: 'passive_event',
-          resetAt: resetAt ?? existing.resetAt ?? null,
+          resetAt,
           detailJson: nextDetail,
           updatedAt: now,
         })
-        .where(eq(quotaStates.id, existing.id));
-    } else {
-      await this.db.insert(quotaStates).values({
-        id: `quo_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        hostId,
-        harness,
-        modelKey,
-        usedPercent: 100,
-        status: 'exhausted',
-        source: 'passive_event',
-        resetAt,
-        detailJson: nextDetail,
-        updatedAt: now,
-      });
+        .onConflictDoNothing({ target })
+        .returning();
+      if (saved) break;
+      // A concurrent first report (e.g. Free active_rpc) won the insert; re-read and merge its evidence.
     }
 
     this.hub.broadcastToClients(

@@ -3963,4 +3963,661 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     expect(applySpy).toHaveBeenCalledWith('lrn_prop_1');
     expect(container.textContent).toContain('当前宿主机离线');
   });
+
+  const mockOptimizerBaseApis = () => {
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({ items: [], recentRuns: [] });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      days: 30,
+      totals: { sessions: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, rateLimits: 0, imageCalls: 0 },
+      byHarness: [],
+      byModel: [],
+      byProject: [],
+      daily: [],
+    } as never);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      foundation: null as never,
+      resident: null as never,
+    });
+    vi.spyOn(learningsApi, 'episodes').mockResolvedValue({
+      items: [],
+      counts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+    });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({ items: [] } as never);
+  };
+
+  const makeOptimizerFinding = (
+    id: string,
+    projectId: string,
+    title: string,
+    status: 'open' | 'in_progress' | 'resolved' | 'dismissed' = 'open',
+  ) => ({
+    id,
+    projectId,
+    canonicalRepoKey: `repo:${projectId}`,
+    auditDimension: 'web-visible-ui-ux',
+    surface: 'ui_ux' as const,
+    disposalTrack: 'ui_review_card' as const,
+    severity: 'high' as const,
+    title,
+    description: title,
+    evidence: 'KanbanBoardPage.tsx',
+    filePaths: ['apps/web/src/features/board/KanbanBoardPage.tsx'],
+    status,
+    claimedRunId: null,
+    sourceRunId: 'por_disc_w2',
+    resolvedRunId: null,
+    resolvedCommitSha: null,
+    attemptCount: 0,
+    lastError: null,
+    createdAt: '2026-12-25T08:10:00Z',
+    updatedAt: '2026-12-25T08:10:00Z',
+  });
+
+  const makeOptimizerStatus = (
+    projectId: string,
+    projectName: string,
+    findings: Array<ReturnType<typeof makeOptimizerFinding>>,
+    runs: Array<Record<string, unknown>> = [],
+    summaryOverride?: Record<string, unknown>,
+  ) => ({
+    provisioned: true,
+    project: {
+      id: projectId,
+      hostId: 'hst_w2',
+      hostName: 'WIN-W2',
+      hostOnline: true,
+      name: projectName,
+      repoPath: `E:\\githome\\${projectName}`,
+    },
+    task: {
+      id: `t-evo-${projectId}`,
+      projectId,
+      hostId: 'hst_w2',
+      hostName: 'WIN-W2',
+      hostOnline: true,
+      title: 'CC-AGENT 问题反馈与自进化管家',
+      status: 'review',
+      harness: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      pinnedAt: null,
+      updatedAt: '2026-12-25T08:00:00Z',
+    },
+    automation: null,
+    recentRuns: [],
+    nextAuditDimension: { index: 0, slug: 'web-visible-ui-ux', title: '显性界面', focusHint: '' },
+    auditDimensions: [],
+    projectLearningCounts: { applied: 0, proposed: 0, archived: 0, total: 0 },
+    foundationDependency: {
+      active: true,
+      personaStyleCount: 0,
+      expressionDefectCount: 0,
+      defectGuardrailCount: 0,
+      portableSkillCount: 0,
+      totalFoundationCount: 0,
+      pendingCcAgentFrictionCount: 0,
+    },
+    recentSignals: {
+      errorCount: 0,
+      failedTaskCount: 0,
+      userCorrectionCount: 0,
+      boundaryOmissionCount: 0,
+      acceptanceRejectionCount: 0,
+    },
+    projectConfig: {
+      projectId,
+      projectName,
+      hostId: 'hst_w2',
+      hostOnline: true,
+      enabled: true,
+      residentTaskId: `t-evo-${projectId}`,
+      automationId: null,
+      cronExpr: '0 */6 * * *',
+      executionMode: 'isolated_worktree',
+      disposalPolicy: 'auto_merge_low_risk',
+      uiDisposalPolicy: 'review_card',
+      pipelineMode: 'multi_agent_6role',
+      syncRemoteBeforeRun: true,
+      primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+      fallbackExecutors: [],
+      roleExecutors: {},
+      autoPoolFallbackEnabled: true,
+      verifyCommands: ['pnpm typecheck'],
+      invariants: { coChangePairs: [], forbiddenPatterns: [], budget: { maxTouchedFiles: 12, maxNetAdditions: 800 } },
+      hotspotSummary: { commitsAnalyzed: 0, topDirectories: [], topFiles: [], synthesizedAt: null },
+      failureBlacklistCount: 0,
+      rotationCursor: 0,
+      lastSynthesizedAt: null,
+      updatedAt: '2026-12-25T08:00:00Z',
+    },
+    featureTree: {
+      projectId,
+      summary: {
+        sourceKind: 'builtin',
+        totalDomains: 0,
+        totalModules: 0,
+        totalNodes: 0,
+        coveredNodes: 0,
+        unscannedNodes: 0,
+        healthyCooldownNodes: 0,
+        needsAttentionNodes: 0,
+        consolidateArchNodes: 0,
+        runningNodes: 0,
+        coveragePercent: 0,
+      },
+      domains: [],
+    },
+    optimizationFindings: findings,
+    findingsSummary:
+      summaryOverride ?? {
+        total: findings.length,
+        open: findings.filter((f) => f.status === 'open').length,
+        inProgress: findings.filter((f) => f.status === 'in_progress').length,
+        resolved: findings.filter((f) => f.status === 'resolved').length,
+        dismissed: findings.filter((f) => f.status === 'dismissed').length,
+        openBySurface: { ui_ux: 0, cloud: 0, host: 0, tests: 0, boundary: 0 },
+      },
+    optimizationRuns: runs,
+    managedProjects: [
+      {
+        projectId: 'prj_a_w2',
+        projectName: '项目A',
+        repoPath: 'E:\\githome\\project-a',
+        hostId: 'hst_w2',
+        hostName: 'WIN-W2',
+        hostOnline: true,
+        enabled: true,
+        disposalPolicy: 'auto_merge_low_risk',
+        executionMode: 'isolated_worktree',
+        verifyCommandsCount: 1,
+        lastRunStatus: null,
+        lastRunAt: null,
+        autoMergedCount: 0,
+        reviewReadyCount: 0,
+      },
+      {
+        projectId: 'prj_b_w2',
+        projectName: '项目B',
+        repoPath: 'E:\\githome\\project-b',
+        hostId: 'hst_w2',
+        hostName: 'WIN-W2',
+        hostOnline: true,
+        enabled: true,
+        disposalPolicy: 'auto_merge_low_risk',
+        executionMode: 'isolated_worktree',
+        verifyCommandsCount: 1,
+        lastRunStatus: null,
+        lastRunAt: null,
+        autoMergedCount: 0,
+        reviewReadyCount: 0,
+      },
+    ],
+  });
+
+  it('locks old project approval/finding cards on switch, ignores late A responses, and offers project-bound retry when B fails', async () => {
+    mockOptimizerBaseApis();
+    const findingA = makeOptimizerFinding('pof_a_switch', 'prj_a_w2', 'A 项目旧问题卡');
+    const findingB = makeOptimizerFinding('pof_b_switch', 'prj_b_w2', 'B 项目新问题卡');
+    const runA = {
+      id: 'por_a_review',
+      projectId: 'prj_a_w2',
+      hostId: 'hst_w2',
+      candidateTaskId: 't-opt-a',
+      sessionId: 'ses_a',
+      auditDimension: 'web-visible-ui-ux',
+      branchName: 'agent/t-opt-a',
+      worktreePath: 'E:\\githome\\.cc-worktrees\\cc-agent-t-opt-a',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'review_ready',
+      disposalPolicy: 'review_card',
+      runKind: 'sandbox_repair',
+      touchedFilesCount: 1,
+      additions: 2,
+      deletions: 1,
+      gateReport: {},
+      summary: 'A 待确认',
+      mergedCommitSha: null,
+      createdAt: '2026-12-25T08:20:00Z',
+      completedAt: '2026-12-25T08:25:00Z',
+    };
+    const statusA = makeOptimizerStatus('prj_a_w2', '项目A', [findingA], [runA]);
+    const statusB = makeOptimizerStatus('prj_b_w2', '项目B', [findingB], []);
+    const statusBFailure = {
+      ...statusB,
+      projectConfig: null,
+      featureTree: null,
+      findingsSummary: null,
+      optimizationFindings: [],
+      optimizationRuns: [],
+    };
+    let bAttempts = 0;
+    let holdARefresh = false;
+    let releaseDelayedA: ((v: unknown) => void) | null = null;
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockImplementation(((pid?: string | null) => {
+      if (!pid || pid === 'prj_a_w2') {
+        if (holdARefresh) {
+          return new Promise((resolve) => {
+            releaseDelayedA = resolve;
+          });
+        }
+        return Promise.resolve(statusA);
+      }
+      if (pid === 'prj_b_w2') {
+        bAttempts += 1;
+        if (bAttempts === 1) return Promise.resolve(statusBFailure);
+        return Promise.resolve(statusB);
+      }
+      return Promise.resolve(statusA);
+    }) as never);
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={[]} onOpenTask={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+    });
+    const exploreTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('功能树与问题池'),
+    ) as HTMLButtonElement;
+    expect(exploreTab).toBeTruthy();
+    await act(async () => {
+      exploreTab.click();
+    });
+    expect(container.textContent).toContain('A 项目旧问题卡');
+
+    // Start a refresh for A that resolves late, then immediately switch to B.
+    holdARefresh = true;
+    const refreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('刷新数据'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    const projectSelect = container.querySelector(
+      'button[aria-label="选择自优化目标项目"]',
+    ) as HTMLButtonElement;
+    expect(projectSelect).toBeTruthy();
+    await act(async () => {
+      projectSelect.click();
+    });
+    const optB = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).find((el) =>
+      el.textContent?.includes('项目B'),
+    ) as HTMLButtonElement;
+    expect(optB).toBeTruthy();
+    await act(async () => {
+      optB.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // B failed (service degraded empty payload): old A cards are locked/hidden and retry CTA appears.
+    expect(container.textContent).not.toContain('A 项目旧问题卡');
+    expect(container.textContent).not.toContain('A 待确认');
+    expect(container.textContent).toContain('项目自优化数据加载失败');
+    const retryOptBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试加载自优化数据'),
+    ) as HTMLButtonElement;
+    expect(retryOptBtn).toBeTruthy();
+
+    // Late A refresh response must not overwrite the failed B state.
+    await act(async () => {
+      releaseDelayedA?.(statusA);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain('A 项目旧问题卡');
+    expect(container.textContent).toContain('项目自优化数据加载失败');
+
+    await act(async () => {
+      retryOptBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('B 项目新问题卡');
+    expect(container.textContent).not.toContain('A 项目旧问题卡');
+  });
+
+  it('uses server-side finding filters + load more, and reports actual claimed IDs/run identity', async () => {
+    mockOptimizerBaseApis();
+    const open1 = makeOptimizerFinding('pof_open_1', 'prj_b_w2', '待修问题一');
+    const open2 = makeOptimizerFinding('pof_open_2', 'prj_b_w2', '待修问题二');
+    const dismissed1 = makeOptimizerFinding('pof_dismissed_1', 'prj_b_w2', '已忽略问题一', 'dismissed');
+    const status = makeOptimizerStatus('prj_b_w2', '项目B', [open1], [], {
+      total: 3,
+      open: 2,
+      inProgress: 0,
+      resolved: 0,
+      dismissed: 1,
+      openBySurface: { ui_ux: 2, cloud: 0, host: 0, tests: 0, boundary: 0 },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(status as never);
+    const listFindingsSpy = vi
+      .spyOn(learningsApi, 'listProjectFindings')
+      .mockImplementation(((_pid: string, params?: { status?: string }) => {
+        if (params?.status === 'dismissed') {
+          return Promise.resolve({ items: [dismissed1], summary: status.findingsSummary });
+        }
+        return Promise.resolve({
+          items: [open1, open2],
+          summary: status.findingsSummary,
+          total: 2,
+          hasMore: false,
+        });
+      }) as never);
+    const triggerRunSpy = vi
+      .spyOn(learningsApi, 'triggerProjectOptimizationRun')
+      .mockResolvedValue({
+        run: {
+          id: 'por_actual_claim',
+          projectId: 'prj_b_w2',
+          branchName: 'agent/t-opt-actual',
+          status: 'running',
+          disposalPolicy: 'review_card',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          gateReport: { claimedFindingIds: ['pof_open_1'] },
+        },
+      } as never);
+    const updateFindingSpy = vi
+      .spyOn(learningsApi, 'updateOptimizationFinding')
+      .mockResolvedValue({ finding: { ...dismissed1, status: 'open' } });
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={[]} onOpenTask={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+      await Promise.resolve();
+    });
+    const exploreTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('功能树与问题池'),
+    ) as HTMLButtonElement;
+    expect(exploreTab).toBeTruthy();
+    await act(async () => {
+      exploreTab.click();
+      await Promise.resolve();
+    });
+
+    // Snapshot shows 1 loaded open item while summary says 2 open -> continue-load entry fetches page 2.
+    const backlogEl = container.querySelector('[data-testid="optimization-findings-backlog"]')!;
+    expect(container.textContent).toContain('继续加载（已加载 1 / 共 2 条）');
+    const loadMoreBtn = container.querySelector(
+      '[data-testid="findings-load-more"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      loadMoreBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listFindingsSpy).toHaveBeenCalledWith(
+      'prj_b_w2',
+      expect.objectContaining({ status: 'open', offset: 1 }),
+    );
+    expect(backlogEl.textContent).toContain('待修问题二');
+
+    // Dismissed filter is queried server-side (not truncated from local 80-item window) and offers reopen.
+    const dismissedFilterBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('已忽略 (1)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      dismissedFilterBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listFindingsSpy).toHaveBeenCalledWith(
+      'prj_b_w2',
+      expect.objectContaining({ status: 'dismissed' }),
+    );
+    expect(backlogEl.textContent).toContain('已忽略问题一');
+    const reopenBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重新打开'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      reopenBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateFindingSpy).toHaveBeenCalledWith('pof_dismissed_1', 'open');
+
+    // Switch back to open filter and verify single-finding sandbox repair requests the lead finding
+    // and receipts use server-claimed ID + run identity rather than request count.
+    const openFilterBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('待修复 (2)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      openFilterBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const nextRepairBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('立即沙箱修复'),
+    ) as HTMLButtonElement;
+    expect(nextRepairBtn).toBeTruthy();
+    await act(async () => {
+      nextRepairBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(triggerRunSpy).toHaveBeenCalledWith(
+      'prj_b_w2',
+      expect.objectContaining({ findingIds: ['pof_open_1'] }),
+    );
+    expect(container.textContent).toContain('pof_open_1');
+    expect(container.textContent).toContain('por_actual_claim');
+    expect(container.textContent).toContain('agent/t-opt-actual');
+  });
+
+  it('does not cache transient offline Commit Diff results and supports in-place + reopen retry', async () => {
+    mockOptimizerBaseApis();
+    const offlineRun = {
+      id: 'por_hist_offline_w2',
+      projectId: 'prj_b_w2',
+      hostId: 'hst_w2',
+      candidateTaskId: 't-opt-old',
+      sessionId: 'ses_old',
+      auditDimension: 'cloud-reliability',
+      branchName: 'agent/t-opt-old',
+      worktreePath: null,
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'auto_merged',
+      disposalPolicy: 'auto_merge_low_risk',
+      runKind: 'sandbox_repair',
+      touchedFilesCount: 1,
+      additions: 5,
+      deletions: 1,
+      gateReport: {},
+      summary: '历史合入记录',
+      mergedCommitSha: 'abcdef123456',
+      createdAt: '2026-12-25T08:00:00Z',
+      completedAt: '2026-12-25T08:05:00Z',
+    };
+    const status = makeOptimizerStatus('prj_b_w2', '项目B', [], [offlineRun]);
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(status as never);
+    let diffCalls = 0;
+    const diffSpy = vi
+      .spyOn(learningsApi, 'getOptimizationRunDiff')
+      .mockImplementation((() => {
+        diffCalls += 1;
+        if (diffCalls <= 2) {
+          return Promise.resolve({
+            runId: 'por_hist_offline_w2',
+            projectId: 'prj_b_w2',
+            branchName: 'agent/t-opt-old',
+            status: 'auto_merged',
+            totalAdditions: 5,
+            totalDeletions: 1,
+            cleaned: true,
+            offlineHost: true,
+            files: [],
+          });
+        }
+        return Promise.resolve({
+          runId: 'por_hist_offline_w2',
+          projectId: 'prj_b_w2',
+          branchName: 'agent/t-opt-old',
+          status: 'auto_merged',
+          totalAdditions: 5,
+          totalDeletions: 1,
+          cleaned: false,
+          source: 'commit' as const,
+          files: [
+            {
+              path: 'apps/web/src/features/board/KanbanBoardPage.tsx',
+              additions: 5,
+              deletions: 1,
+              patch: '@@ -1 +1,2 @@\n+host back online commit diff',
+            },
+          ],
+        });
+      }) as never);
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={[]} onOpenTask={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+      await Promise.resolve();
+    });
+    // Hide the bulky history row's diff behind the run row in the backlog/history section.
+    const row = container.querySelector('[data-testid="opt-run-row-por_hist_offline_w2"]')!;
+    expect(row).toBeTruthy();
+    const viewDiffBtn = Array.from(row.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('查看变更 Diff'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      viewDiffBtn.click();
+      await Promise.resolve();
+    });
+    expect(diffSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('宿主机当前离线');
+    const retryDiffBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试加载 Diff'),
+    ) as HTMLButtonElement;
+    expect(retryDiffBtn).toBeTruthy();
+    // In-place forced retry bypasses the offline cache (second call still offline in this mock).
+    await act(async () => {
+      retryDiffBtn.click();
+      await Promise.resolve();
+    });
+    expect(diffSpy).toHaveBeenCalledTimes(2);
+
+    // Collapsing and reopening must refetch (offline response was not kept as a durable cache).
+    const collapseBtn = Array.from(row.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('收起变更 Diff'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      collapseBtn.click();
+    });
+    const reopenDiffBtn = Array.from(row.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('查看变更 Diff'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      reopenDiffBtn.click();
+      await Promise.resolve();
+    });
+    expect(diffSpy).toHaveBeenCalledTimes(3);
+    expect(container.textContent).toContain('host back online commit diff');
+  });
+
+  it('reports honest error receipts for skipped_busy/failed self-optimization triggers and recovers on retry', async () => {
+    mockOptimizerBaseApis();
+    const status = makeOptimizerStatus('prj_s_w2', '项目S', [], []);
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(status as never);
+    const triggerScanSpy = vi
+      .spyOn(learningsApi, 'triggerScan')
+      .mockResolvedValueOnce({
+        ok: true,
+        runId: 'arun_busy',
+        status: 'skipped_busy',
+        taskId: null,
+      } as never)
+      .mockResolvedValueOnce({
+        ok: true,
+        runId: 'arun_failed',
+        status: 'failed',
+        taskId: null,
+      } as never)
+      .mockResolvedValueOnce({
+        ok: true,
+        runId: 'arun_ok',
+        status: 'woken',
+        taskId: 't-evo-prj_s_w2',
+        optimizationRunId: 'por_retry_ok',
+        runStatus: 'running',
+        disposalPolicy: 'review_card',
+        claimedFindingIds: ['pof_retry_ok'],
+      } as never);
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={[]} onOpenTask={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+      await Promise.resolve();
+    });
+    const clickGlobalScanMenuItem = async () => {
+      const splitCaret = container.querySelector(
+        'button[aria-label="展开更多巡检模式"]',
+      ) as HTMLButtonElement;
+      expect(splitCaret).toBeTruthy();
+      await act(async () => {
+        splitCaret.click();
+      });
+      const scanBtn = Array.from(container.querySelectorAll('button[role="menuitem"]')).find((b) =>
+        b.textContent?.includes('立即全局扫描优化'),
+      ) as HTMLButtonElement;
+      expect(scanBtn).toBeTruthy();
+      expect(scanBtn.disabled).toBe(false);
+      await act(async () => {
+        scanBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    // skipped_busy must surface an explicit error receipt, never a false success notice.
+    await clickGlobalScanMenuItem();
+    expect(triggerScanSpy).toHaveBeenNthCalledWith(1, 'prj_s_w2');
+    expect(container.textContent).toContain('重新发起自优化未执行（状态：运行中已跳过），请稍后重试');
+    expect(container.textContent).not.toContain('已触发 CC-AGENT');
+
+    // failed status must surface a failure receipt instead of silent completion.
+    await clickGlobalScanMenuItem();
+    expect(triggerScanSpy).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('重新发起自优化失败，请检查常驻管家状态后重试');
+
+    // Recovery: a later accepted run reports the real claimed IDs and run identity.
+    await clickGlobalScanMenuItem();
+    expect(triggerScanSpy).toHaveBeenCalledTimes(3);
+    expect(container.textContent).toContain('por_retry_ok');
+    expect(container.textContent).toContain('pof_retry_ok');
+    expect(container.textContent).not.toContain('重新发起自优化失败');
+    expect(container.textContent).not.toContain('重新发起自优化未执行');
+  });
 });

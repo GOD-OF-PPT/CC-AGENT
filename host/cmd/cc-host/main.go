@@ -1039,8 +1039,12 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 			sendResp(false, nil, err)
 			return
 		}
-		err := mgr.ResolveApproval(cmd)
-		sendResp(err == nil, map[string]any{"resolved": err == nil}, err)
+		if err := mgr.ResolveApproval(cmd); err != nil {
+			// Never attach resolved:true alongside ok:false when the decision was not accepted.
+			sendResp(false, nil, err)
+			return
+		}
+		sendResp(true, map[string]any{"resolved": true}, nil)
 
 	case protocol.WSFrameTypeSessionSetModel:
 		var cmd protocol.SessionSetModelCommand

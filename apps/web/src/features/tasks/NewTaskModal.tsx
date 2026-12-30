@@ -396,6 +396,16 @@ export function NewTaskModal({
   const selectedProject = projectId ? hostProjects.find((p) => p.id === projectId) ?? null : null;
   const isFreeChat = !selectedProject;
   const showModelPanel = sourceMode !== 'manual' || dispatchMode === 'single';
+  const selectedTeamTemplate = teamTemplates.find((t) => t.id === teamTemplateId);
+  const teamOrchestratorBinding = [...(selectedTeamTemplate?.roles ?? [])]
+    .reverse()
+    .find((r) => r.role === 'orchestrator');
+  const teamOrchestratorPermission =
+    teamOrchestratorBinding?.permissionLevel ?? 'auto_in_worktree';
+  const effectivePermissionLevel =
+    sourceMode === 'manual' && dispatchMode === 'team'
+      ? teamOrchestratorPermission
+      : permissionLevel;
   const selectedHostCli = !selectedChannel
     ? (selectedHost?.clis ?? []).find((c) => c.kind === harness)
     : undefined;
@@ -637,7 +647,7 @@ export function NewTaskModal({
               title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
               description: description.trim(),
               mode,
-              permissionLevel,
+              permissionLevel: teamOrchestratorPermission,
               teamTemplateId,
               role: 'orchestrator',
               watchdogEnabled,
@@ -1035,7 +1045,7 @@ export function NewTaskModal({
                 <span className="cc-nt-advanced-pills mono">
                   {sourceMode === 'manual' && dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
                   {!isFreeChat ? ` · ${mode === 'worktree' ? 'Worktree' : '主目录'}` : ''}
-                  {` · ${getLocalPermissionLabel(permissionLevel)}`}
+                  {` · ${getLocalPermissionLabel(effectivePermissionLevel)}`}
                   {watchdogEnabled ? ' · 24h 守护' : ''}
                 </span>
               </summary>
@@ -1416,7 +1426,8 @@ export function NewTaskModal({
                         <span className="cc-label">本地权限</span>
                         <StudioSelect
                           ariaLabel="选择权限档位"
-                          value={permissionLevel}
+                          value={effectivePermissionLevel}
+                          disabled={dispatchMode === 'team'}
                           onChange={(val) => {
                             permTouchedRef.current = true;
                             setPermissionLevel(val as PermissionLevel);
@@ -1428,7 +1439,12 @@ export function NewTaskModal({
                             { value: 'read_only', label: '只读（仅检索与只读命令）' },
                           ]}
                         />
-                        {permissionLevel === 'full_auto' && (
+                        {dispatchMode === 'team' && (
+                          <FieldHint tone="muted">
+                            团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。
+                          </FieldHint>
+                        )}
+                        {dispatchMode !== 'team' && permissionLevel === 'full_auto' && (
                           <FieldHint tone="warn">
                             极速模式将无限制自动运行提交、推送与部署命令（仍硬拦截关机/重启），请确保目标仓库有 Git 备份。
                           </FieldHint>

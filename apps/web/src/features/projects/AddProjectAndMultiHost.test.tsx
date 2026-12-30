@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   githubApi,
   hostsApi,
   projectsApi,
@@ -295,6 +296,400 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
     });
   });
 
+  it('shows explicit discovery failure reasons with retry guidance instead of false completion, then recovers on retry', async () => {
+    vi.spyOn(hostsApi, 'listDirs').mockResolvedValue({
+      hostId: 'hst_mac',
+      hostName: 'MAC-DEV',
+      os: 'darwin',
+      currentPath: '/Users/gordon/githome',
+      parentPath: '/Users/gordon',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [],
+      entries: [],
+    });
+    const discoverSpy = vi
+      .spyOn(projectsApi, 'discover')
+      .mockRejectedValueOnce(
+        new ApiError(
+          503,
+          '宿主机 MAC-DEV 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试',
+          { ok: false, code: 'host_offline', retryable: true },
+        ),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        syncedHosts: 1,
+        totalDiscovered: 4,
+        projectsDiscovered: 2,
+      });
+    const onWorkspaceDiscovered = vi.fn(async () => {});
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[MAC_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          onClose={vi.fn()}
+          onProjectAdded={vi.fn()}
+          onWorkspaceDiscovered={onWorkspaceDiscovered}
+        />,
+      );
+    });
+
+    const discoverTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('一键扫描发现'));
+    await act(async () => {
+      discoverTab!.click();
+    });
+    const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('立即扫描 MAC-DEV'),
+    );
+    expect(scanBtn).toBeTruthy();
+    await act(async () => {
+      scanBtn!.click();
+    });
+
+    expect(discoverSpy).toHaveBeenCalledTimes(1);
+    expect(onWorkspaceDiscovered).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain('扫描完成');
+    expect(container.textContent).toContain('扫描失败：');
+    expect(container.textContent).toContain('当前离线');
+    expect(container.textContent).toContain('重试');
+
+    // The scan button stays available so the user can retry immediately.
+    const retryBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('立即扫描 MAC-DEV'),
+    );
+    expect(retryBtn).toBeTruthy();
+    expect(retryBtn!.disabled).toBe(false);
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(discoverSpy).toHaveBeenCalledTimes(2);
+    expect(onWorkspaceDiscovered).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain('扫描失败：');
+    expect(container.textContent).toContain(
+      '扫描完成：在 MAC-DEV 新发现 2 个项目，同步 4 条本地会话。',
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('degrades offline host browsing/discovery honestly and keeps the filled form for retry after a 503', async () => {
+    const OFFLINE_HOST: HostItem = {
+      ...WIN_HOST,
+      id: 'hst_offline',
+      name: 'OFFLINE-NB',
+      online: false,
+      cloneRoot: 'E:/githome/offline-repo',
+    };
+    const listDirsSpy = vi.spyOn(hostsApi, 'listDirs').mockResolvedValue({
+      hostId: 'hst_offline',
+      hostName: 'OFFLINE-NB',
+      os: 'windows',
+      currentPath: 'E:/githome/offline-repo',
+      parentPath: 'E:/githome',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [],
+      entries: [],
+    });
+    const discoverSpy = vi.spyOn(projectsApi, 'discover').mockResolvedValue({
+      ok: true,
+      syncedHosts: 1,
+      totalDiscovered: 0,
+      projectsDiscovered: 0,
+    });
+    const createSpy = vi
+      .spyOn(projectsApi, 'create')
+      .mockRejectedValueOnce(
+        new ApiError(
+          503,
+          '宿主机 OFFLINE-NB 当前离线，请等待宿主机重新上线后重试',
+          { ok: false, code: 'host_offline', retryable: true },
+        ),
+      )
+      .mockResolvedValueOnce({
+        id: 'prj_offline_repo',
+        hostId: 'hst_offline',
+        name: 'offline-repo',
+        repoPath: 'E:/githome/offline-repo',
+        githubRepo: null,
+        defaultBranch: 'main',
+        safeCommands: [],
+        createdAt: '2026-12-18T15:00:00Z',
+      });
+    const onProjectAdded = vi.fn();
+    const onClose = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[OFFLINE_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_offline"
+          onClose={onClose}
+          onSelectHost={vi.fn()}
+          onProjectAdded={onProjectAdded}
+        />,
+      );
+    });
+
+    // Offline host is never queried for directories and the path/name derive from its own clone root.
+    expect(listDirsSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      '宿主机 OFFLINE-NB 当前离线，无法实时浏览文件夹；你仍可手动输入路径登记。',
+    );
+    const pathInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="宿主机目录路径"]',
+    )!;
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="自动取文件夹名，可自定义"]',
+    )!;
+    expect(pathInput.value).toBe('E:/githome/offline-repo');
+    expect(nameInput.value).toBe('offline-repo');
+
+    // Discover scan must stay disabled while the target host is offline.
+    const discoverTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('一键扫描发现'));
+    await act(async () => {
+      discoverTab!.click();
+    });
+    const scanBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('立即扫描 OFFLINE-NB'),
+    )!;
+    expect(scanBtn.disabled).toBe(true);
+    await act(async () => {
+      scanBtn.click();
+    });
+    expect(discoverSpy).not.toHaveBeenCalled();
+
+    // Manual path registration still works; a 503 keeps the draft intact with the failure reason.
+    const browseTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('浏览本机目录'));
+    await act(async () => {
+      browseTab!.click();
+    });
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith({
+      hostId: 'hst_offline',
+      name: 'offline-repo',
+      repoPath: 'E:/githome/offline-repo',
+    });
+    expect(onProjectAdded).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('当前离线');
+    expect(container.textContent).toContain('请等待宿主机重新上线后重试');
+    expect(
+      container.querySelector<HTMLInputElement>('input[aria-label="宿主机目录路径"]')!.value,
+    ).toBe('E:/githome/offline-repo');
+    expect(
+      container.querySelector<HTMLInputElement>('input[placeholder="自动取文件夹名，可自定义"]')!
+        .value,
+    ).toBe('offline-repo');
+
+    // Retrying from the retained form reuses the exact same hostId + canonical path.
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(createSpy).toHaveBeenLastCalledWith({
+      hostId: 'hst_offline',
+      name: 'offline-repo',
+      repoPath: 'E:/githome/offline-repo',
+    });
+    expect(onProjectAdded).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'prj_offline_repo', hostId: 'hst_offline' }),
+      { openNewChat: true },
+    );
+    expect(onClose).toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('keeps team dispatch permission bound to the template orchestrator binding, not the single form value', async () => {
+    vi.spyOn(hostsApi, 'listDirs').mockResolvedValue({
+      hostId: 'hst_mac',
+      hostName: 'MAC-DEV',
+      os: 'darwin',
+      currentPath: '/Users/gordon/githome',
+      parentPath: '/Users/gordon',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [],
+      entries: [],
+    });
+    vi.spyOn(teamsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'tpl_default_coding_team',
+          slug: 'default-coding-team',
+          name: '默认编码团队',
+          description: '5 角色模板',
+          isDefault: true,
+          createdAt: '2026-12-18T10:00:00Z',
+          updatedAt: '2026-12-18T10:00:00Z',
+          roles: [
+            {
+              role: 'orchestrator',
+              label: '旧编排',
+              harness: 'claude',
+              channelId: null,
+              model: 'opus',
+              effort: 'high',
+              permissionLevel: 'full_auto',
+              fallbacks: [],
+            },
+            {
+              role: 'implementer',
+              label: '实施者',
+              harness: 'claude',
+              channelId: null,
+              model: 'sonnet',
+              effort: 'high',
+              permissionLevel: 'auto_in_worktree',
+              fallbacks: [],
+            },
+            {
+              role: 'orchestrator',
+              label: '编排者',
+              harness: 'claude',
+              channelId: null,
+              model: 'opus',
+              effort: 'high',
+              permissionLevel: 'read_only',
+              fallbacks: [],
+            },
+          ],
+        },
+      ],
+    });
+    const createTaskSpy = vi.spyOn(tasksApi, 'create').mockResolvedValue({
+      id: 't_team_perm',
+      projectId: 'prj_mac_cc',
+      hostId: 'hst_mac',
+      title: '团队协同编码任务',
+      description: '',
+      status: 'running',
+      mode: 'worktree',
+      branchName: null,
+      worktreePath: '/Users/gordon/githome/CC-AGENT',
+      baseBranch: 'main',
+      harness: 'claude',
+      model: 'opus',
+      effort: 'high',
+      permissionLevel: 'read_only',
+      queueOrder: 0,
+      queuedOffline: false,
+      source: 'manual',
+      prUrl: null,
+      prNumber: null,
+      originalHarness: null,
+      originalModel: null,
+      createdAt: '2026-12-18T15:30:00Z',
+      updatedAt: '2026-12-18T15:30:00Z',
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <NewTaskModal
+          open
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          defaultProjectId="prj_mac_cc"
+          onClose={vi.fn()}
+          onTaskCreated={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Single mode starts at the form default, and the form can be switched to full_auto.
+    const permTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="选择权限档位"]',
+    )!;
+    expect(permTrigger).toBeTruthy();
+    await act(async () => {
+      permTrigger.click();
+    });
+    const fullAutoOpt = Array.from(
+      document.body.querySelectorAll<HTMLElement>('.cc-studio-select-opt'),
+    ).find((el) => el.textContent?.includes('极速'));
+    expect(fullAutoOpt).toBeTruthy();
+    await act(async () => {
+      fullAutoOpt!.click();
+    });
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="选择权限档位"]')!.textContent,
+    ).toContain('极速');
+
+    const teamBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('团队模板 (5 角色)'),
+    )!;
+    expect(teamBtn).toBeTruthy();
+    await act(async () => {
+      teamBtn.click();
+    });
+
+    // The template's last orchestrator binding is read_only, which locks the permission selector.
+    expect(container.textContent).toContain(
+      '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。',
+    );
+    const teamPermTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="选择权限档位"]',
+    )!;
+    expect(teamPermTrigger.disabled).toBe(true);
+    expect(teamPermTrigger.textContent).toContain('只读');
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createTaskSpy).toHaveBeenCalledTimes(1);
+    expect(createTaskSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'prj_mac_cc',
+        teamTemplateId: 'tpl_default_coding_team',
+        role: 'orchestrator',
+        permissionLevel: 'read_only',
+        asyncStart: true,
+      }),
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it('shows explicit target host picker, host-tagged project pills, and CLI warning in WorkbenchPage new-chat view', async () => {
     const onSelectHost = vi.fn();
     const onSelectSession = vi.fn();
@@ -577,6 +972,190 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       wbWinPill.click();
     });
     expect(onSelectWorkbenchHost).not.toHaveBeenCalledWith('hst_win');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('distinguishes same-name repositories across hosts by host tag and canonical path without cross-talk', async () => {
+    const onSelectHost = vi.fn();
+    const onSelectSession = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkbenchPage
+          selection={{ kind: 'new', projectId: null }}
+          detail={null}
+          detailLoading={false}
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          tasks={[]}
+          externalSessions={[]}
+          selectedHostId="hst_mac"
+          ws={null}
+          theme="light"
+          onSelectHost={onSelectHost}
+          onSelectSession={onSelectSession}
+          onRefreshWorkspace={async () => {}}
+          onRefreshDetail={async () => {}}
+          onDecideApproval={async () => {}}
+          onTakeoverExternal={async () => {}}
+          onTaskCreated={() => {}}
+          onOpenDiffReview={() => {}}
+          onOpenNewTask={() => {}}
+        />,
+      );
+    });
+
+    // Both "CC-AGENT" projects render as distinct pills tagged with their own host
+    // and canonical path, so identical repository names never visually collide.
+    const pills = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.cc-new-project-pill'),
+    ).filter(
+      (b) => b.querySelector('.cc-new-proj-pill-name')?.textContent?.trim() === 'CC-AGENT',
+    );
+    expect(pills).toHaveLength(2);
+    const macPill = pills.find(
+      (b) => b.querySelector('.cc-new-proj-host-tag')?.textContent?.trim() === 'MAC-DEV',
+    );
+    const winPill = pills.find(
+      (b) =>
+        b.querySelector('.cc-new-proj-host-tag')?.textContent?.trim() === 'DESKTOP-Q6CO5U9',
+    );
+    expect(macPill).toBeTruthy();
+    expect(winPill).toBeTruthy();
+    expect(macPill!.getAttribute('title')).toBe('[MAC-DEV] /Users/gordon/githome/CC-AGENT');
+    expect(winPill!.getAttribute('title')).toBe('[DESKTOP-Q6CO5U9] E:/githome/CC-AGENT');
+
+    // Choosing the WIN-host CC-AGENT pill must bind the WIN project id and switch the
+    // landing host, never reusing the MAC-host project with the same repository name.
+    await act(async () => {
+      winPill!.click();
+    });
+    expect(onSelectSession).toHaveBeenCalledWith({ kind: 'new', projectId: 'prj_win_cc' });
+    expect(onSelectHost).toHaveBeenCalledWith('hst_win');
+    expect(onSelectSession).not.toHaveBeenCalledWith({
+      kind: 'new',
+      projectId: 'prj_mac_cc',
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('locks duplicate submission while creating and keeps the filled draft on a 400 error before retrying', async () => {
+    vi.spyOn(hostsApi, 'listDirs').mockResolvedValue({
+      hostId: 'hst_mac',
+      hostName: 'MAC-DEV',
+      os: 'darwin',
+      currentPath: '/Users/gordon/githome/new-lab',
+      parentPath: '/Users/gordon/githome',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [],
+      entries: [],
+    });
+    let rejectFirst!: (err: unknown) => void;
+    const createSpy = vi
+      .spyOn(projectsApi, 'create')
+      .mockImplementationOnce(
+        () =>
+          new Promise<ProjectItem>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce({
+        id: 'prj_new_lab',
+        hostId: 'hst_mac',
+        name: 'new-lab',
+        repoPath: '/Users/gordon/githome/new-lab',
+        githubRepo: null,
+        defaultBranch: 'main',
+        safeCommands: [],
+        createdAt: '2026-12-18T16:00:00Z',
+      });
+    const onProjectAdded = vi.fn();
+    const onClose = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[MAC_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          onClose={onClose}
+          onProjectAdded={onProjectAdded}
+        />,
+      );
+    });
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith({
+      hostId: 'hst_mac',
+      name: 'new-lab',
+      repoPath: '/Users/gordon/githome/new-lab',
+    });
+
+    // While the create RPC is pending: inline busy label, disabled submit (no duplicate
+    // clicks), and blocked dismissal so the in-flight request is authoritative.
+    const submitBtn = container.querySelector<HTMLButtonElement>('form button[type="submit"]')!;
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.textContent).toContain('添加中…');
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.disabled,
+    ).toBe(true);
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    // A 400 validation failure preserves the filled path/name and surfaces the reason
+    // so the user can retry in place.
+    await act(async () => {
+      rejectFirst(new ApiError(400, 'Invalid project payload', { error: 'Invalid project payload' }));
+      await Promise.resolve();
+    });
+    expect(onProjectAdded).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Invalid project payload');
+    expect(
+      container.querySelector<HTMLInputElement>('input[aria-label="宿主机目录路径"]')!.value,
+    ).toBe('/Users/gordon/githome/new-lab');
+    expect(
+      container.querySelector<HTMLInputElement>('input[placeholder="自动取文件夹名，可自定义"]')!
+        .value,
+    ).toBe('new-lab');
+    expect(submitBtn.disabled).toBe(false);
+
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(createSpy).toHaveBeenLastCalledWith({
+      hostId: 'hst_mac',
+      name: 'new-lab',
+      repoPath: '/Users/gordon/githome/new-lab',
+    });
+    expect(onProjectAdded).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'prj_new_lab', hostId: 'hst_mac' }),
+      { openNewChat: true },
+    );
+    expect(onClose).toHaveBeenCalled();
 
     await act(async () => {
       root.unmount();

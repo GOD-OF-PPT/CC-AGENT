@@ -148,6 +148,8 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
     let sessionCookie = '';
     let csrfToken = '';
     let hostId = '';
+    let offlineHostId = '';
+    let scanFailureMode: 'ok' | 'timeout' | 'failed' = 'ok';
 
     async function apiJson<T>(
       pathname: string,
@@ -223,6 +225,24 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       });
       hostId = paired.data.hostId;
 
+      // Pair a second host without connecting WS so discovery can surface offline failure states
+      const offlinePairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'OFFLINE-HOST' },
+      });
+      const pairedOffline = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: offlinePairCode.data.code,
+          name: 'OFFLINE-HOST',
+          os: 'linux',
+          arch: 'amd64',
+          version: '0.4.0',
+          defaultCloneRoot: '/tmp/offline-root',
+        },
+      });
+      offlineHostId = pairedOffline.data.hostId;
+
       // Connect simulated Windows cc-host over WS
       const wsUrl = server.url.replace(/^http/, 'ws') + '/ws/host';
       hostWs = new WebSocket(wsUrl, {
@@ -278,6 +298,30 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       hostWs.on('message', (raw) => {
         const frame = JSON.parse(raw.toString()) as WSFrame;
         if (frame.type === 'external.scan') {
+          if (scanFailureMode === 'timeout') {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'external.report',
+                  { ok: false, error: 'Host RPC external.scan timed out after 10000ms' },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (scanFailureMode === 'failed') {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'external.report',
+                  { ok: false, error: 'scanner exploded while reading sessions' },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           hostWs!.send(
             JSON.stringify(
               createWSFrame(
@@ -542,6 +586,190 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       expect(dupCreate.status).toBe(200);
       expect(dupCreate.data.id).toBe(alphaProject.id);
       expect(dupCreate.data.alreadyExisted).toBe(true);
+    });
+
+    it('returns explicit 503 offline / 404 missing failures for one-click project discovery', async () => {
+      const offlineDiscover = await apiJson<{
+        ok: boolean;
+        error: string;
+        code: string;
+        retryable: boolean;
+        syncedHosts: number;
+        totalDiscovered: number;
+        projectsDiscovered: number;
+      }>('/api/projects/discover', {
+        method: 'POST',
+        body: { hostId: offlineHostId },
+      });
+      expect(offlineDiscover.status).toBe(503);
+      expect(offlineDiscover.data.ok).toBe(false);
+      expect(offlineDiscover.data.code).toBe('host_offline');
+      expect(offlineDiscover.data.retryable).toBe(true);
+      expect(offlineDiscover.data.syncedHosts).toBe(0);
+      expect(offlineDiscover.data.totalDiscovered).toBe(0);
+      expect(offlineDiscover.data.projectsDiscovered).toBe(0);
+      expect(offlineDiscover.data.error).toContain('OFFLINE-HOST');
+      expect(offlineDiscover.data.error).toContain('离线');
+      expect(offlineDiscover.data.error).toContain('重试');
+
+      const offlineExternalSync = await apiJson<{ ok: boolean; error: string; code: string }>(
+        '/api/external-sessions/sync',
+        {
+          method: 'POST',
+          body: { hostId: offlineHostId },
+        },
+      );
+      expect(offlineExternalSync.status).toBe(503);
+      expect(offlineExternalSync.data.ok).toBe(false);
+      expect(offlineExternalSync.data.code).toBe('host_offline');
+      expect(offlineExternalSync.data.error).toContain('重试');
+
+      const missingDiscover = await apiJson<{
+        ok: boolean;
+        error: string;
+        code: string;
+        retryable: boolean;
+      }>('/api/projects/discover', {
+        method: 'POST',
+        body: { hostId: 'hst_missing_w9' },
+      });
+      expect(missingDiscover.status).toBe(404);
+      expect(missingDiscover.data.ok).toBe(false);
+      expect(missingDiscover.data.code).toBe('host_not_found');
+      expect(missingDiscover.data.retryable).toBe(false);
+      expect(missingDiscover.data.error).toContain('宿主机');
+    });
+
+    it('surfaces host RPC timeout / discovery exceptions as explicit 504/502 failures instead of empty 200 success', async () => {
+      try {
+        scanFailureMode = 'timeout';
+        const timeoutDiscover = await apiJson<{
+          ok: boolean;
+          error: string;
+          code: string;
+          retryable: boolean;
+          syncedHosts: number;
+        }>('/api/projects/discover', {
+          method: 'POST',
+          body: { hostId },
+        });
+        expect(timeoutDiscover.status).toBe(504);
+        expect(timeoutDiscover.data.ok).toBe(false);
+        expect(timeoutDiscover.data.code).toBe('scan_timeout');
+        expect(timeoutDiscover.data.retryable).toBe(true);
+        expect(timeoutDiscover.data.syncedHosts).toBe(0);
+        expect(timeoutDiscover.data.error).toContain('超时');
+        expect(timeoutDiscover.data.error).toContain('重试');
+
+        scanFailureMode = 'failed';
+        const failedDiscover = await apiJson<{
+          ok: boolean;
+          error: string;
+          code: string;
+          retryable: boolean;
+        }>('/api/external-sessions/sync', {
+          method: 'POST',
+          body: { hostId },
+        });
+        expect(failedDiscover.status).toBe(502);
+        expect(failedDiscover.data.ok).toBe(false);
+        expect(failedDiscover.data.code).toBe('scan_failed');
+        expect(failedDiscover.data.retryable).toBe(true);
+        expect(failedDiscover.data.error).toContain('扫描失败');
+        expect(failedDiscover.data.error).toContain('重试');
+
+        // Global sync with one offline host and one timed-out online host must not report 200 success.
+        scanFailureMode = 'timeout';
+        const globalFailed = await apiJson<{
+          ok: boolean;
+          error: string;
+          code: string;
+          syncedHosts: number;
+          failures: Array<{ code: string; hostName?: string | null }>;
+        }>('/api/projects/discover', {
+          method: 'POST',
+          body: {},
+        });
+        expect(globalFailed.status).toBe(504);
+        expect(globalFailed.data.ok).toBe(false);
+        expect(globalFailed.data.code).toBe('scan_timeout');
+        expect(globalFailed.data.syncedHosts).toBe(0);
+        expect(globalFailed.data.failures.map((f) => f.code)).toEqual(
+          expect.arrayContaining(['host_offline', 'scan_timeout']),
+        );
+        expect(globalFailed.data.error).toContain('重试');
+      } finally {
+        scanFailureMode = 'ok';
+      }
+
+      // Recovery: subsequent successful scan must still return the unchanged 200 success contract.
+      const recovered = await apiJson<{
+        ok: boolean;
+        syncedHosts: number;
+        totalDiscovered: number;
+        projectsDiscovered: number;
+      }>('/api/projects/discover', {
+        method: 'POST',
+        body: { hostId },
+      });
+      expect(recovered.status).toBe(200);
+      expect(recovered.data.ok).toBe(true);
+      expect(recovered.data.syncedHosts).toBe(1);
+    });
+
+    it('isolates identical repo paths per host so same-name repositories never cross-register', async () => {
+      const onlineProjects = await apiJson<{
+        items: Array<{ id: string; hostId: string; repoPath: string }>;
+      }>(`/api/projects?hostId=${hostId}`);
+      const alpha = onlineProjects.data.items.find((p) => p.repoPath.endsWith('alpha-repo'));
+      expect(alpha).toBeDefined();
+
+      // The same canonical repo path registered on a different host must create an
+      // independent project row instead of reusing the first host's project.
+      const crossHostCreate = await apiJson<{
+        id: string;
+        hostId: string;
+        repoPath: string;
+        alreadyExisted?: boolean;
+      }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId: offlineHostId,
+          name: 'alpha-repo',
+          repoPath: 'E:/githome/alpha-repo',
+        },
+      });
+      expect(crossHostCreate.status).toBe(201);
+      expect(crossHostCreate.data.id).not.toBe(alpha!.id);
+      expect(crossHostCreate.data.hostId).toBe(offlineHostId);
+      expect(crossHostCreate.data.alreadyExisted).toBeUndefined();
+
+      // Re-registering the path on the same second host stays idempotent and never
+      // touches the first host's project.
+      const sameHostAgain = await apiJson<{ id: string; alreadyExisted?: boolean }>(
+        '/api/projects',
+        {
+          method: 'POST',
+          body: {
+            hostId: offlineHostId,
+            name: 'alpha-repo-duplicate',
+            repoPath: 'E:/githome/alpha-repo/',
+          },
+        },
+      );
+      expect(sameHostAgain.status).toBe(200);
+      expect(sameHostAgain.data.id).toBe(crossHostCreate.data.id);
+      expect(sameHostAgain.data.alreadyExisted).toBe(true);
+
+      const offlineProjects = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
+        `/api/projects?hostId=${offlineHostId}`,
+      );
+      expect(offlineProjects.data.items.map((p) => p.id)).toEqual([crossHostCreate.data.id]);
+      const onlineAgain = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
+        `/api/projects?hostId=${hostId}`,
+      );
+      expect(onlineAgain.data.items.some((p) => p.id === crossHostCreate.data.id)).toBe(false);
+      expect(onlineAgain.data.items.find((p) => p.id === alpha!.id)?.hostId).toBe(hostId);
     });
   });
 });

@@ -120,6 +120,7 @@ export interface CreateTaskInput {
   effort?: string;
   permissionLevel?: PermissionLevel;
   autoStart?: boolean;
+  queueAutoStart?: boolean;
   asyncStart?: boolean;
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
@@ -367,7 +368,8 @@ export class TaskService {
 
     const hostOnline = this.hub.isHostOnline(project.hostId);
 
-    // Resolve role-based executor when teamTemplateId is supplied without explicit harness override (FR-ROLE-03)
+    // Resolve role-based executor when teamTemplateId is supplied (FR-ROLE-03).
+    // Team role permissions are authoritative across every launch path.
     let resolvedHarness: HarnessKind = input.harness ?? 'codex';
     let resolvedChannelId: string | null = input.channelId?.trim() ? input.channelId.trim() : null;
     let resolvedModel = input.model ?? 'gpt-6.2-sol';
@@ -380,18 +382,23 @@ export class TaskService {
     });
     let resolvedPermission: PermissionLevel =
       input.permissionLevel ?? (isForcedReadOnlyRole ? 'read_only' : inheritedPermission);
+    const queueAutoStart = input.queueAutoStart ?? (input.autoStart !== false);
+    const queueDispatchOptions: Record<string, unknown> = { autoStart: queueAutoStart };
+    if (input.approveSetupHash) queueDispatchOptions.approveSetupHash = input.approveSetupHash;
+    if (input.skipSetupScript !== undefined) queueDispatchOptions.skipSetupScript = Boolean(input.skipSetupScript);
+    if (input.asyncStart !== undefined) queueDispatchOptions.asyncStart = Boolean(input.asyncStart);
 
-    if (template && !input.harness && !resolvedChannelId && effectiveRole) {
+    if (template && effectiveRole) {
       const resolved = await this.teamService.resolveTemplateRole(project.hostId, template, effectiveRole);
-      resolvedHarness = resolved.harness;
-      resolvedChannelId = resolved.channelId ?? null;
-      resolvedModel = input.model ?? resolved.model;
-      resolvedEffort = input.effort ?? resolved.effort;
-      resolvedPermission =
-        input.permissionLevel ??
-        (isForcedReadOnlyRole || resolved.permissionLevel === 'read_only'
-          ? 'read_only'
-          : inheritedPermission);
+      resolvedPermission = isForcedReadOnlyRole ? 'read_only' : resolved.permissionLevel;
+      if (!input.harness && !resolvedChannelId) {
+        resolvedHarness = resolved.harness;
+        resolvedChannelId = resolved.channelId ?? null;
+        resolvedModel = input.model ?? resolved.model;
+        resolvedEffort = input.effort ?? resolved.effort;
+      }
+    } else if (isForcedReadOnlyRole || effectiveRole === 'reviewer') {
+      resolvedPermission = 'read_only';
     }
 
     if (resolvedChannelId && hostOnline && !this.hub.hasHostCapability(project.hostId, 'channels.custom')) {
@@ -435,6 +442,7 @@ export class TaskService {
           ...(customCwd ? { customCwd } : {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
+          queueDispatch: queueDispatchOptions,
         },
       };
       if (teamTemplateId) {
@@ -714,7 +722,23 @@ export class TaskService {
           const [current] = await this.db.select().from(tasks)
             .where(and(eq(tasks.id, t.id), eq(tasks.status, 'queued'))).limit(1);
           if (!current) continue;
-          await this.dispatchTask(current, proj, true);
+          const ref =
+            current.sourceRefJson && typeof current.sourceRefJson === 'object'
+              ? (current.sourceRefJson as Record<string, unknown>)
+              : {};
+          const queueDispatch =
+            ref.queueDispatch && typeof ref.queueDispatch === 'object'
+              ? (ref.queueDispatch as Record<string, unknown>)
+              : {};
+          const autoStart = queueDispatch.autoStart !== false;
+          const worktreeOpts = {
+            ...(typeof queueDispatch.approveSetupHash === 'string' && queueDispatch.approveSetupHash.trim()
+              ? { approveSetupHash: queueDispatch.approveSetupHash.trim() }
+              : {}),
+            ...(queueDispatch.skipSetupScript === true ? { skipSetupScript: true } : {}),
+            ...(queueDispatch.asyncStart === true ? { asyncStart: true } : {}),
+          };
+          await this.dispatchTask(current, proj, autoStart, worktreeOpts);
         } catch (err) {
           await this.db
             .update(tasks)
@@ -755,7 +779,13 @@ export class TaskService {
     }
   }
 
-  async getDiff(task: TaskRow) {
+  async getDiff(task: TaskRow): Promise<{
+    files: unknown[];
+    totalAdditions: number;
+    totalDeletions: number;
+    noGitWorkspace?: boolean;
+    noGitReason?: string;
+  }> {
     const ref =
       task.sourceRefJson && typeof task.sourceRefJson === 'object'
         ? (task.sourceRefJson as Record<string, unknown>)
@@ -765,22 +795,43 @@ export class TaskService {
       ref?.nonGitFallback === true ||
       task.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX)
     ) {
-      return { files: [], totalAdditions: 0, totalDeletions: 0 };
+      return {
+        files: [],
+        totalAdditions: 0,
+        totalDeletions: 0,
+        noGitWorkspace: true,
+        noGitReason: ref?.freeChat === true || task.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX)
+          ? 'free_chat'
+          : 'non_git_fallback',
+      };
     }
     if (!task.worktreePath?.trim()) {
       throw new Error('任务缺少 Git 工作树路径');
     }
-    return this.hub.requestHost<{
-      files: unknown[];
-      totalAdditions: number;
-      totalDeletions: number;
-    }>(
-      task.hostId,
-      createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
-        worktreePath: task.worktreePath,
-        baseBranch: task.baseBranch,
-      }),
-    );
+    try {
+      return await this.hub.requestHost<{
+        files: unknown[];
+        totalAdditions: number;
+        totalDeletions: number;
+      }>(
+        task.hostId,
+        createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+          worktreePath: task.worktreePath,
+          baseBranch: task.baseBranch,
+        }),
+      );
+    } catch (err) {
+      if (isNotGitRepoError(err)) {
+        return {
+          files: [],
+          totalAdditions: 0,
+          totalDeletions: 0,
+          noGitWorkspace: true,
+          noGitReason: (err instanceof Error ? err.message : String(err ?? '')).slice(0, 400),
+        };
+      }
+      throw err;
+    }
   }
 
   async listFiles(task: TaskRow, subPath?: string) {
@@ -862,10 +913,13 @@ export class TaskService {
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    const effectiveWorktreePath = task.worktreePath?.trim();
     const effectiveBaseBranch = task.baseBranch || project?.defaultBranch || 'main';
     const effectiveBranchName = task.branchName || effectiveBaseBranch;
     if (!project || !effectiveWorktreePath) {
+      throw new Error('Task worktree is not initialized');
+    }
+    if (task.status === 'queued' && action !== 'discard') {
       throw new Error('Task worktree is not initialized');
     }
 
@@ -960,15 +1014,17 @@ export class TaskService {
       }
     }
 
+    const finishPayload: WorktreeFinishCommand & { mode?: WorktreeMode } = {
+      ...finishTarget,
+      action: wireAction,
+      commitMessage,
+      ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
+      ...(hostSupportsPushDeploy && effectiveDeployCmd ? { deployCommand: effectiveDeployCmd } : {}),
+      mode: task.mode as WorktreeMode,
+    };
     const res = await this.hub.requestHost<Record<string, unknown>>(
       task.hostId,
-      createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
-        ...finishTarget,
-        action: wireAction,
-        commitMessage,
-        ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
-        ...(hostSupportsPushDeploy && effectiveDeployCmd ? { deployCommand: effectiveDeployCmd } : {}),
-      }),
+      createWSFrame<WorktreeFinishCommand>('git.worktree.finish', finishPayload),
       effectiveDeployCmd || action === 'merge_push_deploy' ? 320_000 : 60_000,
     );
 
@@ -1027,7 +1083,7 @@ export class TaskService {
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    const effectiveWorktreePath = task.worktreePath?.trim();
     if (!effectiveWorktreePath) {
       throw new Error('Task worktree is not initialized');
     }
@@ -1058,7 +1114,7 @@ export class TaskService {
         safeCommands: mergedSafeCommands,
         timeoutSeconds: clampedTimeout,
       }),
-      (clampedTimeout + 15) * 1000,
+      (clampedTimeout + 20) * 1000,
     );
   }
 }

@@ -161,8 +161,17 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
 
   it('merges AGENTS.md rule fragments idempotently instead of overwriting the curated document', () => {
     expect(isFullAgentsMdDocument('<coding_guidelines>\n# Rules\n</coding_guidelines>')).toBe(true);
-    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n- a')).toBe(true);
-    expect(isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X')).toBe(true);
+    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n\n## 1. Architecture\n- a')).toBe(true);
+    expect(
+      isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X\n\n## 1. A\n- a'),
+    ).toBe(true);
+    expect(isFullAgentsMdDocument('---\nname: demo\n---\n\n# Demo')).toBe(true);
+    // Single-prefix rule fragments must never be mistaken for full documents
+    expect(isFullAgentsMdDocument('<!-- learned rule note -->\n- **Rule**: a single bullet')).toBe(false);
+    expect(isFullAgentsMdDocument('---\n- **Rule**: a single bullet')).toBe(false);
+    expect(isFullAgentsMdDocument('<coding_guidelines>\n- **Rule**: unclosed fragment')).toBe(false);
+    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n- a')).toBe(false);
+    expect(isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X')).toBe(false);
     expect(isFullAgentsMdDocument('- **Rule**: a single bullet')).toBe(false);
     expect(isFullAgentsMdDocument('## 2. Section\n- bullet')).toBe(false);
     expect(isFullAgentsMdDocument('   ')).toBe(false);

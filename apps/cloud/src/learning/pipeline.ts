@@ -822,6 +822,7 @@ export function correlateInteractionArcs(
     interface DraftArc {
       initialGoal: string;
       agentAttempt: string;
+      toolAttempt: string;
       interventions: string[];
       resolution: string;
       touchedFiles: Set<string>;
@@ -940,7 +941,7 @@ export function correlateInteractionArcs(
         iterationDepth: Math.max(1, interventionCount),
         userExcerpt: leadExcerpt,
         initialGoal: current.initialGoal.slice(0, 260),
-        agentAttemptSummary: current.agentAttempt.slice(0, 240),
+        agentAttemptSummary: (current.agentAttempt || current.toolAttempt).slice(0, 240),
         interventions: current.interventions.slice(0, 6),
         resolutionSummary: current.resolution.slice(0, 200),
         correlatedCommits: matchedCommits,
@@ -957,8 +958,14 @@ export function correlateInteractionArcs(
           for (const f of [...turn.touchedFiles, ...turn.referencedFiles]) {
             current.touchedFiles.add(f);
           }
-          if (!current.agentAttempt && turn.humanIntentText) {
-            current.agentAttempt = turn.humanIntentText.slice(0, 240);
+          // Assistant replies are the authoritative attempt summary; tool output is only
+          // a fallback when the conversation history contains no assistant reply at all.
+          if (turn.role === 'assistant') {
+            if (!current.agentAttempt && turn.humanIntentText) {
+              current.agentAttempt = turn.humanIntentText.slice(0, 240);
+            }
+          } else if (!current.toolAttempt && turn.humanIntentText) {
+            current.toolAttempt = turn.humanIntentText.slice(0, 240);
           }
           if (turn.toolError) {
             current.extraWeight = Math.min(3, current.extraWeight + 1);
@@ -1041,6 +1048,7 @@ export function correlateInteractionArcs(
         current = {
           initialGoal: turn.humanIntentText.slice(0, 260),
           agentAttempt: '',
+          toolAttempt: '',
           interventions:
             turnWeight >= 2 ? [turn.humanIntentText.slice(0, 220)] : [],
           resolution: '',

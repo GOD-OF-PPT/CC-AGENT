@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -16,6 +16,7 @@ import {
   hostEvents,
   projects,
   sessions,
+  taskHandoffContracts,
   tasks,
   type PreparedHandoffRecord,
   type StagedSwitchState,
@@ -36,6 +37,8 @@ import {
 import {
   buildLazyEventDetail,
   coalesceTaskEventsForWire,
+  collectCodexQuestionReplySecretAnswers,
+  sanitizeCodexQuestionReplySecrets,
   sortAndFilterTaskEvents,
   type WireTaskEvent,
 } from '../sessions/wireProjection.js';
@@ -53,6 +56,183 @@ import {
 } from '../learning/service.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
+
+type AcceptanceSummary = {
+  id: string;
+  sourceTaskId: string;
+  reviewerTaskId: string;
+  reviewerTitle: string | null;
+  reviewerHarness: string | null;
+  reviewerModel: string | null;
+  reviewerStatus: string | null;
+  correlationId: string;
+  triggerMode: string;
+  criteria: string;
+  disposalPolicy: string;
+  deployCommand: string | null;
+  reworkPolicy: string;
+  maxRounds: number;
+  currentRound: number;
+  autoCreatedReviewer: boolean;
+  status: string;
+  lastSummary: string | null;
+  verdictSummary: string | null;
+  findings: unknown[];
+  disposalResult: Record<string, unknown>;
+  pendingApprovalId: string | null;
+  escalationReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type TaskLite = {
+  id: string;
+  title: string;
+  harness: string;
+  model: string;
+  status: string;
+};
+
+function acceptanceEscalationReason(status: string, verdictSummary: string | null, lastSummary: string | null): string | null {
+  if (status !== 'escalated') return null;
+  return verdictSummary || lastSummary || null;
+}
+
+function acceptanceSummaryFromHandoffOverview(
+  raw: Record<string, unknown>,
+): AcceptanceSummary | null {
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const sourceTaskId = typeof raw.sourceTaskId === 'string' ? raw.sourceTaskId : '';
+  const reviewerTaskId = typeof raw.reviewerTaskId === 'string' ? raw.reviewerTaskId : '';
+  if (!id || !sourceTaskId || !reviewerTaskId) return null;
+  const status = typeof raw.status === 'string' ? raw.status : 'armed';
+  const verdictSummary = typeof raw.verdictSummary === 'string' ? raw.verdictSummary : null;
+  const lastSummary = typeof raw.lastSummary === 'string' ? raw.lastSummary : null;
+  const rawEscalation =
+    typeof raw.escalationReason === 'string' ? raw.escalationReason : null;
+  return {
+    id,
+    sourceTaskId,
+    reviewerTaskId,
+    reviewerTitle: typeof raw.reviewerTitle === 'string' ? raw.reviewerTitle : null,
+    reviewerHarness: typeof raw.reviewerHarness === 'string' ? raw.reviewerHarness : null,
+    reviewerModel: typeof raw.reviewerModel === 'string' ? raw.reviewerModel : null,
+    reviewerStatus: typeof raw.reviewerStatus === 'string' ? raw.reviewerStatus : null,
+    correlationId: typeof raw.correlationId === 'string' ? raw.correlationId : '',
+    triggerMode: typeof raw.triggerMode === 'string' ? raw.triggerMode : 'on_turn_settle',
+    criteria: typeof raw.criteria === 'string' ? raw.criteria : '',
+    disposalPolicy: typeof raw.disposalPolicy === 'string' ? raw.disposalPolicy : 'merge_push_deploy',
+    deployCommand: typeof raw.deployCommand === 'string' ? raw.deployCommand : null,
+    reworkPolicy: typeof raw.reworkPolicy === 'string' ? raw.reworkPolicy : 'auto_return',
+    maxRounds: typeof raw.maxRounds === 'number' ? raw.maxRounds : 5,
+    currentRound: typeof raw.currentRound === 'number' ? raw.currentRound : 0,
+    autoCreatedReviewer: raw.autoCreatedReviewer === true,
+    status,
+    lastSummary,
+    verdictSummary,
+    findings: Array.isArray(raw.findings) ? raw.findings : [],
+    disposalResult:
+      raw.disposalResult && typeof raw.disposalResult === 'object' && !Array.isArray(raw.disposalResult)
+        ? (raw.disposalResult as Record<string, unknown>)
+        : {},
+    pendingApprovalId: typeof raw.pendingApprovalId === 'string' ? raw.pendingApprovalId : null,
+    escalationReason:
+      rawEscalation ?? acceptanceEscalationReason(status, verdictSummary, lastSummary),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+async function loadAcceptanceSummariesByTaskIds(
+  db: AppDb,
+  taskRows: ReadonlyArray<TaskLite>,
+): Promise<Map<string, AcceptanceSummary>> {
+  const result = new Map<string, AcceptanceSummary>();
+  if (taskRows.length === 0) return result;
+  const ids = taskRows.map((t) => t.id);
+  const contracts = await db
+    .select()
+    .from(taskHandoffContracts)
+    .where(inArray(taskHandoffContracts.sourceTaskId, ids))
+    .orderBy(desc(taskHandoffContracts.updatedAt));
+  if (contracts.length === 0) return result;
+
+  // latest contract per source task (ordered by updatedAt DESC)
+  const latestBySource = new Map<string, (typeof contracts)[number]>();
+  for (const contract of contracts) {
+    if (!latestBySource.has(contract.sourceTaskId)) {
+      latestBySource.set(contract.sourceTaskId, contract);
+    }
+  }
+
+  const taskById = new Map<string, TaskLite>();
+  for (const row of taskRows) {
+    taskById.set(row.id, {
+      id: row.id,
+      title: row.title,
+      harness: row.harness,
+      model: row.model,
+      status: row.status,
+    });
+  }
+  const missingReviewerIds = Array.from(
+    new Set(
+      Array.from(latestBySource.values())
+        .map((c) => c.reviewerTaskId)
+        .filter((rid) => !taskById.has(rid)),
+    ),
+  );
+  if (missingReviewerIds.length > 0) {
+    const extraReviewers = await db
+      .select({
+        id: tasks.id,
+        title: tasks.title,
+        harness: tasks.harness,
+        model: tasks.model,
+        status: tasks.status,
+      })
+      .from(tasks)
+      .where(inArray(tasks.id, missingReviewerIds));
+    for (const reviewer of extraReviewers) {
+      taskById.set(reviewer.id, reviewer);
+    }
+  }
+
+  for (const [sourceTaskId, c] of latestBySource) {
+    const reviewer = taskById.get(c.reviewerTaskId);
+    result.set(sourceTaskId, {
+      id: c.id,
+      sourceTaskId: c.sourceTaskId,
+      reviewerTaskId: c.reviewerTaskId,
+      reviewerTitle: reviewer?.title ?? null,
+      reviewerHarness: reviewer?.harness ?? null,
+      reviewerModel: reviewer?.model ?? null,
+      reviewerStatus: reviewer?.status ?? null,
+      correlationId: c.correlationId,
+      triggerMode: c.triggerMode,
+      criteria: c.criteria,
+      disposalPolicy: c.disposalPolicy,
+      deployCommand: c.deployCommand ?? null,
+      reworkPolicy: c.reworkPolicy,
+      maxRounds: c.maxRounds,
+      currentRound: c.currentRound,
+      autoCreatedReviewer: c.autoCreatedReviewer,
+      status: c.status,
+      lastSummary: c.lastSummary ?? null,
+      verdictSummary: c.verdictSummary ?? null,
+      findings: Array.isArray(c.findingsJson) ? c.findingsJson : [],
+      disposalResult:
+        c.disposalResultJson && typeof c.disposalResultJson === 'object' && !Array.isArray(c.disposalResultJson)
+          ? (c.disposalResultJson as Record<string, unknown>)
+          : {},
+      pendingApprovalId: c.pendingApprovalId ?? null,
+      escalationReason: acceptanceEscalationReason(c.status, c.verdictSummary ?? null, c.lastSummary ?? null),
+      createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
+      updatedAt: c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt),
+    });
+  }
+  return result;
+}
 
 async function loadTaskDetailWireEvents(
   db: AppDb,
@@ -206,6 +386,8 @@ const putGoalSchema = z.object({
 
 const sendMessageSchema = z.object({
   prompt: z.string().min(1).max(200_000),
+  /** Raw Host wire prompt when `prompt` is a redacted visible event (e.g. Codex secret question replies). */
+  wirePromptOverride: z.string().min(1).max(200_000).optional(),
   dispatchMode: z.enum(['auto', 'queue', 'steer']).optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
@@ -423,7 +605,7 @@ const implementImageSchema = z.object({
   prompt: z.string().max(10_000).optional(),
 });
 
-function formatTask(t: TaskRow) {
+function formatTask(t: TaskRow, acceptance?: AcceptanceSummary | null) {
   return {
     id: t.id,
     projectId: t.projectId,
@@ -431,6 +613,18 @@ function formatTask(t: TaskRow) {
     title: t.title,
     description: t.description,
     status: t.status,
+    ...(acceptance
+      ? {
+          acceptance,
+          handoffContractId: acceptance.id,
+          handoffStatus: acceptance.status,
+          currentRound: acceptance.currentRound,
+          maxRounds: acceptance.maxRounds,
+          reviewerTaskId: acceptance.reviewerTaskId,
+          verdictSummary: acceptance.verdictSummary,
+          escalationReason: acceptance.escalationReason,
+        }
+      : {}),
     mode: t.mode,
     branchName: t.branchName,
     worktreePath: t.worktreePath,
@@ -574,7 +768,10 @@ export function createTaskRoutes(
       return true;
     });
 
-    return c.json({ items: filtered.map(formatTask) });
+    const acceptanceByTaskId = await loadAcceptanceSummariesByTaskIds(db, filtered);
+    return c.json({
+      items: filtered.map((t) => formatTask(t, acceptanceByTaskId.get(t.id) ?? null)),
+    });
   });
 
   router.post('/', async (c) => {
@@ -749,9 +946,21 @@ export function createTaskRoutes(
       : canLoadExternalHistory
         ? 'ext:initial'
         : null;
+    const overviewFirst =
+      handoffOverview &&
+      Array.isArray(handoffOverview.asSource) &&
+      handoffOverview.asSource[0] &&
+      typeof handoffOverview.asSource[0] === 'object'
+        ? (handoffOverview.asSource[0] as Record<string, unknown>)
+        : null;
+    let acceptance = overviewFirst ? acceptanceSummaryFromHandoffOverview(overviewFirst) : null;
+    if (!acceptance) {
+      const fallbackMap = await loadAcceptanceSummariesByTaskIds(db, [task]);
+      acceptance = fallbackMap.get(task.id) ?? null;
+    }
 
     return c.json({
-      task: formatTask(task),
+      task: formatTask(task, acceptance),
       sessions: taskSessions,
       events: pageEvents,
       eventsPagination: {
@@ -817,13 +1026,31 @@ export function createTaskRoutes(
       .where(eq(hostEvents.taskId, id))
       .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
     const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const rawIdToWireIndex = new Map<string, number>();
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents, rawIdToWireIndex);
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
 
     const anchorId = before.startsWith('ev:') ? before.slice(3) : '';
-    const anchorIdx = anchorId
+    let anchorIdx = anchorId
       ? allWireEvents.findIndex((e) => e.id === anchorId)
       : allWireEvents.length;
+    if (anchorId && anchorIdx < 0) {
+      // Tail windows may expose a coalesced event whose first raw chunk differs from the full-history
+      // run first id; resolve the raw event id to the wire event that absorbed it.
+      const mapped = rawIdToWireIndex.get(anchorId);
+      if (mapped !== undefined) anchorIdx = mapped;
+    }
+    if (anchorId && anchorIdx < 0) {
+      // Unknown cursor must never be mistaken for reaching the start (which would jump to external history).
+      return c.json({
+        kind: 'events' as const,
+        events: [],
+        hasMore: false,
+        nextCursor: null,
+        totalEvents: allWireEvents.length,
+        historyTruncatedByHost: false,
+      });
+    }
 
     if (anchorIdx <= 0) {
       if (canLoadExternalHistory && externalService) {
@@ -1187,6 +1414,20 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
+      // Codex async secret replies separate the redacted visible prompt persisted/broadcast to clients
+      // from the raw Host wire prompt (`wirePromptOverride`). Older clients that still send raw
+      // `<send_user_message_question_reply>` XML are sanitized here as well.
+      const sanitizedIncomingPrompt = sanitizeCodexQuestionReplySecrets(parsed.data.prompt);
+      let visiblePromptBase = sanitizedIncomingPrompt.text;
+      const wirePromptOverride =
+        parsed.data.wirePromptOverride?.trim() ||
+        (sanitizedIncomingPrompt.changed ? parsed.data.prompt : undefined);
+      if (wirePromptOverride && visiblePromptBase !== wirePromptOverride) {
+        for (const secret of collectCodexQuestionReplySecretAnswers(wirePromptOverride)) {
+          if (secret) visiblePromptBase = visiblePromptBase.split(secret).join('••••••');
+        }
+      }
+
       let contractPromptSuffix = '';
       if (parsed.data.handoffContract && mcpService) {
         const armed = await mcpService.requestTaskAcceptance({
@@ -1215,7 +1456,7 @@ export function createTaskRoutes(
       }
 
       let activeTask = task;
-      const msgGoalSlash = extractGoalSlashCommand(parsed.data.prompt);
+      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
       const wantsMsgGoal = Boolean(
         parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
       );
@@ -1223,7 +1464,7 @@ export function createTaskRoutes(
         const objectiveText =
           parsed.data.goal?.objective?.trim() ||
           msgGoalSlash.objective ||
-          parsed.data.prompt.trim();
+          visiblePromptBase.trim();
         await goalEngine.configureGoal(activeTask.id, {
           action: 'arm',
           objective: objectiveText,
@@ -1243,7 +1484,7 @@ export function createTaskRoutes(
       }
 
       const strippedPrompt =
-        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : parsed.data.prompt;
+        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
       const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
 
       // Timing ①: explicit `/handoff [focus]` while running interrupts the active session & pauses Goal Mode first
@@ -1296,6 +1537,12 @@ export function createTaskRoutes(
       }
 
       if (parsed.data.dispatchMode === 'queue') {
+        if (wirePromptOverride) {
+          return c.json(
+            { error: '包含敏感回答的消息必须立即投递给 Host，不支持排队发送' },
+            400,
+          );
+        }
         const queued = await sessionService.enqueueMessage(
           activeTask.id,
           effectiveRawPrompt,
@@ -1305,7 +1552,11 @@ export function createTaskRoutes(
         return c.json(queued, 202);
       }
 
-      if (parsed.data.dispatchMode === 'steer' && !interruptedRunningForExplicitHandoff) {
+      if (
+        parsed.data.dispatchMode === 'steer' &&
+        !interruptedRunningForExplicitHandoff &&
+        !wirePromptOverride
+      ) {
         const steered = await sessionService.steerMessage(
           activeTask,
           effectiveRawPrompt,
@@ -1324,6 +1575,11 @@ export function createTaskRoutes(
         parsed.data.chips,
         activeTask.harness as HarnessKind,
       );
+      const wireOverrideWithSuffix = wirePromptOverride
+        ? contractPromptSuffix && !wirePromptOverride.endsWith(contractPromptSuffix)
+          ? `${wirePromptOverride}${contractPromptSuffix}`
+          : wirePromptOverride
+        : undefined;
       const res = await sessionService.sendMessage(
         activeTask,
         composedPrompt,
@@ -1333,6 +1589,8 @@ export function createTaskRoutes(
         c.req.header('user-agent'),
         parsed.data.chips,
         parsed.data.collaborationMode,
+        undefined,
+        wireOverrideWithSuffix ? { wirePromptOverride: wireOverrideWithSuffix } : undefined,
       );
       return c.json(res);
     } catch (err) {

@@ -141,6 +141,94 @@ function slimObjectFields(
 }
 
 /**
+ * Masks `answer` fields marked as `isSecret` inside `<send_user_message_question_reply>`
+ * XML payloads. This keeps legacy or echoed replies redacted even when the original
+ * question event has scrolled outside the bounded tail window.
+ */
+export function collectCodexQuestionReplySecretAnswers(rawText: string): string[] {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) return [];
+  const secrets = new Set<string>();
+  const re = /<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(rawText)) !== null) {
+    const trimmed = match[1]?.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      if (obj.isSecret !== true && obj.is_secret !== true) continue;
+      const answer = obj.answer;
+      if (Array.isArray(answer)) {
+        for (const item of answer) {
+          const s = String(item ?? '').trim();
+          if (s && s !== '••••••') secrets.add(s);
+        }
+      } else {
+        const s = String(answer ?? '').trim();
+        if (s && s !== '••••••') secrets.add(s);
+      }
+    }
+  }
+  return Array.from(secrets);
+}
+
+export function sanitizeCodexQuestionReplySecrets(rawText: string): {
+  text: string;
+  changed: boolean;
+} {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) {
+    return { text: rawText, changed: false };
+  }
+  let changed = false;
+  const text = rawText.replace(
+    /(<send_user_message_question_reply\b[^>]*>)([\s\S]*?)(<\/send_user_message_question_reply>)/gi,
+    (full, open: string, inner: string, close: string) => {
+      const trimmed = inner.trim();
+      if (!trimmed) return full;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return full;
+      }
+      const wasArray = Array.isArray(parsed);
+      const entries = wasArray ? (parsed as unknown[]) : [parsed];
+      let localChanged = false;
+      const nextEntries = entries.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const obj = entry as Record<string, unknown>;
+        const isSecret = obj.isSecret === true || obj.is_secret === true;
+        if (!isSecret) return entry;
+        const answer = obj.answer;
+        const alreadyMasked =
+          answer === '••••••' ||
+          (Array.isArray(answer) && answer.length > 0 && answer.every((x) => x === '••••••'));
+        if (!alreadyMasked) localChanged = true;
+        return {
+          ...obj,
+          isSecret: true,
+          answer: Array.isArray(answer) ? ['••••••'] : '••••••',
+        };
+      });
+      if (!localChanged) return full;
+      changed = true;
+      const serialized = JSON.stringify(wasArray ? nextEntries : nextEntries[0]);
+      const leadingWs = inner.match(/^\s*/)?.[0] ?? '';
+      const trailingWs = inner.match(/\s*$/)?.[0] ?? '';
+      return `${open}${leadingWs}${serialized}${trailingWs}${close}`;
+    },
+  );
+  return { text, changed };
+}
+
+/**
  * Projects a persisted event payload into a slim wire representation.
  * Never mutates the original object stored in PostgreSQL `host_events`.
  */
@@ -149,6 +237,17 @@ export function projectEventPayloadForWire(
   seq: number,
   payload: unknown,
 ): unknown {
+  if (eventType === 'message') {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    const rec = payload as Record<string, unknown>;
+    if (rec.role === 'user' && typeof rec.text === 'string') {
+      const sanitized = sanitizeCodexQuestionReplySecrets(rec.text);
+      if (sanitized.changed) {
+        return { ...rec, text: sanitized.text };
+      }
+    }
+    return payload;
+  }
   if (
     eventType !== 'tool_call' &&
     eventType !== 'tool_result' &&
@@ -326,8 +425,9 @@ export function sortAndFilterTaskEvents<
   });
 
   // 3. Within each contiguous run of positive host seqs between synthetic (< 0) turn boundaries,
-  //    preserve session appearance order and sort strictly by monotonic `seq ASC` so microsecond
-  //    async DB insert jitter never scrambles streaming token chunks.
+  //    sort strictly by monotonic `seq ASC` so microsecond async DB insert jitter never scrambles
+  //    streaming token chunks. This ordering is window-independent: any tail slice keeps the same
+  //    relative order as the full task history, so coalesced run boundaries stay cursor-stable.
   const out: T[] = [];
   let i = 0;
   while (i < filtered.length) {
@@ -341,16 +441,10 @@ export function sortAndFilterTaskEvents<
       j++;
     }
     const run = filtered.slice(i, j);
-    const sessionOrder = new Map<string, number>();
-    for (const item of run) {
-      const sk = item.sessionId ?? '';
-      if (!sessionOrder.has(sk)) sessionOrder.set(sk, sessionOrder.size);
-    }
     run.sort((a, b) => {
-      const sa = sessionOrder.get(a.sessionId ?? '') ?? 0;
-      const sb = sessionOrder.get(b.sessionId ?? '') ?? 0;
-      if (sa !== sb) return sa - sb;
-      return Number(a.seq) - Number(b.seq);
+      const seqDiff = Number(a.seq) - Number(b.seq);
+      if (seqDiff !== 0) return seqDiff;
+      return tsMs(a.createdAt) - tsMs(b.createdAt);
     });
     out.push(...run);
     i = j;
@@ -394,7 +488,10 @@ export function coalesceTaskEventsForWire<
     payloadJson: unknown;
     createdAt: Date | string;
   },
->(orderedEvents: readonly T[]): WireTaskEvent[] {
+>(
+  orderedEvents: readonly T[],
+  rawIdToWireIndex?: Map<string, number>,
+): WireTaskEvent[] {
   const out: WireTaskEvent[] = [];
 
   for (const e of orderedEvents) {
@@ -446,6 +543,7 @@ export function coalesceTaskEventsForWire<
       };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
+      rawIdToWireIndex?.set(e.id, out.length - 1);
       continue;
     }
 
@@ -484,6 +582,7 @@ export function coalesceTaskEventsForWire<
       };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
+      rawIdToWireIndex?.set(e.id, out.length - 1);
       continue;
     }
 
@@ -495,6 +594,7 @@ export function coalesceTaskEventsForWire<
       payload,
       createdAt,
     });
+    rawIdToWireIndex?.set(e.id, out.length - 1);
   }
 
   return out;
