@@ -6534,24 +6534,30 @@ export function WorkbenchPage({
                         <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
                           {activeHosts.map((h) => {
                             const isTarget = activeHost?.id === h.id;
+                            const isLockedByProject = Boolean(
+                              draftProject && draftProject.hostId !== h.id,
+                            );
                             const hCli = !activeDraftCh
                               ? (h.clis ?? []).find((c) => c.kind === draftHarness)
                               : undefined;
-                            const missingCli = Boolean(hCli && !hCli.installed);
+                            const missingCli =
+                              !isLockedByProject && Boolean(hCli && !hCli.installed);
                             const osShort = formatHostOsShort(h.os);
                             return (
                               <button
                                 key={h.id}
                                 type="button"
-                                className={`cc-new-harness-pill ${isTarget ? 'active' : ''}`}
+                                disabled={isLockedByProject}
+                                className={`cc-new-harness-pill ${isTarget ? 'active' : ''}${isLockedByProject ? ' is-locked' : ''}`}
                                 aria-pressed={isTarget}
-                                title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
+                                title={
+                                  isLockedByProject
+                                    ? `${h.name} (${h.os}/${h.arch}) · 已锁定：当前项目「${draftProject!.name}」绑定在 ${activeHost?.name ?? draftProject!.hostId}，请先切回「自由对话」后再切换宿主机`
+                                    : `${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`
+                                }
                                 onClick={() => {
+                                  if (isLockedByProject) return;
                                   onSelectHost(h.id);
-                                  if (draftProject && draftProject.hostId !== h.id) {
-                                    setDraftProjectId('');
-                                    onSelectSession({ kind: 'new', projectId: null });
-                                  }
                                   if (!draftChannelId) {
                                     const cat = resolveHarnessModels(modelCatalogs, h.id, draftHarness);
                                     setDraftModel(cat.defaultModel);
@@ -6562,6 +6568,7 @@ export function WorkbenchPage({
                                 <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
                                 <span>{h.name}</span>
                                 <span className="cc-new-host-os mono">{osShort}</span>
+                                {isLockedByProject && <span className="cc-new-host-lock">已锁定</span>}
                                 {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
                               </button>
                             );
@@ -6575,6 +6582,11 @@ export function WorkbenchPage({
                           {' · '}
                           {activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()}
                         </span>
+                        {draftProject && (
+                          <span className="cc-new-host-lock-note">
+                            已随项目锁定宿主机；先点上方「自由对话」即可切换机器
+                          </span>
+                        )}
                       </div>
                       {selectedHostMissingCli && activeHost && (
                         <div className="cc-new-host-cli-alert">

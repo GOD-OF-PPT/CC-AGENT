@@ -480,4 +480,106 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       root.unmount();
     });
   });
+
+  it('locks non-owning host pills when a concrete project is selected in NewTaskModal and WorkbenchPage, unlocking only after returning to free-chat', async () => {
+    vi.spyOn(teamsApi, 'list').mockResolvedValue({ items: [] });
+    const onSelectHost = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <NewTaskModal
+          open
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          defaultProjectId="prj_mac_cc"
+          onClose={() => {}}
+          onSelectHost={onSelectHost}
+          onTaskCreated={() => {}}
+        />,
+      );
+    });
+
+    const getModalWinPill = () =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[aria-label="选择会话落盘宿主机"] button'),
+      ).find((b) => b.textContent?.includes('DESKTOP-Q6CO5U9'))!;
+
+    expect(getModalWinPill().disabled).toBe(true);
+    expect(getModalWinPill().textContent).toContain('已锁定');
+    expect(container.textContent).toContain('已绑定项目「CC-AGENT」所属宿主机');
+
+    await act(async () => {
+      getModalWinPill().click();
+    });
+    expect(onSelectHost).not.toHaveBeenCalledWith('hst_win');
+    expect(container.textContent).toContain('落盘至 MAC-DEV · CC-AGENT');
+
+    // Switch project dropdown back to 自由对话 -> unlocks Windows host pill
+    const projTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="选择项目"]')!;
+    await act(async () => {
+      projTrigger.click();
+    });
+    const freeOpt = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(
+      (b) => b.textContent?.includes('自由对话'),
+    )!;
+    await act(async () => {
+      freeOpt.click();
+    });
+
+    expect(getModalWinPill().disabled).toBe(false);
+    await act(async () => {
+      getModalWinPill().click();
+    });
+    expect(onSelectHost).toHaveBeenCalledWith('hst_win');
+    expect(container.textContent).toContain('落盘至 DESKTOP-Q6CO5U9 · 自由对话');
+
+    // Verify WorkbenchPage inline new-chat hero also locks non-owning host pills when a project is selected
+    const onSelectWorkbenchHost = vi.fn();
+    await act(async () => {
+      root.render(
+        <WorkbenchPage
+          selection={{ kind: 'new', projectId: 'prj_mac_cc' }}
+          detail={null}
+          detailLoading={false}
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          tasks={[]}
+          externalSessions={[]}
+          selectedHostId="hst_mac"
+          ws={null}
+          theme="light"
+          onSelectHost={onSelectWorkbenchHost}
+          onSelectSession={() => {}}
+          onRefreshWorkspace={async () => {}}
+          onRefreshDetail={async () => {}}
+          onDecideApproval={async () => {}}
+          onTakeoverExternal={async () => {}}
+          onTaskCreated={() => {}}
+          onOpenDiffReview={() => {}}
+          onOpenNewTask={() => {}}
+        />,
+      );
+    });
+
+    const wbWinPill = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[aria-label="选择会话落盘宿主机"] button'),
+    ).find((b) => b.textContent?.includes('DESKTOP-Q6CO5U9'))!;
+    expect(wbWinPill.disabled).toBe(true);
+    expect(wbWinPill.textContent).toContain('已锁定');
+    expect(container.textContent).toContain('已随项目锁定宿主机');
+
+    await act(async () => {
+      wbWinPill.click();
+    });
+    expect(onSelectWorkbenchHost).not.toHaveBeenCalledWith('hst_win');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

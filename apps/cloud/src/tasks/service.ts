@@ -295,6 +295,7 @@ export class TaskService {
 
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
     const explicitProjectId = input.projectId?.trim() || null;
+    const explicitHostId = input.hostId?.trim() || null;
     let project: ProjectRow | undefined;
     if (explicitProjectId) {
       const [found] = await this.db
@@ -305,6 +306,11 @@ export class TaskService {
       project = found;
       if (!project) {
         throw new Error('Project not found');
+      }
+      if (explicitHostId && explicitHostId !== project.hostId) {
+        throw new Error(
+          `项目「${project.name}」绑定在宿主机 ${project.hostId}，不能落盘到宿主机 ${explicitHostId}；请先切回自由对话或在目标宿主机登记该项目`,
+        );
       }
     } else {
       project = await this.resolveOrCreateChatProject(input.hostId);
