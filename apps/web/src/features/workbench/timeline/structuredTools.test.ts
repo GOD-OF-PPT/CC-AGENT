@@ -250,6 +250,32 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     expect(claudeQuestions![0]!.multiSelect).toBe(true);
   });
 
+  it('carries original sensitivity through normalized results and identifies duplicate prompts by ID', () => {
+    const marker = 'synthetic-canonical-44';
+    const questions = [
+      { id: 's', question: '同题', options: [] },
+      { id: 'p', question: '同题', options: [] },
+    ];
+    const tool = extractStructuredTool(
+      { input: { questions: [questions[1], { ...questions[0], isSecret: false, sensitive: true }] } },
+      {
+        toolName: 'request_user_input',
+        category: 'question',
+        summary: '确认',
+        questions,
+        questionAnswers: [
+          { questionItemId: 'p', question: '同题', answer: '公开' },
+          { questionItemId: 's', question: '同题', answer: marker },
+          { question: '同题', answer: marker },
+        ],
+      },
+    );
+    expect(tool.questions?.[0]?.isSecret).toBe(true);
+    expect(tool.resolvedAnswers?.map((a) => a.answer)).toEqual(['公开', '••••••', '••••••']);
+    expect(JSON.stringify(tool)).not.toContain(marker);
+    expect(questions[0]).not.toHaveProperty('isSecret');
+  });
+
   it('extracts Codex async title/options/isOther/isSecret/questionDelivery/questionAnswers and round-trips XML replies', () => {
     const asyncTool = extractStructuredTool(
       {},

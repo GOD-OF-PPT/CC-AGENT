@@ -402,6 +402,7 @@ type HostHelloPayload struct {
 	Arch string `json:"arch"`
 	Version string `json:"version"`
 	DefaultCloneRoot string `json:"defaultCloneRoot,omitempty"`
+	ProcessStartId string `json:"processStartId,omitempty"`
 	LastSeq int64 `json:"lastSeq"`
 	CLIs []CLIProbeInfo `json:"clis"`
 	Capabilities []string `json:"capabilities,omitempty"`

@@ -339,6 +339,62 @@ func (a *fakeACPAdapter) ListModels(_ context.Context, _ string) ([]ModelInfo, e
 	return nil, nil
 }
 
+func TestManagerApprovalHasOneWinner(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, winner := range []string{"local", "remote", "close"} {
+		t.Run(winner, func(t *testing.T) {
+			var cb SessionCallbacks
+			var closed atomic.Bool
+			var remoteEvents int
+			cmd := protocol.ApprovalDecisionCommand{SessionID: "s", RpcRequestId: "r", Decision: protocol.ApprovalDecisionKindAllowOnce}
+			var mgr *Manager
+			// Resolve synchronously during emit so the waiter cannot empty its
+			// mailbox between competing decisions, regardless of scheduling.
+			mgr = NewManager(nil, func(_, _ string, kind protocol.UnifiedEventType, data any) {
+				status, _ := data.(map[string]any)
+				if kind == protocol.UnifiedEventTypeStatus && status["kind"] == "approval_resolved_remotely" {
+					remoteEvents++
+				}
+				if kind != protocol.UnifiedEventTypeApprovalRequest {
+					return
+				}
+				switch winner {
+				case "local":
+					if err := mgr.ResolveApproval(cmd); err != nil {
+						t.Fatal(err)
+					}
+					cb.OnApprovalResolved("r")
+				case "remote":
+					cb.OnApprovalResolved("r")
+				case "close":
+					mgr.CloseSession("s")
+				}
+				if err := mgr.ResolveApproval(cmd); err == nil {
+					t.Fatal("losing RPC falsely acknowledged")
+				}
+			}, nil)
+			mgr.Register(&fakeACPAdapter{kind: protocol.HarnessKindCodex, closed: &closed, onCB: func(c SessionCallbacks) { cb = c }})
+			_, err := mgr.StartSession(protocol.SessionStartCommand{SessionID: "s", TaskID: "t", Harness: protocol.HarnessKindCodex, WorktreePath: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.CloseSession("s")
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			got, err := cb.RequestApproval(ctx, ApprovalRequest{RPCRequestID: "r"})
+			if err != nil || (got.Decision == protocol.ApprovalDecisionKindAllowOnce) != (winner == "local") {
+				t.Fatalf("unexpected result %v, err %v", got, err)
+			}
+			if (remoteEvents == 1) != (winner == "remote") {
+				t.Fatalf("unexpected remote receipt count: %d", remoteEvents)
+			}
+		})
+	}
+}
+
 func TestManagerAutoReleasesIdleACPSessions(t *testing.T) {
 	for _, kind := range []protocol.HarnessKind{protocol.HarnessKindAntigravity, protocol.HarnessKindDroid} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -517,5 +573,66 @@ func TestListAllModelsPreservesCacheOnTransientErrorAndCancelledContext(t *testi
 	}
 	if afterTransientErr[0].Error == "" {
 		t.Fatalf("expected error metadata to be recorded alongside preserved models")
+	}
+}
+
+type delayedCatalogAdapter struct {
+	*flakyModelAdapter
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (a *delayedCatalogAdapter) ListModels(ctx context.Context, cwd string) ([]ModelInfo, error) {
+	if a.calls.Add(1) == 1 {
+		close(a.started)
+		select {
+		case <-a.release:
+			return []ModelInfo{{ID: "old"}}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return a.flakyModelAdapter.ListModels(ctx, cwd)
+}
+
+func TestListAllModelsMergesRepairWithoutRevivingLateFullResult(t *testing.T) {
+	mgr := NewManager(nil, nil, nil)
+	a := &delayedCatalogAdapter{
+		flakyModelAdapter: &flakyModelAdapter{kind: protocol.HarnessKindCodex, models: []ModelInfo{{ID: "new"}}},
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+	mgr.Register(a)
+	mgr.Register(&flakyModelAdapter{kind: protocol.HarnessKindClaude, models: []ModelInfo{{ID: "peer"}}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd := t.TempDir()
+	full := make(chan []protocol.HarnessModelCatalog, 1)
+	go func() { full <- mgr.ListAllModels(ctx, cwd, "", true) }()
+	select {
+	case <-a.started:
+	case <-ctx.Done():
+		t.Fatal("full probe did not start")
+	}
+	mgr.ListAllModels(ctx, cwd, a.kind, true)
+	close(a.release)
+	check := func(cats []protocol.HarnessModelCatalog) {
+		t.Helper()
+		if len(cats) != 2 || len(cats[0].Models) != 1 || cats[0].Models[0].ID != "peer" ||
+			len(cats[1].Models) != 1 || cats[1].Models[0].ID != "new" {
+			t.Fatalf("lost peer or restored stale result: %+v", cats)
+		}
+	}
+	check(<-full)
+	fullAt := mgr.lastCatalogProbe
+	a.models = []ModelInfo{{ID: "repaired"}}
+	mgr.ListAllModels(ctx, cwd, a.kind, true)
+	a.models = nil
+	mgr.ListAllModels(ctx, cwd, a.kind, true)
+	cached := mgr.ListAllModels(ctx, cwd, "", false)
+	if len(cached) != 2 || cached[0].Models[0].ID != "peer" || cached[1].Models[0].ID != "repaired" ||
+		mgr.lastCatalogProbe != fullAt || a.calls.Load() != 4 {
+		t.Fatalf("filtered repair did not preserve full cache and TTL: %+v", cached)
 	}
 }

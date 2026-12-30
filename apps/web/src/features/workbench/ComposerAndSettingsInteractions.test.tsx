@@ -6,6 +6,7 @@ import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import { StudioSelect } from '../../components/ui/primitives';
 import {
   authApi,
+  hostsApi,
   modelChannelsApi,
   projectsApi,
   quotasApi,
@@ -17,6 +18,7 @@ import {
 } from '../../lib/api';
 import { ModelChannelsPanel } from '../channels/ModelChannelsPanel';
 import { SettingsModal } from '../modals/SettingsModal';
+import { SettingsPage } from '../settings/SettingsPage';
 import { Composer } from './Composer';
 import { BaseBranchPicker } from './composer/BaseBranchPicker';
 import { detectTriggerAtCaret } from './composer/composerTriggers';
@@ -579,6 +581,52 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     expect(container.textContent).toContain('立即在模型选择器中启用此渠道');
 
     act(() => root.unmount());
+  });
+
+  it.each([
+    { status: 'already_used', message: '配对码已使用' },
+    { status: 'expired', message: '配对码已过期' },
+  ])('Settings follows the issued pairing code through retryable failure to $status', async ({ status, message }) => {
+    vi.useFakeTimers();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onRefreshHosts = vi.fn().mockResolvedValue(undefined);
+    const code = 'test-display-code';
+    vi.spyOn(hostsApi, 'createPairingCode').mockResolvedValue({
+      id: 'test-pairing-id', code, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      cliCommand: `cc-host pair --code ${code}`,
+    });
+    const statusFetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ status: 'pairing_retryable' }))
+      .mockResolvedValueOnce(Response.json({ status }));
+    const renderSettings = (hosts: HostItem[]) => act(async () => {
+      root.render(<SettingsPage
+        user={MOCK_USER}
+        hosts={hosts}
+        section="hosts"
+        onRefreshHosts={onRefreshHosts}
+        onUserUpdated={vi.fn()}
+      />);
+    });
+    try {
+      await renderSettings([]);
+      await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+      expect(statusFetch).toHaveBeenCalledWith('/api/hosts/pairing-codes/test-pairing-id', expect.anything());
+      expect(container.textContent).toContain('上次配对失败，配对码仍可用');
+      expect(container.textContent).toContain(code);
+
+      await renderSettings([MOCK_HOST]);
+      expect(container.textContent).toContain(code);
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(container.textContent).toContain(message);
+      expect(container.textContent).not.toContain(code);
+      expect(container.textContent).not.toContain('复制配对命令');
+      expect(onRefreshHosts).toHaveBeenCalledTimes(status === 'already_used' ? 1 : 0);
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
   });
 
   it('SettingsModal resets content scrollTop on tab switch and guards unsaved Preferences edits on close', async () => {

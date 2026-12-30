@@ -23,6 +23,7 @@ import {
   externalSessions,
   hostEvents,
   hosts,
+  learningArcCredits,
   learningEpisodes,
   learningItems,
   modelCatalogs,
@@ -96,6 +97,7 @@ import {
   type ProjectPipelineMode,
 } from './projectOptimizer.js';
 import {
+  isAutonomousL5SessionContext,
   appendLearningRevision,
   backfillMissingInitialRevisions,
   compileStageAwareAssistantPreamble,
@@ -771,7 +773,7 @@ export interface AiDistillationStatus {
 
 export interface AiDistillationDispatchResult {
   triggered: boolean;
-  reason: 'dispatched' | 'already_running' | 'no_pending_episodes' | 'host_offline' | 'resident_unavailable';
+  reason: 'dispatched' | 'already_running' | 'no_pending_episodes' | 'host_offline' | 'resident_unavailable' | 'executor_unavailable';
   sessionId?: string;
   candidateCount: number;
   executor?: ResolvedDistillationExecutor;
@@ -1015,10 +1017,19 @@ export class LearningAndEvolutionService {
   private foundationLoopTimer: NodeJS.Timeout | null = null;
   private readonly foundationOnlineTimers = new Map<string, NodeJS.Timeout>();
   private foundationCycleInFlight = false;
-  private lastExternalHarvestMs = 0;
   private lastAutoRefineAttemptMs = 0;
   private readonly residentAutoRotateHistory = new Map<string, number[]>();
+  private distillQueue: Promise<void> = Promise.resolve();
+
+  private serializeDistillation<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.distillQueue.then(fn);
+    this.distillQueue = result.then(() => {}, () => {});
+    return result;
+  }
+
   private activeAiDistillState: {
+    batchId: string;
+    starting: boolean;
     sessionId: string;
     taskId: string;
     hostId: string;
@@ -1521,7 +1532,7 @@ export class LearningAndEvolutionService {
     const isHostOnline = actor === 'system:host-online';
     const isManual = !isCron && !isHostOnline;
 
-    await this.reconcileActiveAiDistillLiveness().catch(() => {});
+    await this.reconcileActiveAiDistillLiveness();
     if (this.activeAiDistillState) {
       return {
         status: 'skipped_busy',
@@ -1597,6 +1608,10 @@ export class LearningAndEvolutionService {
       };
     }
 
+    if (dispatched.reason === 'executor_unavailable') {
+      return { status: 'failed', note: 'AI 洗炼执行器均不可用，物料保留待处理', taskId: auto.targetTaskId ?? null, persistRun: true };
+    }
+
     if (dispatched.reason === 'host_offline') {
       return {
         status: 'skipped_offline',
@@ -1621,30 +1636,31 @@ export class LearningAndEvolutionService {
     hostIdFilter: string | undefined,
     actor: string,
   ): Promise<number> {
-    await this.seedGlobalFoundationalLearnings().catch(() => 0);
+    await this.seedGlobalFoundationalLearnings();
     await this.reconcileUnclusteredEpisodes().catch(() => 0);
 
     let externalTranscriptsRead = 0;
+    // Receipts track each (host, session, timestamp) independently. Rotate attempts
+    // so that unreadable rows never block the rest of the queue.
     const extRows = await this.db
-      .select()
+      .select({ id: externalSessions.id, hostId: externalSessions.hostId,
+        harness: externalSessions.harness, externalId: externalSessions.externalId,
+        summaryJson: externalSessions.summaryJson, cwd: externalSessions.cwd,
+        version: sql<string>`${externalSessions.updatedAtExt}::text` })
       .from(externalSessions)
-      .orderBy(desc(externalSessions.updatedAtExt))
+      .where(and(
+        hostIdFilter ? eq(externalSessions.hostId, hostIdFilter) : undefined,
+        sql`${externalSessions.harvestedAtExt} IS DISTINCT FROM ${externalSessions.updatedAtExt}`,
+      ))
+      .orderBy(sql`${externalSessions.harvestAttemptAt} ASC NULLS FIRST`,
+        asc(externalSessions.updatedAtExt), asc(externalSessions.hostId), asc(externalSessions.id))
       .limit(40);
     const rawTurns: RawDialogueTurn[] = [];
-    let newestSeenMs = this.lastExternalHarvestMs;
-
+    const completed: typeof extRows = [];
     for (const ext of extRows) {
       if (externalTranscriptsRead >= 10) break;
-      if (hostIdFilter && ext.hostId !== hostIdFilter) continue;
-      const extMs =
-        ext.updatedAtExt instanceof Date
-          ? ext.updatedAtExt.getTime()
-          : ext.updatedAtExt
-            ? Date.parse(String(ext.updatedAtExt))
-            : 0;
-      if (this.lastExternalHarvestMs > 0 && extMs > 0 && extMs <= this.lastExternalHarvestMs) {
-        continue;
-      }
+      await this.db.update(externalSessions).set({ harvestAttemptAt: new Date() })
+        .where(eq(externalSessions.id, ext.id));
       if (!this.hub.isHostOnline(ext.hostId)) continue;
       if (!this.hub.hasHostCapability(ext.hostId, 'external.read')) continue;
       const summaryObj =
@@ -1666,11 +1682,12 @@ export class LearningAndEvolutionService {
           }),
           8_000,
         );
-        if (!readRes?.content) continue;
+        if (typeof readRes?.content !== 'string' || !readRes.content.trim()) continue;
         const parsed = parseExternalTranscript(ext.harness, readRes.content);
+        if (!parsed.messages.length && !parsed.contextMeta?.isSubagent) continue;
+        completed.push(ext);
         if (parsed.contextMeta?.isSubagent) continue;
         externalTranscriptsRead++;
-        if (extMs > newestSeenMs) newestSeenMs = extMs;
         const cwdBase = ext.cwd
           ? ext.cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || ext.cwd
           : null;
@@ -1699,12 +1716,13 @@ export class LearningAndEvolutionService {
         autoApplyClusterEvidence: true,
         syncGlobalSkills: true,
         actor,
-      }).catch(() => {});
+      });
     }
-    if (newestSeenMs > this.lastExternalHarvestMs) {
-      this.lastExternalHarvestMs = newestSeenMs;
-    } else if (this.lastExternalHarvestMs === 0) {
-      this.lastExternalHarvestMs = Date.now();
+    for (const ext of completed) {
+      await this.db.update(externalSessions)
+        .set({ harvestedAtExt: sql`${externalSessions.updatedAtExt}` })
+        .where(and(eq(externalSessions.id, ext.id), eq(externalSessions.hostId, ext.hostId),
+          sql`${externalSessions.updatedAtExt} = ${ext.version}::timestamptz`));
     }
     return externalTranscriptsRead;
   }
@@ -1742,7 +1760,7 @@ export class LearningAndEvolutionService {
 
   private async reconcileActiveAiDistillLiveness(): Promise<void> {
     const state = this.activeAiDistillState;
-    if (!state) return;
+    if (!state || state.starting) return;
 
     const [ses] = await this.db
       .select({ status: sessions.status, endedAt: sessions.endedAt })
@@ -1768,8 +1786,6 @@ export class LearningAndEvolutionService {
       sessionId: state.sessionId,
       sessionRole: 'learning_distiller',
       status: settledStatus,
-    }).catch(() => {
-      this.activeAiDistillState = null;
     });
   }
 
@@ -2188,7 +2204,7 @@ export class LearningAndEvolutionService {
         (r) => r.harness === effHarness && !r.modelKey.startsWith('channel:'),
       );
       if (nativeRows.length > 0) {
-        const worst = nativeRows.reduce((a, b) =>
+        const worst = nativeRows.find((q) => q.status === 'exhausted') ?? nativeRows.reduce((a, b) =>
           (b.usedPercent ?? (b.status === 'exhausted' ? 100 : 0)) >
           (a.usedPercent ?? (a.status === 'exhausted' ? 100 : 0))
             ? b
@@ -2861,112 +2877,117 @@ export class LearningAndEvolutionService {
   }
 
   async seedGlobalFoundationalLearnings(): Promise<number> {
-    const existingRows = await this.db
-      .select()
-      .from(learningItems)
-      .where(eq(learningItems.scopeKey, GLOBAL_SCOPE_KEY));
-    const existingByKey = new Map(existingRows.map((r) => [`${r.kind}:${r.slug}`, r]));
-
-    const now = new Date();
-    let inserted = 0;
-    let updated = 0;
-    for (const def of GLOBAL_FOUNDATIONAL_LEARNINGS) {
-      const found = existingByKey.get(`${def.kind}:${def.slug}`);
-      const nextTriggerGlobs =
-        def.triggerGlobs !== undefined
-          ? def.triggerGlobs
-          : Array.isArray(found?.triggerGlobsJson)
-            ? (found.triggerGlobsJson as string[])
-            : [];
-      if (found) {
-        const existingGlobs = Array.isArray(found.triggerGlobsJson)
-          ? (found.triggerGlobsJson as string[])
-          : [];
-        const hasDiff =
-          found.contentMarkdown !== def.contentMarkdown ||
-          found.fixSummary !== def.fixSummary ||
-          found.title !== def.title ||
-          JSON.stringify(existingGlobs) !== JSON.stringify(nextTriggerGlobs);
-        if (found.sourceSessionId === null && found.status !== 'archived' && hasDiff) {
-          await this.db
-            .update(learningItems)
-            .set({
-              category: def.category,
-              title: def.title,
-              targetPath: def.targetPath,
-              problemSummary: def.problemSummary,
-              rootCause: def.rootCause,
-              fixSummary: def.fixSummary,
-              contentMarkdown: def.contentMarkdown,
-              triggerGlobsJson: nextTriggerGlobs,
-              confidence: Math.max(found.confidence ?? 85, def.baseConfidence),
-              updatedAt: now,
-            })
-            .where(eq(learningItems.id, found.id));
-          const [refreshed] = await this.db
-            .select()
-            .from(learningItems)
-            .where(eq(learningItems.id, found.id))
-            .limit(1);
-          if (refreshed) {
-            await appendLearningRevision(this.db, {
-              item: refreshed,
-              mutationKind: 'seed',
-              gateReport: { seedRefresh: true },
-              actor: 'system:foundation-seed',
-            }).catch(() => {});
-          }
-          updated++;
-        }
-        continue;
-      }
-      const id = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      const defaultTier =
-        def.injectionTier ?? (def.kind === 'skill' ? 'on_demand_skill' : 'turn1_core');
-      await this.db
-        .insert(learningItems)
-        .values({
-          id,
-          scope: 'global',
-          scopeKey: GLOBAL_SCOPE_KEY,
-          category: def.category,
-          projectId: null,
-          hostId: null,
-          sourceTaskId: null,
-          sourceSessionId: null,
-          kind: def.kind,
-          status: 'applied',
-          slug: def.slug,
-          title: def.title,
-          targetPath: def.targetPath,
-          problemSummary: def.problemSummary,
-          rootCause: def.rootCause,
-          fixSummary: def.fixSummary,
-          contentMarkdown: def.contentMarkdown,
-          confidence: def.baseConfidence,
-          hitCount: 1,
-          evidenceJson: [],
-          injectionTier: defaultTier,
-          triggerGlobsJson: nextTriggerGlobs,
-          appliedAt: now,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoNothing();
-      const [created] = await this.db
+    const { inserted, updated } = await this.db.transaction(async (tx) => {
+      const existingRows = await tx
         .select()
         .from(learningItems)
-        .where(eq(learningItems.id, id))
-        .limit(1);
-      if (created) {
-        await appendLearningRevision(this.db, {
-          item: created,
-          mutationKind: 'seed',
-          actor: 'system:foundation-seed',
-        }).catch(() => {});
+        .where(eq(learningItems.scopeKey, GLOBAL_SCOPE_KEY))
+        .orderBy(asc(learningItems.id))
+        .for('update');
+      const existingByKey = new Map(existingRows.map((r) => [`${r.kind}:${r.slug}`, r]));
+
+      const now = new Date();
+      let inserted = 0;
+      let updated = 0;
+      for (const def of GLOBAL_FOUNDATIONAL_LEARNINGS) {
+        const found = existingByKey.get(`${def.kind}:${def.slug}`);
+        const nextTriggerGlobs =
+          def.triggerGlobs !== undefined
+            ? def.triggerGlobs
+            : Array.isArray(found?.triggerGlobsJson)
+              ? (found.triggerGlobsJson as string[])
+              : [];
+        if (found) {
+          const existingGlobs = Array.isArray(found.triggerGlobsJson)
+            ? (found.triggerGlobsJson as string[])
+            : [];
+          const hasDiff =
+            found.contentMarkdown !== def.contentMarkdown ||
+            found.fixSummary !== def.fixSummary ||
+            found.title !== def.title ||
+            JSON.stringify(existingGlobs) !== JSON.stringify(nextTriggerGlobs);
+          if (found.sourceSessionId === null && found.status === 'applied' && hasDiff) {
+            await tx
+              .update(learningItems)
+              .set({
+                category: def.category,
+                title: def.title,
+                targetPath: def.targetPath,
+                problemSummary: def.problemSummary,
+                rootCause: def.rootCause,
+                fixSummary: def.fixSummary,
+                contentMarkdown: def.contentMarkdown,
+                triggerGlobsJson: nextTriggerGlobs,
+                confidence: Math.max(found.confidence ?? 85, def.baseConfidence),
+                updatedAt: now,
+              })
+              .where(eq(learningItems.id, found.id));
+            const [refreshed] = await tx
+              .select()
+              .from(learningItems)
+              .where(eq(learningItems.id, found.id))
+              .limit(1);
+            if (refreshed) {
+              await appendLearningRevision(tx, {
+                item: refreshed,
+                mutationKind: 'seed',
+                gateReport: { seedRefresh: true },
+                actor: 'system:foundation-seed',
+              });
+            }
+            updated++;
+          }
+          continue;
+        }
+        const id = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const defaultTier =
+          def.injectionTier ?? (def.kind === 'skill' ? 'on_demand_skill' : 'turn1_core');
+        await tx
+          .insert(learningItems)
+          .values({
+            id,
+            scope: 'global',
+            scopeKey: GLOBAL_SCOPE_KEY,
+            category: def.category,
+            projectId: null,
+            hostId: null,
+            sourceTaskId: null,
+            sourceSessionId: null,
+            kind: def.kind,
+            status: 'applied',
+            slug: def.slug,
+            title: def.title,
+            targetPath: def.targetPath,
+            problemSummary: def.problemSummary,
+            rootCause: def.rootCause,
+            fixSummary: def.fixSummary,
+            contentMarkdown: def.contentMarkdown,
+            confidence: def.baseConfidence,
+            hitCount: 1,
+            evidenceJson: [],
+            injectionTier: defaultTier,
+            triggerGlobsJson: nextTriggerGlobs,
+            appliedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoNothing();
+        const [created] = await tx
+          .select()
+          .from(learningItems)
+          .where(eq(learningItems.id, id))
+          .limit(1);
+        if (created) {
+          await appendLearningRevision(tx, {
+            item: created,
+            mutationKind: 'seed',
+            actor: 'system:foundation-seed',
+          });
+        }
+        inserted++;
       }
-      inserted++;
-    }
+      return { inserted, updated };
+    });
     if (inserted > 0 || updated > 0) {
       this.hostGlobalSyncDigest.clear();
       this.autoBootstrappedProjectIds.clear();
@@ -2976,66 +2997,79 @@ export class LearningAndEvolutionService {
   }
 
   async seedFoundationalLearnings(project: ProjectRow, sourceTaskId?: string | null): Promise<number> {
-    const existingRows = await this.db
-      .select()
-      .from(learningItems)
-      .where(eq(learningItems.scopeKey, project.id));
-    const existingByKey = new Map(existingRows.map((r) => [`${r.kind}:${r.slug}`, r]));
+    return this.db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select()
+        .from(learningItems)
+        .where(eq(learningItems.scopeKey, project.id))
+        .orderBy(asc(learningItems.id))
+        .for('update');
+      const existingByKey = new Map(existingRows.map((r) => [`${r.kind}:${r.slug}`, r]));
 
-    const now = new Date();
-    let inserted = 0;
-    for (const def of FOUNDATIONAL_CC_AGENT_LEARNINGS) {
-      const found = existingByKey.get(`${def.kind}:${def.slug}`);
-      if (found) {
-        if (found.sourceSessionId === null && found.status !== 'archived' && found.contentMarkdown !== def.contentMarkdown) {
-          await this.db
-            .update(learningItems)
-            .set({
-              category: def.category,
-              title: def.title,
-              targetPath: def.targetPath,
-              problemSummary: def.problemSummary,
-              rootCause: def.rootCause,
-              fixSummary: def.fixSummary,
-              contentMarkdown: def.contentMarkdown,
-              updatedAt: now,
-            })
-            .where(eq(learningItems.id, found.id));
+      const now = new Date();
+      let inserted = 0;
+      for (const def of FOUNDATIONAL_CC_AGENT_LEARNINGS) {
+        const found = existingByKey.get(`${def.kind}:${def.slug}`);
+        if (found) {
+          if (found.sourceSessionId === null && found.status === 'applied' && found.contentMarkdown !== def.contentMarkdown) {
+            const [refreshed] = await tx
+              .update(learningItems)
+              .set({
+                category: def.category,
+                title: def.title,
+                targetPath: def.targetPath,
+                problemSummary: def.problemSummary,
+                rootCause: def.rootCause,
+                fixSummary: def.fixSummary,
+                contentMarkdown: def.contentMarkdown,
+                updatedAt: now,
+              })
+              .where(eq(learningItems.id, found.id)).returning();
+            if (!refreshed) throw new Error('Foundation refresh lost its learning item');
+            await appendLearningRevision(tx, {
+              item: refreshed, mutationKind: 'seed', actor: 'system:foundation-seed',
+            });
+          }
+          continue;
         }
-        continue;
+        const id = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const [created] = await tx
+          .insert(learningItems)
+          .values({
+            id,
+            scope: 'project',
+            scopeKey: project.id,
+            category: def.category,
+            projectId: project.id,
+            hostId: project.hostId,
+            sourceTaskId: sourceTaskId ?? null,
+            sourceSessionId: null,
+            kind: def.kind,
+            status: 'applied',
+            slug: def.slug,
+            title: def.title,
+            targetPath: def.targetPath,
+            problemSummary: def.problemSummary,
+            rootCause: def.rootCause,
+            fixSummary: def.fixSummary,
+            contentMarkdown: def.contentMarkdown,
+            confidence: 90,
+            hitCount: 1,
+            evidenceJson: [],
+            appliedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoNothing().returning();
+        if (created) {
+          await appendLearningRevision(tx, {
+            item: created, mutationKind: 'seed', actor: 'system:foundation-seed',
+          });
+          inserted++;
+        }
       }
-      const id = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      await this.db
-        .insert(learningItems)
-        .values({
-          id,
-          scope: 'project',
-          scopeKey: project.id,
-          category: def.category,
-          projectId: project.id,
-          hostId: project.hostId,
-          sourceTaskId: sourceTaskId ?? null,
-          sourceSessionId: null,
-          kind: def.kind,
-          status: 'applied',
-          slug: def.slug,
-          title: def.title,
-          targetPath: def.targetPath,
-          problemSummary: def.problemSummary,
-          rootCause: def.rootCause,
-          fixSummary: def.fixSummary,
-          contentMarkdown: def.contentMarkdown,
-          confidence: 90,
-          hitCount: 1,
-          evidenceJson: [],
-          appliedAt: now,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoNothing();
-      inserted++;
-    }
-    return inserted;
+      return inserted;
+    });
   }
 
   async syncGlobalLearningsToHost(
@@ -3305,7 +3339,7 @@ export class LearningAndEvolutionService {
 
     const work = async (): Promise<ResidentEvolutionStatus | null> => {
       // Always seed global personal foundation first
-      await this.seedGlobalFoundationalLearnings().catch(() => {});
+      await this.seedGlobalFoundationalLearnings();
 
       const project = await this.findCcAgentProject(opts?.projectId, opts?.hostId);
       if (!project) {
@@ -3507,13 +3541,13 @@ export class LearningAndEvolutionService {
       // Seed/backfill CC-AGENT project foundation
       if (opts?.projectId?.trim()) {
         if (isCcAgentProjectRow(project)) {
-          await this.seedFoundationalLearnings(project, residentTask.id).catch(() => {});
+          await this.seedFoundationalLearnings(project, residentTask.id);
         }
       } else {
         const allProjects = await this.db.select().from(projects);
         for (const candidate of allProjects) {
           if (isCcAgentProjectRow(candidate)) {
-            await this.seedFoundationalLearnings(candidate, residentTask.id).catch(() => {});
+            await this.seedFoundationalLearnings(candidate, residentTask.id);
           }
         }
       }
@@ -4389,7 +4423,7 @@ export class LearningAndEvolutionService {
     const channelById = new Map(allChannels.map((c) => [c.id, c]));
 
     const makeKey = (targetHostId: string, h: string, cid?: string | null) =>
-      `${cid ? 'shared' : targetHostId}::${h.toLowerCase()}::${cid ? `ch_${cid}` : 'native'}`;
+      this.distillationKey({ harness: h, channelId: cid }, targetHostId);
 
     const inspectQuotaHealth = (
       targetHostId: string,
@@ -4399,9 +4433,9 @@ export class LearningAndEvolutionService {
     ): { healthy: boolean; usedPercent: number; reason: string | null } => {
       const hostQuotas = quotasByHost.get(targetHostId) ?? [];
       if (channelId) {
-        const q =
-          hostQuotas.find((r) => r.modelKey === `channel:${channelId}`) ??
-          allQuotas.find((r) => r.modelKey === `channel:${channelId}`);
+        const sharedRows = allQuotas.filter((r) => r.modelKey === 'channel:' + channelId);
+        const q = sharedRows.find((r) => r.status === 'exhausted' || (r.usedPercent ?? 0) >= 95) ??
+          sharedRows.find((r) => r.hostId === targetHostId) ?? sharedRows[0];
         if (!q) return { healthy: true, usedPercent: 0, reason: null };
         const used = typeof q.usedPercent === 'number' ? q.usedPercent : 0;
         if (q.status === 'exhausted' || used >= 95) {
@@ -4482,7 +4516,7 @@ export class LearningAndEvolutionService {
     };
 
     const canUseHost = (targetHostId: string): boolean => {
-      if (targetHostId === hostId) return true;
+      if (targetHostId === hostId) return hostById.has(targetHostId) && this.hub.isHostOnline(targetHostId);
       if (!hostById.has(targetHostId)) return false;
       if (!this.hub.isHostOnline(targetHostId)) return false;
       if (opts?.allowCrossHost) return true;
@@ -4494,24 +4528,24 @@ export class LearningAndEvolutionService {
     const prefHarness: HarnessKind = prefChannel
       ? ((prefChannel.carrierHarness as HarnessKind) || preferred.harness)
       : preferred.harness;
-    const prefHostId = !prefChannelId && preferred.hostId?.trim() ? preferred.hostId.trim() : hostId;
+    const prefHostId = preferred.hostId?.trim() || hostId;
     const prefKey = makeKey(prefHostId, prefHarness, prefChannelId);
 
     let prefFailureReason: string | null = null;
     if (excludedKeys?.has(prefKey)) {
       prefFailureReason = `主模型 (${prefHarness}/${preferred.model}) 刚执行失败`;
+    } else if (!canUseHost(prefHostId)) {
+      prefFailureReason = 'Configured host offline or unavailable';
     } else if (prefChannelId) {
-      const localClisJson = hostById.get(hostId)?.clisJson ?? [];
+      const localClisJson = hostById.get(prefHostId)?.clisJson ?? [];
       if (!prefChannel || !prefChannel.enabled) {
         prefFailureReason = `指定渠道 ${prefChannelId} 不存在或已禁用`;
       } else if (!isHarnessInstalledOnHost(localClisJson, prefHarness)) {
         prefFailureReason = `承载 CLI (${prefHarness}) 未安装`;
       } else {
-        const qh = inspectQuotaHealth(hostId, prefHarness, prefChannelId, preferred.model);
+        const qh = inspectQuotaHealth(prefHostId, prefHarness, prefChannelId, preferred.model);
         if (!qh.healthy) prefFailureReason = qh.reason;
       }
-    } else if (!canUseHost(prefHostId)) {
-      prefFailureReason = `宿主机 ${hostById.get(prefHostId)?.name || prefHostId} 当前离线或不可用`;
     } else {
       const cliCheck = isNativeCliAvailable(prefHostId, prefHarness);
       if (!cliCheck.ok) {
@@ -4549,17 +4583,16 @@ export class LearningAndEvolutionService {
       const slotHarness: HarnessKind = slotCh
         ? ((slotCh.carrierHarness as HarnessKind) || slot.harness)
         : slot.harness;
-      const slotHostId = !slotChId && slot.hostId?.trim() ? slot.hostId.trim() : hostId;
+      const slotHostId = slot.hostId?.trim() || hostId;
       const slotKey = makeKey(slotHostId, slotHarness, slotChId);
-      if (excludedKeys?.has(slotKey)) continue;
+      if (excludedKeys?.has(slotKey) || !canUseHost(slotHostId)) continue;
       if (slotChId) {
-        const localClisJson = hostById.get(hostId)?.clisJson ?? [];
+        const localClisJson = hostById.get(slotHostId)?.clisJson ?? [];
         if (!slotCh || !slotCh.enabled) continue;
         if (!isHarnessInstalledOnHost(localClisJson, slotHarness)) continue;
-        const qh = inspectQuotaHealth(hostId, slotHarness, slotChId, slot.model);
+        const qh = inspectQuotaHealth(slotHostId, slotHarness, slotChId, slot.model);
         if (!qh.healthy) continue;
       } else {
-        if (!canUseHost(slotHostId)) continue;
         const cliCheck = isNativeCliAvailable(slotHostId, slotHarness, true);
         if (!cliCheck.ok) continue;
         const qh = inspectQuotaHealth(slotHostId, slotHarness, null, slot.model);
@@ -4590,27 +4623,7 @@ export class LearningAndEvolutionService {
 
     // Tier 3: Automatic host-wide (and allowed peer-host) healthy subscription pool safety net
     if (opts?.autoPoolFallbackEnabled === false) {
-      const fallbackResolved = await this.resolveModelEffortForTarget(
-        prefHostId,
-        prefHarness,
-        prefChannelId,
-        preferred.model,
-        preferred.effort,
-      ).catch(() => ({
-        harness: prefHarness,
-        channelId: prefChannelId,
-        channelName: prefChannel?.name ?? null,
-        model: preferred.model,
-        effort: preferred.effort || 'high',
-      }));
-      return {
-        ...fallbackResolved,
-        hostId: prefHostId,
-        hostName: hostById.get(prefHostId)?.name ?? null,
-        usedFallback: false,
-        fallbackSlotIndex: 0,
-        fallbackReason: `${prefFailureReason}（已关闭自动富余池兜底，且预设轮转链均不可用）`,
-      };
+      throw new Error('No available distillation executor: ' + prefFailureReason);
     }
 
     interface BackupCandidate {
@@ -4627,7 +4640,7 @@ export class LearningAndEvolutionService {
     const localClisJson = hostById.get(hostId)?.clisJson ?? [];
 
     for (const ch of allChannels) {
-      if (!ch.enabled) continue;
+      if (!ch.enabled || !canUseHost(hostId)) continue;
       const chHarness = ch.carrierHarness as HarnessKind;
       const key = makeKey(hostId, chHarness, ch.id);
       if (key === prefKey || excludedKeys?.has(key)) continue;
@@ -4661,7 +4674,7 @@ export class LearningAndEvolutionService {
       { harness: 'droid', model: 'claude-opus-4-6', effort: 'high', rankBias: 6 },
       { harness: 'dsh', model: 'deepseek-official/deepseek-v4-flash', effort: 'high', rankBias: 8 },
     ];
-    const poolHostIds: string[] = [hostId];
+    const poolHostIds: string[] = canUseHost(hostId) ? [hostId] : [];
     for (const h of allHosts) {
       if (h.id !== hostId && canUseHost(h.id)) {
         poolHostIds.push(h.id);
@@ -4717,27 +4730,7 @@ export class LearningAndEvolutionService {
       };
     }
 
-    const fallbackResolved = await this.resolveModelEffortForTarget(
-      prefHostId,
-      prefHarness,
-      prefChannelId,
-      preferred.model,
-      preferred.effort,
-    ).catch(() => ({
-      harness: prefHarness,
-      channelId: prefChannelId,
-      channelName: prefChannel?.name ?? null,
-      model: preferred.model,
-      effort: preferred.effort || 'high',
-    }));
-    return {
-      ...fallbackResolved,
-      hostId: prefHostId,
-      hostName: hostById.get(prefHostId)?.name ?? null,
-      usedFallback: false,
-      fallbackSlotIndex: 0,
-      fallbackReason: prefFailureReason,
-    };
+    throw new Error('No available distillation executor: ' + prefFailureReason);
   }
 
   private buildAiSemanticDistillationPrompt(opts: {
@@ -4848,7 +4841,14 @@ export class LearningAndEvolutionService {
     ip?: string;
     userAgent?: string;
   }): Promise<AiDistillationDispatchResult> {
-    await this.reconcileActiveAiDistillLiveness().catch(() => {});
+    await this.reconcileActiveAiDistillLiveness();
+    return this.serializeDistillation(() => this.startDistillationBatch(opts));
+  }
+
+  private async startDistillationBatch(opts?: NonNullable<Parameters<LearningAndEvolutionService['dispatchAiSemanticDistillation']>[0]> & {
+    episodeIds?: string[];
+    batchId?: string;
+  }): Promise<AiDistillationDispatchResult> {
     if (this.activeAiDistillState) {
       return {
         triggered: false,
@@ -4860,16 +4860,13 @@ export class LearningAndEvolutionService {
     }
 
     await this.reconcileUnclusteredEpisodes().catch(() => 0);
-    await this.seedGlobalFoundationalLearnings().catch(() => 0);
+    await this.seedGlobalFoundationalLearnings();
 
     const cfg = await this.ensureFoundationConfigRow();
     const allHosts = await this.db.select().from(hosts).where(isNull(hosts.revokedAt));
-    const preferredHost =
-      (cfg.hostId ? allHosts.find((h) => h.id === cfg.hostId && this.hub.isHostOnline(h.id)) : undefined) ??
-      allHosts.find((h) => this.hub.isHostOnline(h.id)) ??
-      (cfg.hostId ? allHosts.find((h) => h.id === cfg.hostId) : undefined) ??
-      allHosts[0] ??
-      null;
+    const primaryHostId = opts?.executorOverride?.hostId || cfg.hostId;
+    const preferredHost = primaryHostId ? { id: primaryHostId } :
+      allHosts.find((h) => this.hub.isHostOnline(h.id)) ?? allHosts[0];
 
     if (!preferredHost) {
       return { triggered: false, reason: 'host_offline', candidateCount: 0 };
@@ -4879,7 +4876,11 @@ export class LearningAndEvolutionService {
     const batch = await this.db
       .select()
       .from(learningEpisodes)
-      .where(and(eq(learningEpisodes.status, 'pending'), gte(learningEpisodes.signalWeight, 2)))
+      .where(and(
+        eq(learningEpisodes.status, 'pending'),
+        gte(learningEpisodes.signalWeight, 2),
+        opts?.episodeIds ? inArray(learningEpisodes.id, opts.episodeIds) : undefined,
+      ))
       .orderBy(
         desc(learningEpisodes.signalWeight),
         desc(learningEpisodes.iterationDepth),
@@ -4889,10 +4890,6 @@ export class LearningAndEvolutionService {
 
     if (batch.length === 0) {
       return { triggered: false, reason: 'no_pending_episodes', candidateCount: 0 };
-    }
-
-    if (!this.hub.isHostOnline(preferredHost.id)) {
-      return { triggered: false, reason: 'host_offline', candidateCount: batch.length };
     }
 
     const boundExec: DistillationExecutorSpec = {
@@ -4914,116 +4911,168 @@ export class LearningAndEvolutionService {
         }
       : boundExec;
 
-    const excludedKeys = opts?.excludedKeys ?? new Set<string>();
+    const excludedKeys = new Set(opts?.excludedKeys);
     const fallbackChain = Array.isArray(cfg.fallbackExecutorsJson)
       ? (cfg.fallbackExecutorsJson as ExecutorFallbackSlot[]).slice(0, 5)
       : [];
     const autoPoolFallbackEnabled = cfg.autoPoolFallbackEnabled ?? true;
-    const resolvedExec = await this.resolveDistillationExecutor(
-      preferredHost.id,
-      requestedExecutor,
-      excludedKeys,
-      {
-        fallbackChain: fallbackChain as DistillationExecutorSpec[],
-        autoPoolFallbackEnabled,
-        allowCrossHost: true,
-      },
-    );
+    const batchId = opts?.batchId ?? crypto.randomUUID();
+    // Each attempt consumes a distinct slot. The configured slots always precede the pool.
+    const maxRetries = fallbackChain.length + (autoPoolFallbackEnabled ? 8 : 0);
+    let lastAttempt: ResolvedDistillationExecutor | null = null;
+    for (let retryCount = opts?.retryCount ?? 0; retryCount <= maxRetries; retryCount++) {
+      const resolvedExec = await this.resolveDistillationExecutor(
+        preferredHost.id,
+        requestedExecutor,
+        excludedKeys,
+        {
+          fallbackChain: fallbackChain as DistillationExecutorSpec[],
+          autoPoolFallbackEnabled,
+          allowCrossHost: true,
+        },
+      ).catch(() => null);
+      if (!resolvedExec || (!resolvedExec.usedFallback && resolvedExec.fallbackReason)) break;
+      lastAttempt = resolvedExec;
+      const execHostId = resolvedExec.hostId || preferredHost.id;
+      const key = this.distillationKey(resolvedExec, execHostId);
+      if (excludedKeys.has(key)) break;
+      const carrier = await this.ensureFoundationCarrierTask(execHostId, resolvedExec).catch(() => null);
+      if (!carrier) {
+        excludedKeys.add(key);
+        continue;
+      }
 
-    const execHostId = resolvedExec.hostId || preferredHost.id;
-    const carrier = await this.ensureFoundationCarrierTask(execHostId, resolvedExec);
-    if (!carrier) {
-      return { triggered: false, reason: 'host_offline', candidateCount: batch.length };
-    }
+      const ccProj = await this.findCcAgentProject(opts?.projectId ?? null, execHostId);
+      const contextProject = ccProj ?? carrier.project;
 
-    const ccProj = await this.findCcAgentProject(opts?.projectId ?? null, execHostId);
-    const contextProject = ccProj ?? carrier.project;
+      const existingLearnings = await this.listLearnings({
+        projectId: contextProject.id,
+        scope: 'all',
+      });
+      const prompt = this.buildAiSemanticDistillationPrompt({
+        project: contextProject,
+        existingLearnings,
+        episodes: batch,
+      });
 
-    const existingLearnings = await this.listLearnings({
-      projectId: contextProject.id,
-      scope: 'all',
-    });
-    const prompt = this.buildAiSemanticDistillationPrompt({
-      project: contextProject,
-      existingLearnings,
-      episodes: batch,
-    });
+      const maxBatches = Math.min(3, Math.max(1, opts?.maxBatches ?? 1));
+      const startedAt = new Date().toISOString();
 
-    const maxBatches = Math.min(3, Math.max(1, opts?.maxBatches ?? 1));
-    const maxRetries = Math.min(3, 1 + fallbackChain.length);
-    const startedAt = new Date().toISOString();
-
-    const started = await this.sessionService.startSessionForTask(carrier.task, carrier.project, {
-      role: 'learning_distiller',
-      harness: resolvedExec.harness,
-      channelId: resolvedExec.channelId,
-      model: resolvedExec.model,
-      effort: resolvedExec.effort,
-      permissionLevel: 'read_only',
-      initialPrompt: prompt,
-      userVisiblePrompt: null,
-      skipInitialUserEvent: true,
-      preserveTaskStatus: true,
-    });
-
-    this.activeAiDistillState = {
-      sessionId: started.id,
-      taskId: carrier.task.id,
-      hostId: execHostId,
-      projectId: contextProject.id,
-      episodeIds: batch.map((b) => b.id),
-      triagedEpisodeIds: new Set<string>(),
-      requestedExecutor,
-      actualExecutor: resolvedExec,
-      excludedKeys,
-      retryCount: opts?.retryCount ?? 0,
-      maxRetries,
-      mcpWriteCount: 0,
-      remainingBatches: Math.max(0, maxBatches - 1),
-      batchSize,
-      actor: opts?.actor || 'system:ai-distiller',
-      startedAt,
-    };
-    this.lastAiDistillMeta = {
-      lastRunAt: startedAt,
-      lastStatus: 'running',
-      lastExecutor: resolvedExec,
-    };
-    await this.db
-      .update(selfEvolutionConfig)
-      .set({
-        lastRefinedAt: new Date(startedAt),
-        lastRefineStatus: 'running',
-        lastRefineNote: `${resolvedExec.channelName ? `${resolvedExec.channelName} · ` : ''}${resolvedExec.harness}/${resolvedExec.model} (${resolvedExec.effort})`,
-        updatedAt: new Date(),
-      })
-      .where(eq(selfEvolutionConfig.id, 'default'))
-      .catch(() => {});
-
-    await recordAudit(this.db, {
-      actor: opts?.actor || 'system:ai-distiller',
-      action: 'learning.ai_distill_dispatched',
-      targetType: 'session',
-      targetId: started.id,
-      detail: {
+      const sessionId = 'ses_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      this.activeAiDistillState = {
+        batchId,
+        starting: true,
+        sessionId,
         taskId: carrier.task.id,
-        hostId: preferredHost.id,
-        candidateCount: batch.length,
+        hostId: execHostId,
+        projectId: contextProject.id,
+        episodeIds: batch.map((b) => b.id),
+        triagedEpisodeIds: new Set<string>(),
         requestedExecutor,
         actualExecutor: resolvedExec,
-        maxBatches,
-      },
-      ip: opts?.ip,
-      userAgent: opts?.userAgent,
-    });
+        excludedKeys,
+        retryCount,
+        maxRetries,
+        mcpWriteCount: 0,
+        remainingBatches: Math.max(0, maxBatches - 1),
+        batchSize,
+        actor: opts?.actor || 'system:ai-distiller',
+        startedAt,
+      };
+      // Register the exact batch before the host can emit MCP calls or settlement.
+      let started;
+      try {
+        started = await this.sessionService.startSessionForTask(carrier.task, carrier.project, {
+          sessionId,
+          role: 'learning_distiller',
+          harness: resolvedExec.harness,
+          channelId: resolvedExec.channelId,
+          model: resolvedExec.model,
+          effort: resolvedExec.effort,
+          permissionLevel: 'read_only',
+          initialPrompt: prompt,
+          userVisiblePrompt: null,
+          skipInitialUserEvent: true,
+          preserveTaskStatus: true,
+        });
+      } catch (error) {
+        this.activeAiDistillState = null;
+        excludedKeys.add(key);
+        await recordAudit(this.db, {
+          actor: opts?.actor || 'system:ai-distiller', action: 'learning.ai_distill_start_failed',
+          targetType: 'session', targetId: sessionId,
+          detail: { batchId, retryCount, executor: resolvedExec, preservedPending: true,
+            reason: redactLearningSecrets(String(error)).text.slice(0, 240) },
+        });
+        continue;
+      }
+      this.activeAiDistillState.sessionId = started.id;
+      this.activeAiDistillState.starting = false;
+      this.lastAiDistillMeta = {
+        lastRunAt: startedAt,
+        lastStatus: 'running',
+        lastExecutor: resolvedExec,
+      };
+      await this.db
+        .update(selfEvolutionConfig)
+        .set({
+          lastRefinedAt: new Date(startedAt),
+          lastRefineStatus: 'running',
+          lastRefineNote: `${resolvedExec.channelName ? `${resolvedExec.channelName} · ` : ''}${resolvedExec.harness}/${resolvedExec.model} (${resolvedExec.effort})`,
+          updatedAt: new Date(),
+        })
+        .where(eq(selfEvolutionConfig.id, 'default'))
+        .catch(() => {});
 
-    return {
-      triggered: true,
-      reason: 'dispatched',
-      sessionId: started.id,
-      candidateCount: batch.length,
-      executor: resolvedExec,
-    };
+      await recordAudit(this.db, {
+        actor: opts?.actor || 'system:ai-distiller',
+        action: 'learning.ai_distill_dispatched',
+        targetType: 'session',
+        targetId: started.id,
+        detail: {
+          taskId: carrier.task.id,
+          hostId: execHostId,
+          batchId,
+          retryCount,
+          candidateCount: batch.length,
+          requestedExecutor,
+          actualExecutor: resolvedExec,
+          maxBatches,
+        },
+        ip: opts?.ip,
+        userAgent: opts?.userAgent,
+      });
+
+      return {
+        triggered: true,
+        reason: 'dispatched',
+        sessionId: started.id,
+        candidateCount: batch.length,
+        executor: resolvedExec,
+      };
+    }
+
+    // A settled session owns the terminal receipt for its batch, including failed retries.
+    if (opts?.batchId) {
+      return { triggered: false, reason: 'executor_unavailable', candidateCount: batch.length };
+    }
+    const now = new Date();
+    this.lastAiDistillMeta = { lastRunAt: now.toISOString(), lastStatus: 'failed', lastExecutor: lastAttempt };
+    await this.db.update(selfEvolutionConfig).set({
+      lastRefinedAt: now, lastRefineStatus: 'failed', updatedAt: now,
+      lastRefineNote: 'No available executor. Preserved pending episodes: ' + batch.length,
+    }).where(eq(selfEvolutionConfig.id, 'default'));
+    await recordAudit(this.db, {
+      actor: opts?.actor || 'system:ai-distiller', action: 'learning.ai_distill_failed',
+      targetType: 'learning_batch', targetId: batchId,
+      detail: { batchId, excludedKeys: [...excludedKeys], remainingPending: batch.length, preservedPending: true },
+    });
+    return { triggered: false, reason: 'executor_unavailable', candidateCount: batch.length };
+  }
+
+  private distillationKey(exec: { harness: string; channelId?: string | null }, hostId: string) {
+    const host = exec.channelId ? 'shared' : hostId;
+    return host + '::' + exec.harness.toLowerCase() + '::' + (exec.channelId ? 'ch_' + exec.channelId : 'native');
   }
 
   private activeDistillFor(source: Pick<RecordLearningInput, 'sourceTaskId' | 'sourceSessionId'>) {
@@ -5033,7 +5082,17 @@ export class LearningAndEvolutionService {
       : null;
   }
 
-  private async handleAiDistillTurnSettled(info: {
+  private handleAiDistillTurnSettled(info: {
+    hostId: string;
+    taskId: string;
+    sessionId?: string;
+    sessionRole?: string | null;
+    status: 'idle' | 'failed';
+  }): Promise<void> {
+    return this.serializeDistillation(() => this.settleDistillationBatch(info));
+  }
+
+  private async settleDistillationBatch(info: {
     hostId: string;
     taskId: string;
     sessionId?: string;
@@ -5041,9 +5100,9 @@ export class LearningAndEvolutionService {
     status: 'idle' | 'failed';
   }): Promise<void> {
     const state = this.activeAiDistillState;
-    if (!state || state.sessionId !== info.sessionId || state.taskId !== info.taskId) return;
+    if (!state || state.sessionId !== info.sessionId || state.taskId !== info.taskId ||
+        state.hostId !== info.hostId || (info.sessionRole && info.sessionRole !== 'learning_distiller')) return;
 
-    this.activeAiDistillState = null;
     const now = new Date();
 
     // Only this session's MCP writes establish progress. Other callers may also change the queue.
@@ -5054,6 +5113,8 @@ export class LearningAndEvolutionService {
       .where(and(inArray(learningEpisodes.id, state.episodeIds), eq(learningEpisodes.status, 'pending')));
     const progress = `已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料，保留待炼 ${pending.length} 条`;
     const detail = {
+      batchId: state.batchId,
+      sessionId: state.sessionId,
       episodeCount: state.episodeIds.length,
       explicitlyTriaged,
       remainingPending: pending.length,
@@ -5067,71 +5128,34 @@ export class LearningAndEvolutionService {
       explicitlyTriaged === 0 &&
       state.mcpWriteCount === 0;
 
-    if ((info.status === 'failed' || isZeroToolNoOp) && state.retryCount < state.maxRetries) {
-      const failedHostKey = state.actualExecutor.channelId
-        ? 'shared'
-        : state.actualExecutor.hostId || state.hostId;
-      const failedKey = `${failedHostKey}::${state.actualExecutor.harness.toLowerCase()}::${
-        state.actualExecutor.channelId ? `ch_${state.actualExecutor.channelId}` : 'native'
-      }`;
-      const nextExcluded = new Set(state.excludedKeys);
-      nextExcluded.add(failedKey);
-
-      const cfg = await this.ensureFoundationConfigRow().catch(() => null);
-      const fallbackChain = Array.isArray(cfg?.fallbackExecutorsJson)
-        ? (cfg!.fallbackExecutorsJson as ExecutorFallbackSlot[]).slice(0, 5)
-        : [];
-      const autoPoolFallbackEnabled = cfg?.autoPoolFallbackEnabled ?? true;
-      const nextExec = await this.resolveDistillationExecutor(
-        state.hostId,
-        state.requestedExecutor,
-        nextExcluded,
-        {
-          fallbackChain: fallbackChain as DistillationExecutorSpec[],
-          autoPoolFallbackEnabled,
-          allowCrossHost: true,
-        },
-      ).catch(() => null);
-      const nextHostKey = nextExec?.channelId
-        ? 'shared'
-        : nextExec?.hostId || state.hostId;
-      const nextKey = nextExec
-        ? `${nextHostKey}::${nextExec.harness.toLowerCase()}::${nextExec.channelId ? `ch_${nextExec.channelId}` : 'native'}`
-        : null;
-      const hasViableRetryCandidate =
-        Boolean(nextExec) &&
-        Boolean(nextKey && !nextExcluded.has(nextKey)) &&
-        (Boolean(nextExec?.usedFallback) || !nextExec?.fallbackReason);
-
-      if (hasViableRetryCandidate) {
-        this.lastAiDistillMeta = {
-          lastRunAt: now.toISOString(),
-          lastStatus: 'failed',
-          lastExecutor: state.actualExecutor,
-        };
+    this.activeAiDistillState = null;
+    if ((info.status === 'failed' || isZeroToolNoOp) && pending.length && state.retryCount < state.maxRetries) {
+      const excludedKeys = new Set(state.excludedKeys);
+      excludedKeys.add(this.distillationKey(state.actualExecutor, state.hostId));
+      const retry = await this.startDistillationBatch({
+        batchId: state.batchId,
+        episodeIds: pending.map((episode) => episode.id),
+        projectId: state.projectId,
+        executorOverride: state.requestedExecutor,
+        batchSize: state.batchSize,
+        maxBatches: state.remainingBatches + 1,
+        excludedKeys,
+        retryCount: state.retryCount + 1,
+        actor: state.actor,
+      }).catch((err) => {
+        Object.assign(detail, { retryFailure: redactLearningSecrets(String(err)).text.slice(0, 240) });
+        return null;
+      });
+      if (retry?.triggered) {
         await recordAudit(this.db, {
           actor: state.actor,
           action: isZeroToolNoOp ? 'learning.ai_distill_noop_preserved' : 'learning.ai_distill_retry_fallback',
-          targetType: 'session',
-          targetId: state.sessionId,
-          detail: {
-            ...detail,
-            nextExecutor: nextExec,
-            retryCount: state.retryCount + 1,
-            preservedPending: isZeroToolNoOp,
-          },
+          targetType: 'session', targetId: state.sessionId,
+          detail: { ...detail, nextExecutor: retry.executor, nextSessionId: retry.sessionId, preservedPending: true },
         });
-        await this.dispatchAiSemanticDistillation({
-          projectId: state.projectId,
-          executorOverride: state.requestedExecutor,
-          batchSize: state.batchSize,
-          maxBatches: state.remainingBatches + 1,
-          excludedKeys: nextExcluded,
-          retryCount: state.retryCount + 1,
-          actor: state.actor,
-        }).catch(() => {});
         return;
       }
+      Object.assign(detail, { retryOutcome: retry?.reason ?? 'failed', preservedPending: true });
     }
 
     if (isZeroToolNoOp) {
@@ -5186,7 +5210,7 @@ export class LearningAndEvolutionService {
     });
 
     if (info.status === 'idle' && explicitlyTriaged > 0 && state.remainingBatches > 0) {
-      await this.dispatchAiSemanticDistillation({
+      await this.startDistillationBatch({
         projectId: state.projectId,
         executorOverride: state.requestedExecutor,
         batchSize: state.batchSize,
@@ -5355,7 +5379,7 @@ export class LearningAndEvolutionService {
     episodeIds: string[];
   }> {
     const text = (input.text ?? '').trim();
-    if (!text && !input.signalTypeOverride) return { captured: 0, episodeIds: [] };
+    if ((!text && !input.signalTypeOverride) || (text && isSystemWakeupOrProbeNoise(text))) return { captured: 0, episodeIds: [] };
 
     const rawTurns: RawDialogueTurn[] = [];
     let resolvedProjectName = input.projectName ?? null;
@@ -5458,7 +5482,7 @@ export class LearningAndEvolutionService {
 
     if (distilled.arcs.length === 0) return { captured: 0, episodeIds: [] };
 
-    const episodeIds = await this.persistCorrelatedArcs(distilled.arcs, 'pending');
+    const episodeIds = await this.persistCorrelatedArcs(distilled.arcs);
     if (input.taskId && episodeIds.length > 0) {
       void this.scheduleAutoDistillationIfReady(input.taskId, {
         immediate: Boolean(input.immediateDistill),
@@ -5470,36 +5494,11 @@ export class LearningAndEvolutionService {
 
   private async persistCorrelatedArcs(
     arcs: ReadonlyArray<CorrelatedLearningArc>,
-    status: 'pending' | 'distilled',
-    linkedLearningMap?: Map<string, string[]>,
+    db: AppDb = this.db,
   ): Promise<string[]> {
     const insertedIds: string[] = [];
     const now = new Date();
-
     for (const arc of arcs) {
-      const linkedIds = new Set<string>();
-      if (linkedLearningMap) {
-        for (const id of linkedLearningMap.get(`${arc.scopeHint}:${arc.clusterKey}`) ?? []) {
-          linkedIds.add(id);
-        }
-        for (const sec of arc.secondaryClusters) {
-          for (const id of linkedLearningMap.get(`${sec.scope}:${sec.slug}`) ?? []) {
-            linkedIds.add(id);
-          }
-        }
-      }
-      const itemIds = Array.from(linkedIds);
-      const canMarkDistilled =
-        status === 'distilled' &&
-        (itemIds.length > 0 || arc.clusterKey !== 'unclustered-behavioral-signal');
-      const effectiveStatus: 'pending' | 'distilled' = canMarkDistilled ? 'distilled' : 'pending';
-
-      const [existing] = await this.db
-        .select({ id: learningEpisodes.id })
-        .from(learningEpisodes)
-        .where(eq(learningEpisodes.dedupKey, arc.dedupKey))
-        .limit(1);
-
       const safeArcJson = sanitizePgValue({
         initialGoal: arc.initialGoal,
         agentAttemptSummary: arc.agentAttemptSummary,
@@ -5512,23 +5511,8 @@ export class LearningAndEvolutionService {
         projectName: arc.projectName,
       });
 
-      if (existing) {
-        if (effectiveStatus === 'distilled' && itemIds.length > 0) {
-          await this.db
-            .update(learningEpisodes)
-            .set({
-              status: 'distilled',
-              learningItemIdsJson: itemIds,
-              distilledAt: now,
-              arcJson: safeArcJson,
-            })
-            .where(eq(learningEpisodes.id, existing.id));
-        }
-        continue;
-      }
-
-      const id = `epi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      await this.db
+      const id = 'epi_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      const inserted = await db
         .insert(learningEpisodes)
         .values({
           id,
@@ -5548,99 +5532,74 @@ export class LearningAndEvolutionService {
           model: arc.model,
           userExcerpt: sanitizePgValue(arc.userExcerpt),
           arcJson: safeArcJson,
-          status: effectiveStatus,
-          learningItemIdsJson: itemIds,
-          distilledAt: effectiveStatus === 'distilled' ? now : null,
+          status: 'pending',
+          learningItemIdsJson: [],
+          distilledAt: null,
           createdAt: arc.timestamp && Number.isFinite(Date.parse(arc.timestamp)) ? new Date(arc.timestamp) : now,
         })
-        .onConflictDoNothing();
-      insertedIds.push(id);
+        .onConflictDoNothing()
+        .returning({ id: learningEpisodes.id });
+      if (inserted.length) insertedIds.push(id);
     }
 
     return insertedIds;
   }
 
-  private async applyClusterUpdatesToLearnings(
+  private async creditCorrelatedArcs(
+    db: AppDb,
     updates: ReadonlyArray<ClusterDistillationUpdate>,
-    opts?: { projectId?: string | null; isAdditive?: boolean },
-  ): Promise<{ updatedCount: number; linkedLearningMap: Map<string, string[]> }> {
-    const linkedLearningMap = new Map<string, string[]>();
+    episodes: LearningEpisodeRow[],
+    projectId?: string | null,
+  ) {
+    const projectIds = projectId ? [projectId] :
+      (await db.select().from(projects)).filter(isCcAgentProjectRow).map((p) => p.id);
+    const links = new Map<string, Set<string>>();
+    const pending = new Set(episodes.map((ep) => ep.dedupKey));
     let updatedCount = 0;
     const now = new Date();
-    const isAdditive = opts?.isAdditive ?? true;
-
-    const allCcProjects = (await this.db.select().from(projects)).filter(isCcAgentProjectRow);
-    const targetProjectIds = opts?.projectId?.trim()
-      ? [opts.projectId.trim()]
-      : allCcProjects.map((p) => p.id);
-
-    for (const upd of updates) {
-      const mapKey = `${upd.scope}:${upd.slug}`;
-      if (upd.scope === 'global') {
-        const rows = await this.db
-          .select()
-          .from(learningItems)
-          .where(and(eq(learningItems.scopeKey, GLOBAL_SCOPE_KEY), eq(learningItems.slug, upd.slug)));
-        for (const row of rows) {
-          const existingEvidence = Array.isArray(row.evidenceJson)
-            ? (row.evidenceJson as LearningEvidenceItem[])
-            : [];
-          const mergedEvidence = mergeEvidenceLists(existingEvidence, upd.evidence, 8);
-          const nextHitCount = isAdditive
-            ? Math.max(row.hitCount ?? 1, (row.hitCount ?? 0) + upd.hitCount)
-            : Math.max(row.hitCount ?? 1, upd.hitCount);
-          const nextConfidence = Math.min(99, Math.max(row.confidence ?? 85, 84 + upd.confidenceDelta));
-          await this.db
-            .update(learningItems)
-            .set({
-              hitCount: nextHitCount,
-              confidence: nextConfidence,
-              evidenceJson: mergedEvidence,
-              updatedAt: now,
-            })
-            .where(eq(learningItems.id, row.id));
-          updatedCount++;
-          const arr = linkedLearningMap.get(mapKey) ?? [];
-          arr.push(row.id);
-          linkedLearningMap.set(mapKey, arr);
+    // Lock in stable order for overlapping batches, irrespective of their ranking.
+    for (const upd of [...updates].sort((a, b) => a.slug.localeCompare(b.slug))) {
+      const scopes = upd.scope === 'global' ? [GLOBAL_SCOPE_KEY] : projectIds;
+      const keys = upd.arcKeys.filter((key) => pending.has(key));
+      if (!scopes.length || !keys.length) continue;
+      const rows = await db.select().from(learningItems)
+        .where(and(inArray(learningItems.scopeKey, scopes), eq(learningItems.slug, upd.slug), isNull(learningItems.proposalForId)))
+        .orderBy(asc(learningItems.id)).for('update');
+      for (const row of rows) {
+        const credited = await db.insert(learningArcCredits)
+          .values(keys.map((arcKey) => ({ arcKey, learningItemId: row.id })))
+          .onConflictDoNothing().returning();
+        for (const key of keys) {
+          const ids = links.get(key) ?? new Set<string>();
+          ids.add(row.id);
+          links.set(key, ids);
         }
-      } else if (targetProjectIds.length > 0) {
-        const rows = await this.db
-          .select()
-          .from(learningItems)
-          .where(
-            and(
-              inArray(learningItems.scopeKey, targetProjectIds),
-              eq(learningItems.slug, upd.slug),
-            ),
-          );
-        for (const row of rows) {
-          const existingEvidence = Array.isArray(row.evidenceJson)
-            ? (row.evidenceJson as LearningEvidenceItem[])
-            : [];
-          const mergedEvidence = mergeEvidenceLists(existingEvidence, upd.evidence, 8);
-          const nextHitCount = isAdditive
-            ? Math.max(row.hitCount ?? 1, (row.hitCount ?? 0) + upd.hitCount)
-            : Math.max(row.hitCount ?? 1, upd.hitCount);
-          const nextConfidence = Math.min(99, Math.max(row.confidence ?? 85, 85 + upd.confidenceDelta));
-          await this.db
-            .update(learningItems)
-            .set({
-              hitCount: nextHitCount,
-              confidence: nextConfidence,
-              evidenceJson: mergedEvidence,
-              updatedAt: now,
-            })
-            .where(eq(learningItems.id, row.id));
-          updatedCount++;
-          const arr = linkedLearningMap.get(mapKey) ?? [];
-          arr.push(row.id);
-          linkedLearningMap.set(mapKey, arr);
-        }
+        if (!credited.length) continue;
+        const fresh = new Set(credited.map((entry) => entry.arcKey));
+        const evidence = upd.evidence.filter((e) => e.arcId && fresh.has(e.arcId));
+        await db.update(learningItems).set({
+          hitCount: row.hitCount + credited.length,
+          confidence: Math.min(99, Math.max(row.confidence, (upd.scope === 'global' ? 84 : 85) + upd.confidenceDelta)),
+          evidenceJson: mergeEvidenceLists(row.evidenceJson as LearningEvidenceItem[], evidence, 8),
+          updatedAt: now,
+        }).where(eq(learningItems.id, row.id));
+        updatedCount++;
       }
     }
 
-    return { updatedCount, linkedLearningMap };
+    let processedCount = 0;
+    for (const ep of episodes) {
+      const ids = [...new Set([...ep.learningItemIdsJson, ...(links.get(ep.dedupKey) ?? [])])];
+      const skip = ep.clusterKey === 'unclustered-behavioral-signal' && ep.signalWeight < 2;
+      if (!ids.length && !skip) continue;
+      await db.update(learningEpisodes).set({
+        status: ids.length ? 'distilled' : 'skipped',
+        learningItemIdsJson: ids,
+        distilledAt: now,
+      }).where(eq(learningEpisodes.id, ep.id));
+      processedCount++;
+    }
+    return { processedCount, updatedCount };
   }
 
   async scheduleAutoDistillationIfReady(
@@ -5765,36 +5724,12 @@ export class LearningAndEvolutionService {
       secretsRedactedCount: arcs.filter((a) => a.hadSecret).length,
     });
 
-    const { updatedCount, linkedLearningMap } = await this.applyClusterUpdatesToLearnings(
-      distilled.clusterUpdates,
-      { isAdditive: true },
-    );
-
-    const now = new Date();
-    let processedCount = 0;
-    for (const row of pendingRows) {
-      const ids = linkedLearningMap.get(`${row.scopeHint}:${row.clusterKey}`) ?? [];
-      if (ids.length > 0) {
-        await this.db
-          .update(learningEpisodes)
-          .set({
-            status: 'distilled',
-            learningItemIdsJson: ids,
-            distilledAt: now,
-          })
-          .where(eq(learningEpisodes.id, row.id));
-        processedCount++;
-      } else if (row.clusterKey === 'unclustered-behavioral-signal' && (row.signalWeight ?? 1) < 2) {
-        await this.db
-          .update(learningEpisodes)
-          .set({
-            status: 'skipped',
-            distilledAt: now,
-          })
-          .where(eq(learningEpisodes.id, row.id));
-        processedCount++;
-      }
-    }
+    const { updatedCount, processedCount } = await this.db.transaction(async (tx) => {
+      const locked = await tx.select().from(learningEpisodes)
+        .where(and(inArray(learningEpisodes.id, pendingRows.map((row) => row.id)), eq(learningEpisodes.status, 'pending')))
+        .orderBy(asc(learningEpisodes.id)).for('update');
+      return this.creditCorrelatedArcs(tx, distilled.clusterUpdates, locked);
+    });
 
     let aiDistillation: AiDistillationDispatchResult | undefined;
     const highSignalPending = await this.db
@@ -5809,7 +5744,7 @@ export class LearningAndEvolutionService {
         executorOverride: opts?.executorOverride ?? null,
         maxBatches: opts?.triggerAi ? 2 : 1,
         actor: opts?.actor || 'system:auto-distiller',
-      }).catch(() => undefined);
+      });
     } else if (opts?.notifyResident && distilled.novelDossierMarkdown) {
       await this.reportIssueToResident({
         message: distilled.novelDossierMarkdown,
@@ -5851,7 +5786,7 @@ export class LearningAndEvolutionService {
     await this.seedGlobalFoundationalLearnings();
     const ccProj = await this.findCcAgentProject(input.projectId, input.hostId);
     if (ccProj && isCcAgentProjectRow(ccProj)) {
-      await this.seedFoundationalLearnings(ccProj).catch(() => {});
+      await this.seedFoundationalLearnings(ccProj);
     }
 
     const sourceKind = input.sourceKind ?? 'local_corpus';
@@ -5864,23 +5799,16 @@ export class LearningAndEvolutionService {
     });
 
     const autoApply = input.autoApplyClusterEvidence !== false;
-    let updatedLearningCount = 0;
-    let linkedLearningMap = new Map<string, string[]>();
-
-    if (autoApply && result.clusterUpdates.length > 0) {
-      const applied = await this.applyClusterUpdatesToLearnings(result.clusterUpdates, {
-        projectId: input.projectId ?? null,
-        isAdditive: true,
-      });
-      updatedLearningCount = applied.updatedCount;
-      linkedLearningMap = applied.linkedLearningMap;
-    }
-
-    const persistedIds = await this.persistCorrelatedArcs(
-      result.arcs,
-      autoApply ? 'distilled' : 'pending',
-      linkedLearningMap,
-    );
+    const { persistedIds, updatedLearningCount } = await this.db.transaction(async (tx) => {
+      const arcs = [...result.arcs].sort((a, b) => a.dedupKey.localeCompare(b.dedupKey));
+      const persistedIds = await this.persistCorrelatedArcs(arcs, tx);
+      if (!autoApply || !arcs.length) return { persistedIds, updatedLearningCount: 0 };
+      const episodes = await tx.select().from(learningEpisodes)
+        .where(and(inArray(learningEpisodes.dedupKey, arcs.map((a) => a.dedupKey)), eq(learningEpisodes.status, 'pending')))
+        .orderBy(asc(learningEpisodes.id)).for('update');
+      const { updatedCount } = await this.creditCorrelatedArcs(tx, result.clusterUpdates, episodes, input.projectId);
+      return { persistedIds, updatedLearningCount: updatedCount };
+    });
 
     let globalHostsSynced: string[] = [];
     if (input.syncGlobalSkills !== false) {
@@ -5947,7 +5875,7 @@ export class LearningAndEvolutionService {
     const projectById = new Map(allProjects.map((p) => [p.id, p]));
     for (const p of allProjects) {
       if (isCcAgentProjectRow(p)) {
-        await this.seedFoundationalLearnings(p).catch(() => {});
+        await this.seedFoundationalLearnings(p);
       }
     }
 
@@ -5994,7 +5922,7 @@ export class LearningAndEvolutionService {
       const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
       if (ev.eventType === 'message') {
         const text = typeof p.text === 'string' ? p.text : '';
-        if (!text.trim()) continue;
+        if (isSystemWakeupOrProbeNoise(text)) continue;
         const role = p.role === 'assistant' ? 'assistant' : 'user';
         rawTurns.push({
           role,
@@ -6174,7 +6102,7 @@ export class LearningAndEvolutionService {
         executorOverride: opts?.executorOverride ?? null,
         maxBatches: opts?.maxAiBatches ?? 3,
         actor: opts?.actor || 'system:historical-pipeline',
-      }).catch(() => undefined);
+      });
     }
 
     return {
@@ -6225,53 +6153,72 @@ export class LearningAndEvolutionService {
     }
 
     const state = this.activeDistillFor(opts);
-    const episodeRows = await this.db
-      .update(learningEpisodes)
-      .set({
-        status: nextStatus,
-        ...(Array.isArray(opts.learningItemIds) ? { learningItemIdsJson: canonicalLearningIds } : {}),
-        distilledAt: now,
-      })
-      .where(
-        and(
-          inArray(learningEpisodes.id, ids),
-          state ? eq(learningEpisodes.status, 'pending') : undefined,
-        ),
-      )
-      .returning();
+    if (!state && opts.sourceSessionId) {
+      const [source] = await this.db.select({ role: sessions.role }).from(sessions)
+        .where(eq(sessions.id, opts.sourceSessionId));
+      if (source?.role === 'learning_distiller') {
+        return { ok: true, updatedCount: 0, status: nextStatus, counts: await this.countEpisodes() };
+      }
+    }
+    const episodeRows = await this.db.transaction(async (tx) => {
+      const changedEpisodes = await tx
+        .update(learningEpisodes)
+        .set({
+          status: nextStatus,
+          ...(Array.isArray(opts.learningItemIds) ? { learningItemIdsJson: canonicalLearningIds } : {}),
+          distilledAt: now,
+        })
+        .where(
+          and(
+            inArray(learningEpisodes.id, ids),
+            state ? inArray(learningEpisodes.id, state.episodeIds) : undefined,
+            state ? eq(learningEpisodes.status, 'pending') : undefined,
+          ),
+        )
+        .returning();
 
+      if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && changedEpisodes.length > 0) {
+        const incomingEvidence: LearningEvidenceItem[] = changedEpisodes.map((ep) => {
+          const arcObj =
+            ep.arcJson && typeof ep.arcJson === 'object' ? (ep.arcJson as Record<string, unknown>) : {};
+          return {
+            arcId: ep.dedupKey || ep.id,
+            sourceKind: (ep.sourceKind as EpisodeSourceKind) || 'live_session',
+            projectName: typeof arcObj.projectName === 'string' ? arcObj.projectName : undefined,
+            excerpt: ep.userExcerpt.slice(0, 220),
+            weight: ep.signalWeight ?? 2,
+            timestamp: ep.createdAt instanceof Date ? ep.createdAt.toISOString() : String(ep.createdAt),
+          };
+        });
+        const locked = await tx.select().from(learningItems)
+          .where(inArray(learningItems.id, canonicalLearningIds)).orderBy(asc(learningItems.id)).for('update');
+        for (const item of locked) {
+          const credits = await tx.insert(learningArcCredits)
+            .values(changedEpisodes.map((ep) => ({ arcKey: ep.dedupKey, learningItemId: item.id })))
+            .onConflictDoNothing().returning();
+          if (!credits.length) continue;
+          const keys = new Set(credits.map((entry) => entry.arcKey));
+          const existingEv = Array.isArray(item.evidenceJson)
+            ? (item.evidenceJson as LearningEvidenceItem[])
+            : [];
+          const merged = mergeEvidenceLists(existingEv, incomingEvidence.filter((e) => e.arcId && keys.has(e.arcId)), 8);
+          await tx
+            .update(learningItems)
+            .set({
+              hitCount: item.hitCount + credits.length,
+              evidenceJson: merged,
+              updatedAt: now,
+            })
+            .where(eq(learningItems.id, item.id));
+        }
+      }
+
+      return changedEpisodes;
+    });
     if (state && state === this.activeAiDistillState) {
       const triaged = episodeRows.filter((ep) => state.episodeIds.includes(ep.id));
       for (const ep of triaged) state.triagedEpisodeIds.add(ep.id);
       if (triaged.length > 0) state.mcpWriteCount += 1;
-    }
-
-    if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && episodeRows.length > 0) {
-      const incomingEvidence: LearningEvidenceItem[] = episodeRows.map((ep) => {
-        const arcObj =
-          ep.arcJson && typeof ep.arcJson === 'object' ? (ep.arcJson as Record<string, unknown>) : {};
-        return {
-          arcId: ep.dedupKey || ep.id,
-          sourceKind: (ep.sourceKind as EpisodeSourceKind) || 'live_session',
-          projectName: typeof arcObj.projectName === 'string' ? arcObj.projectName : undefined,
-          excerpt: ep.userExcerpt.slice(0, 220),
-          weight: ep.signalWeight ?? 2,
-          timestamp: ep.createdAt instanceof Date ? ep.createdAt.toISOString() : String(ep.createdAt),
-        };
-      });
-      for (const item of matchedLearningRows) {
-        const existingEv = Array.isArray(item.evidenceJson)
-          ? (item.evidenceJson as LearningEvidenceItem[])
-          : [];
-        const merged = mergeEvidenceLists(existingEv, incomingEvidence, 8);
-        await this.db
-          .update(learningItems)
-          .set({
-            evidenceJson: merged,
-            updatedAt: now,
-          })
-          .where(eq(learningItems.id, item.id));
-      }
     }
 
     await recordAudit(this.db, {
@@ -6366,49 +6313,33 @@ export class LearningAndEvolutionService {
       return { action: 'skipped_internal', syncedFiles: [] };
     }
 
-    const probe = await this.hub
-      .requestHost<{ exists?: boolean; content?: string }>(
-        project.hostId,
-        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-          worktreePath: project.repoPath,
-          relPath: 'AGENTS.md',
-        }),
-        6_000,
-      )
-      .catch(() => null);
-
-    const existingText = typeof probe?.content === 'string' ? probe.content.trim() : '';
-    if (existingText.length > 0 && !existingText.includes(PERSONAL_AUTO_BOOTSTRAP_MARKER)) {
-      this.autoBootstrappedProjectIds.add(project.id);
-      return { action: 'preserved_existing', syncedFiles: [] };
-    }
-
     const content = this.buildPersonalProjectAgentsMd(project.name, globalItems);
-    if (existingText && content.trim() === existingText) {
+    const snapshot = await this.readAgentsSnapshot(project);
+    // A legacy document has no safe closing boundary for an unattended refresh.
+    if (snapshot !== null) {
       this.autoBootstrappedProjectIds.add(project.id);
       return { action: 'preserved_existing', syncedFiles: [] };
     }
 
-    const syncRes = await this.syncLearningToHost(project, 'AGENTS.md', content, 'auto');
+    const syncRes = await this.syncLearningToHost(project, 'AGENTS.md', content, 'auto', undefined, snapshot);
+    if (!syncRes.writtenToHost) return { action: 'preserved_existing', syncedFiles: [] };
     await this.syncGlobalLearningsToHost(project.hostId).catch(() => {});
 
-    if (syncRes.writtenToHost) {
-      this.autoBootstrappedProjectIds.add(project.id);
-      await recordAudit(this.db, {
-        actor,
-        action: 'learning.project_auto_bootstrapped',
-        targetType: 'project',
-        targetId: project.id,
-        detail: {
-          projectName: project.name,
-          action: existingText ? 'updated_auto' : 'written',
-          syncedFiles: syncRes.syncedFiles,
-        },
-      });
-    }
+    this.autoBootstrappedProjectIds.add(project.id);
+    await recordAudit(this.db, {
+      actor,
+      action: 'learning.project_auto_bootstrapped',
+      targetType: 'project',
+      targetId: project.id,
+      detail: {
+        projectName: project.name,
+        action: 'written',
+        syncedFiles: syncRes.syncedFiles,
+      },
+    });
 
     return {
-      action: existingText ? 'updated_auto' : 'written',
+      action: 'written',
       syncedFiles: syncRes.syncedFiles,
     };
   }
@@ -6439,7 +6370,11 @@ export class LearningAndEvolutionService {
     await this.seedGlobalFoundationalLearnings();
     const globalItems = await this.listLearnings({ scope: 'global', status: 'applied' });
     const content = this.buildPersonalProjectAgentsMd(project.name, globalItems);
-    const syncRes = await this.syncLearningToHost(project, 'AGENTS.md', content, 'auto');
+    const snapshot = await this.readAgentsSnapshot(project);
+    const combined = snapshot === null
+      ? content
+      : mergeLearningFragmentIntoAgentsMd(snapshot, content).content;
+    const syncRes = await this.syncLearningToHost(project, 'AGENTS.md', combined, 'auto', undefined, snapshot);
     await this.syncGlobalLearningsToHost(project.hostId).catch(() => {});
     if (syncRes.writtenToHost) {
       this.autoBootstrappedProjectIds.add(project.id);
@@ -6811,12 +6746,34 @@ export class LearningAndEvolutionService {
     return lines.join('\n');
   }
 
+  private async readAgentsSnapshot(project: ProjectRow): Promise<string | null> {
+    try {
+      const current = await this.hub.requestHost<{ exists?: boolean; content?: string; truncated?: boolean }>(
+        project.hostId,
+        createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
+          worktreePath: project.repoPath,
+          relPath: 'AGENTS.md',
+        }),
+        10_000,
+      );
+      if (current?.exists === false && !current.content && !current.truncated) return null;
+      if (typeof current?.content !== 'string' || current.truncated || current.exists === false) {
+        throw new Error('Incomplete AGENTS.md read');
+      }
+      return current.content;
+    } catch (err) {
+      if (isFileNotFoundError(err)) return null;
+      throw err;
+    }
+  }
+
   private async syncLearningToHost(
     project: ProjectRow,
     targetPath: string,
     contentMarkdown: string,
     writeMode: 'auto' | 'verify_on_disk' | 'metadata_only',
     skillMeta?: { slug: string; title?: string | null; fixSummary?: string | null },
+    expectedAgents?: string | null,
   ): Promise<{
     writtenToHost: boolean;
     syncedFiles: string[];
@@ -6846,34 +6803,18 @@ export class LearningAndEvolutionService {
       this.hub.hasHostCapability(project.hostId, 'learning.write')
     ) {
       let contentToWrite = normalizedInput;
+      let agentsSnapshot = expectedAgents;
       const isSkillTarget = isSkillMdTargetPath(targetPath);
       const isPointerStub = isPointerStubLearningContent(targetPath, normalizedInput);
 
-      if (targetPath === 'AGENTS.md' && !isFullAgentsMdDocument(normalizedInput)) {
-        // A fragment must never replace the curated shared rules file; merge into what is on disk.
-        let existingOnDisk = '';
+      if (targetPath === 'AGENTS.md' && expectedAgents === undefined &&
+          (!isFullAgentsMdDocument(normalizedInput) || normalizedInput.startsWith(PERSONAL_AUTO_BOOTSTRAP_MARKER))) {
         try {
-          const current = await this.hub.requestHost<{ content?: string }>(
-            project.hostId,
-            createWSFrame<WorktreeReadFileCommand>('git.worktree.read_file', {
-              worktreePath: project.repoPath,
-              relPath: 'AGENTS.md',
-            }),
-            10_000,
-          );
-          existingOnDisk = typeof current?.content === 'string' ? current.content : '';
-        } catch (err) {
-          if (!isFileNotFoundError(err)) {
-            return {
-              writtenToHost: false,
-              syncedFiles: [],
-              skillsRefreshed: false,
-              note: `AGENTS.md fragment write aborted: could not read current file (${
-                err instanceof Error ? err.message : String(err)
-              })`,
-            };
-          }
+          agentsSnapshot = await this.readAgentsSnapshot(project);
+        } catch {
+          return { writtenToHost: false, syncedFiles: [], skillsRefreshed: false, note: 'AGENTS.md read failed' };
         }
+        const existingOnDisk = agentsSnapshot ?? '';
         const merged = mergeLearningFragmentIntoAgentsMd(existingOnDisk, normalizedInput);
         if (!merged.changed) {
           return {
@@ -6941,6 +6882,9 @@ export class LearningAndEvolutionService {
           contentToWrite = mergedSkill.content;
           diskContentSnapshot = mergedSkill.content;
         }
+      }
+      if (agentsSnapshot !== undefined && (await this.readAgentsSnapshot(project)) !== agentsSnapshot) {
+        return { writtenToHost: false, syncedFiles: [], skillsRefreshed: false, note: 'AGENTS.md changed before write' };
       }
       const writeRes = await this.hub.requestHost<{
         path: string;
@@ -7039,7 +6983,19 @@ export class LearningAndEvolutionService {
     }
     let targetPath = normalizeLearningTargetPath(kind, slug, input.targetPath, scope);
     const scopeKey = scope === 'global' ? GLOBAL_SCOPE_KEY : project!.id;
-    const shouldApply = Boolean(input.apply);
+    const [origin] = input.sourceSessionId
+      ? await this.db.select({ role: sessions.role, taskId: sessions.taskId }).from(sessions)
+          .where(eq(sessions.id, input.sourceSessionId))
+      : [];
+    const sourceTaskId = origin?.taskId ?? input.sourceTaskId;
+    const [task] = sourceTaskId
+      ? await this.db.select({ source: tasks.source }).from(tasks).where(eq(tasks.id, sourceTaskId))
+      : [];
+    const autonomous = isAutonomousL5SessionContext({
+      sessionRole: origin?.role, taskSource: task?.source, actor: input.actor,
+    });
+    // Use the same actor/session guard at the service boundary as at the MCP entry.
+    const shouldApply = Boolean(input.apply) && !autonomous;
     const writeMode = input.writeMode ?? 'auto';
     const now = new Date();
 
@@ -7072,7 +7028,7 @@ export class LearningAndEvolutionService {
           category,
           kind,
         },
-        sameScopeRows,
+        sameScopeRows.filter((row) => !row.proposalForId),
       );
       if (overlap) {
         existing = overlap.item;
@@ -7082,6 +7038,23 @@ export class LearningAndEvolutionService {
       }
     }
 
+    // A revision awaiting review has its own identity and never occupies an applied slot.
+    if (existing?.proposalForId && shouldApply) throw new Error('Approve the revision through applyLearning');
+    if (existing?.proposalForId && autonomous) throw new Error('Review revisions are immutable to autonomous sessions');
+    let base = !shouldApply && existing?.status === 'applied' ? existing : undefined;
+    if (base && !base.currentRevisionId) {
+      await backfillMissingInitialRevisions(this.db);
+      const [current] = await this.db.select().from(learningItems).where(eq(learningItems.id, base.id));
+      if (!current || current.status !== 'applied' || !current.currentRevisionId) {
+        throw new Error('Cannot determine base revision for proposal');
+      }
+      existing = current;
+      base = current;
+    }
+    if (base) {
+      slug = 'revision-' + crypto.randomUUID().replace(/-/g, '');
+      targetPath = base.targetPath;
+    }
     const safeProblem = redactLearningSecrets(input.problemSummary ?? '').text.trim();
     const safeRoot = redactLearningSecrets(input.rootCause ?? '').text.trim();
     const safeFix = redactLearningSecrets(input.fixSummary ?? '').text.trim();
@@ -7146,48 +7119,51 @@ export class LearningAndEvolutionService {
       }).trim();
     }
 
+    let syncAfterCommit: (() => Promise<void>) | undefined;
     if (shouldApply) {
       if (scope === 'global') {
-        if (writeMode !== 'metadata_only' && effectiveContent) {
-          const allHosts = await this.db.select({ id: hosts.id }).from(hosts).where(isNull(hosts.revokedAt));
-          const syncedPaths: string[] = [];
-          let refreshedAny = false;
-          for (const h of allHosts) {
-            if (!this.hub.isHostOnline(h.id) || !this.hub.hasHostCapability(h.id, 'learning.write_global')) {
-              continue;
-            }
-            try {
-              await this.hub.requestHost(
-                h.id,
-                createWSFrame<GitLearningWriteCommand>('git.learning.write', {
-                  scope: 'global',
-                  relPath: targetPath,
-                  content: effectiveContent,
-                }),
-                15_000,
-              );
-              syncedPaths.push(`${h.id}:${targetPath}`);
-              if (this.skillsService) {
-                await this.skillsService.refreshSkills(h.id).catch(() => {});
-                refreshedAny = true;
+        syncAfterCommit = async () => {
+          if (writeMode !== 'metadata_only' && effectiveContent) {
+            const allHosts = await this.db.select({ id: hosts.id }).from(hosts).where(isNull(hosts.revokedAt));
+            const syncedPaths: string[] = [];
+            let refreshedAny = false;
+            for (const h of allHosts) {
+              if (!this.hub.isHostOnline(h.id) || !this.hub.hasHostCapability(h.id, 'learning.write_global')) {
+                continue;
               }
-            } catch {
-              // ignore individual host error
+              try {
+                await this.hub.requestHost(
+                  h.id,
+                  createWSFrame<GitLearningWriteCommand>('git.learning.write', {
+                    scope: 'global',
+                    relPath: targetPath,
+                    content: effectiveContent,
+                  }),
+                  15_000,
+                );
+                syncedPaths.push(`${h.id}:${targetPath}`);
+                if (this.skillsService) {
+                  await this.skillsService.refreshSkills(h.id).catch(() => {});
+                  refreshedAny = true;
+                }
+              } catch {
+                // ignore individual host error
+              }
             }
+            syncOutcome = {
+              writtenToHost: syncedPaths.length > 0,
+              syncedFiles: syncedPaths,
+              skillsRefreshed: refreshedAny,
+            };
+          } else {
+            syncOutcome = {
+              writtenToHost: false,
+              syncedFiles: [],
+              skillsRefreshed: false,
+              note: 'global_cloud_only',
+            };
           }
-          syncOutcome = {
-            writtenToHost: syncedPaths.length > 0,
-            syncedFiles: syncedPaths,
-            skillsRefreshed: refreshedAny,
-          };
-        } else {
-          syncOutcome = {
-            writtenToHost: false,
-            syncedFiles: [],
-            skillsRefreshed: false,
-            note: 'global_cloud_only',
-          };
-        }
+        };
       } else {
         // When the caller edited a project rule/skill directly on disk and omitted `contentMarkdown`
         // (or explicitly passed `verify_on_disk`), read back the real on-disk content instead of
@@ -7224,124 +7200,124 @@ export class LearningAndEvolutionService {
       }
     }
 
-    let savedId: string;
-    const effectiveTier: InjectionTier =
-      input.injectionTier ??
-      (existing?.injectionTier as InjectionTier | undefined) ??
-      (kind === 'skill' ? 'on_demand_skill' : 'turn1_core');
-    const effectiveGlobs =
-      input.triggerGlobs !== undefined
-        ? input.triggerGlobs.filter((g) => typeof g === 'string' && g.trim()).slice(0, 12)
-        : Array.isArray(existing?.triggerGlobsJson)
-          ? (existing!.triggerGlobsJson as string[])
-          : [];
-    const effectiveDeclarativeCheck =
-      input.declarativeCheck !== undefined
-        ? input.declarativeCheck
-          ? (sanitizePgValue(input.declarativeCheck) as Record<string, unknown>)
-          : null
-        : (existing?.declarativeCheckJson ?? null);
+    const saved = await this.db.transaction(async (tx) => {
+      let savedId: string;
+      const effectiveTier: InjectionTier =
+        input.injectionTier ??
+        (existing?.injectionTier as InjectionTier | undefined) ??
+        (kind === 'skill' ? 'on_demand_skill' : 'turn1_core');
+      const effectiveGlobs =
+        input.triggerGlobs !== undefined
+          ? input.triggerGlobs.filter((g) => typeof g === 'string' && g.trim()).slice(0, 12)
+          : Array.isArray(existing?.triggerGlobsJson)
+            ? (existing!.triggerGlobsJson as string[])
+            : [];
+      const effectiveDeclarativeCheck =
+        input.declarativeCheck !== undefined
+          ? input.declarativeCheck
+            ? (sanitizePgValue(input.declarativeCheck) as Record<string, unknown>)
+            : null
+          : (existing?.declarativeCheckJson ?? null);
 
-    if (existing) {
-      savedId = existing.id;
-      await this.db
-        .update(learningItems)
-        .set({
+      if (existing && !base) {
+        savedId = existing.id;
+        const changed = await tx
+          .update(learningItems)
+          .set({
+            scope,
+            scopeKey,
+            category,
+            title: input.title.trim() || existing.title,
+            targetPath,
+            sourceTaskId: input.sourceTaskId ?? existing.sourceTaskId,
+            sourceSessionId: input.sourceSessionId ?? existing.sourceSessionId,
+            problemSummary: input.problemSummary !== undefined ? safeProblem : existing.problemSummary,
+            rootCause: input.rootCause !== undefined ? safeRoot : existing.rootCause,
+            fixSummary: input.fixSummary !== undefined ? safeFix : existing.fixSummary,
+            contentMarkdown: effectiveContent,
+            confidence:
+              typeof input.confidence === 'number'
+                ? Math.min(99, Math.max(10, Math.round(input.confidence)))
+                : existing.confidence,
+            hitCount: sql`${learningItems.hitCount} + 1`,
+            injectionTier: effectiveTier,
+            triggerGlobsJson: effectiveGlobs,
+            declarativeCheckJson: effectiveDeclarativeCheck,
+            status: shouldApply ? 'applied' : existing.status === 'archived' ? 'proposed' : existing.status,
+            appliedAt: shouldApply ? now : existing.appliedAt,
+            updatedAt: now,
+          })
+          .where(and(eq(learningItems.id, existing.id),
+            shouldApply ? undefined : eq(learningItems.status, existing.status)))
+          .returning({ id: learningItems.id });
+        if (!changed.length) throw new Error('Learning status changed during revision');
+      } else {
+        savedId = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        await tx.insert(learningItems).values({
+          id: savedId,
+          proposalForId: base?.id ?? null,
+          proposalBaseRevisionId: base?.currentRevisionId ?? null,
           scope,
           scopeKey,
           category,
-          title: input.title.trim() || existing.title,
+          projectId: scope === 'project' ? project!.id : null,
+          hostId: scope === 'project' ? project!.hostId : null,
+          sourceTaskId: input.sourceTaskId ?? null,
+          sourceSessionId: input.sourceSessionId ?? null,
+          kind,
+          status: shouldApply ? 'applied' : 'proposed',
+          slug,
+          title: input.title.trim(),
           targetPath,
-          sourceTaskId: input.sourceTaskId ?? existing.sourceTaskId,
-          sourceSessionId: input.sourceSessionId ?? existing.sourceSessionId,
-          problemSummary: input.problemSummary !== undefined ? safeProblem : existing.problemSummary,
-          rootCause: input.rootCause !== undefined ? safeRoot : existing.rootCause,
-          fixSummary: input.fixSummary !== undefined ? safeFix : existing.fixSummary,
+          problemSummary: safeProblem,
+          rootCause: safeRoot,
+          fixSummary: safeFix,
           contentMarkdown: effectiveContent,
           confidence:
             typeof input.confidence === 'number'
               ? Math.min(99, Math.max(10, Math.round(input.confidence)))
-              : existing.confidence,
-          hitCount: (existing.hitCount ?? 1) + 1,
+              : 88,
+          hitCount: 1,
+          evidenceJson: [],
           injectionTier: effectiveTier,
           triggerGlobsJson: effectiveGlobs,
           declarativeCheckJson: effectiveDeclarativeCheck,
-          status: shouldApply ? 'applied' : existing.status === 'archived' ? 'proposed' : existing.status,
-          appliedAt: shouldApply ? now : existing.appliedAt,
+          appliedAt: shouldApply ? now : null,
+          createdAt: now,
           updatedAt: now,
-        })
-        .where(eq(learningItems.id, existing.id));
-    } else {
-      savedId = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      await this.db.insert(learningItems).values({
-        id: savedId,
-        scope,
-        scopeKey,
-        category,
-        projectId: scope === 'project' ? project!.id : null,
-        hostId: scope === 'project' ? project!.hostId : null,
-        sourceTaskId: input.sourceTaskId ?? null,
-        sourceSessionId: input.sourceSessionId ?? null,
-        kind,
-        status: shouldApply ? 'applied' : 'proposed',
-        slug,
-        title: input.title.trim(),
-        targetPath,
-        problemSummary: safeProblem,
-        rootCause: safeRoot,
-        fixSummary: safeFix,
-        contentMarkdown: effectiveContent,
-        confidence:
-          typeof input.confidence === 'number'
-            ? Math.min(99, Math.max(10, Math.round(input.confidence)))
-            : 88,
-        hitCount: 1,
-        evidenceJson: [],
-        injectionTier: effectiveTier,
-        triggerGlobsJson: effectiveGlobs,
-        declarativeCheckJson: effectiveDeclarativeCheck,
-        appliedAt: shouldApply ? now : null,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+        });
+      }
 
-    const state = this.activeDistillFor(input);
-    if (state) state.mcpWriteCount += 1;
-
-    const [savedPreRev] = await this.db
-      .select()
-      .from(learningItems)
-      .where(eq(learningItems.id, savedId))
-      .limit(1);
-
-    if (savedPreRev) {
+      const [savedPreRev] = await tx.select().from(learningItems).where(eq(learningItems.id, savedId));
+      if (!savedPreRev) throw new Error('Learning revision lost its item');
       const mutationKind: RevisionMutationKind =
         input.mutationKind ??
-        (semanticMergeInfo ? 'semantic_merge' : existing ? 'ai_revise' : 'ai_create');
-      await appendLearningRevision(this.db, {
+        (base ? 'ai_create' : semanticMergeInfo ? 'semantic_merge' : existing ? 'ai_revise' : 'ai_create');
+      await appendLearningRevision(tx, {
         item: savedPreRev,
         mutationKind,
         gateReport: semanticMergeInfo ? { semanticMerge: semanticMergeInfo } : {},
         actor: input.actor,
-      }).catch(() => {});
-      if (scope === 'global' && shouldApply) {
-        this.hostGlobalSyncDigest.clear();
-        await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
-      }
+      });
+      const [committed] = await tx.select().from(learningItems).where(eq(learningItems.id, savedId));
+      if (!committed?.currentRevisionId) throw new Error('Missing revision pointer');
+      return committed;
+    });
+    const state = this.activeDistillFor(input);
+    // A distiller may submit a standalone proposal, but only its registered session
+    // can advance the currently dispatched batch.
+    if (state) state.mcpWriteCount += 1;
+    await syncAfterCommit?.();
+    if (scope === 'global' && shouldApply) {
+      this.hostGlobalSyncDigest.clear();
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
     }
-
-    const [saved] = await this.db
-      .select()
-      .from(learningItems)
-      .where(eq(learningItems.id, savedId))
-      .limit(1);
 
     await recordAudit(this.db, {
       actor: input.actor,
       action: shouldApply ? 'learning.applied' : 'learning.proposed',
       targetType: 'learning_item',
-      targetId: savedId,
+      targetId: saved.id,
       detail: {
         scope,
         category,
@@ -7357,7 +7333,7 @@ export class LearningAndEvolutionService {
     });
 
     return {
-      item: serializeLearningItem(saved!),
+      item: serializeLearningItem(saved),
       ...(syncOutcome
         ? {
             sync: {
@@ -7369,6 +7345,21 @@ export class LearningAndEvolutionService {
           }
         : {}),
     };
+  }
+
+  private normalizeLegacyEvolverProposal(item: LearningItemRow): LearningItemRow {
+    // Only the old six-role evolver emitted this exact Unicode project-rule path.
+    if (item.scope !== 'project' || !item.projectId || item.scopeKey !== item.projectId ||
+        item.kind !== 'rule' || item.category !== 'project_rule' || item.status !== 'proposed' ||
+        !/^opt-6role-[a-z0-9\u4e00-\u9fa5-]{1,48}$/.test(item.slug) ||
+        !/[\u4e00-\u9fa5]/.test(item.slug) || item.targetPath !== '.agents/rules/' + item.slug + '.md' ||
+        !Array.isArray(item.evidenceJson) || !item.evidenceJson.some((ev) => {
+          const proof = ev as { source?: unknown; runId?: unknown } | null;
+          return proof?.source === 'evolver_6role' && typeof proof.runId === 'string' && proof.runId.trim();
+        })) return item;
+    const slug = 'opt-6role-' + crypto.createHash('sha256').update(item.slug).digest('hex').slice(0, 20);
+    const targetPath = normalizeLearningTargetPath('rule', slug, '.agents/rules/' + slug + '.md', 'project');
+    return { ...item, slug, targetPath };
   }
 
   async applyLearning(
@@ -7385,12 +7376,58 @@ export class LearningAndEvolutionService {
       note?: string;
     };
   }> {
-    const [existing] = await this.db
+    if (isAutonomousL5SessionContext({ actor })) throw new Error('Learning approval requires human review');
+    const [proposal] = await this.db
       .select()
       .from(learningItems)
       .where(eq(learningItems.id, id))
       .limit(1);
-    if (!existing) throw new Error('Learning item not found');
+    if (!proposal) throw new Error('Learning item not found');
+    const existing = this.normalizeLegacyEvolverProposal(proposal);
+    if (existing.scope === 'project') {
+      const path = normalizeLearningTargetPath(existing.kind === 'skill' ? 'skill' : 'rule', existing.slug, existing.targetPath, 'project');
+      if (path !== existing.targetPath) throw new Error('Learning target path is not canonical');
+    }
+    if (proposal.proposalForId && proposal.status !== 'proposed') {
+      throw new Error('Revision is no longer pending');
+    }
+    if (existing !== proposal) {
+      const [conflict] = await this.db.select({ id: learningItems.id }).from(learningItems)
+        .where(and(eq(learningItems.scopeKey, existing.scopeKey), eq(learningItems.kind, 'rule'),
+          or(eq(learningItems.slug, existing.slug), eq(learningItems.targetPath, existing.targetPath))));
+      if (conflict) throw new Error('Legacy project rule destination is already occupied');
+    }
+    const destinationId = proposal.proposalForId ?? id;
+    const activate = async (content?: string) => this.db.transaction(async (tx) => {
+      const locked = await tx.select().from(learningItems)
+        .where(inArray(learningItems.id, [id, destinationId])).orderBy(asc(learningItems.id)).for('update');
+      const source = locked.find((row) => row.id === id);
+      const destination = locked.find((row) => row.id === destinationId);
+      if (!source || !destination || source.currentRevisionId !== proposal.currentRevisionId ||
+          source.status !== proposal.status) throw new Error('Learning proposal changed during approval');
+      if (proposal.proposalForId && (source.status !== 'proposed' || destination.status !== 'applied' ||
+          destination.currentRevisionId !== source.proposalBaseRevisionId || destination.scopeKey !== source.scopeKey ||
+          destination.kind !== source.kind || destination.targetPath !== source.targetPath)) {
+        throw new Error('Learning revision requires renewed review');
+      }
+      const [applied] = await tx.update(learningItems).set({
+        ...(proposal.proposalForId ? {
+          title: existing.title, problemSummary: existing.problemSummary, rootCause: existing.rootCause,
+          sourceSessionId: existing.sourceSessionId, sourceTaskId: existing.sourceTaskId,
+          fixSummary: existing.fixSummary, declarativeCheckJson: existing.declarativeCheckJson,
+          injectionTier: existing.injectionTier, triggerGlobsJson: existing.triggerGlobsJson,
+        } : { slug: existing.slug, targetPath: existing.targetPath }),
+        contentMarkdown: content ?? existing.contentMarkdown,
+        status: 'applied', appliedAt: now, updatedAt: now,
+      }).where(eq(learningItems.id, destinationId)).returning();
+      if (!applied) throw new Error('Learning item not found');
+      await appendLearningRevision(tx, {
+        item: applied, actor, mutationKind: 'manual', gateReport: { approvedProposal: id },
+      });
+      if (proposal.proposalForId) {
+        await tx.update(learningItems).set({ status: 'archived', updatedAt: now }).where(eq(learningItems.id, id));
+      }
+    });
 
     const now = new Date();
     let syncOutcome: {
@@ -7416,15 +7453,7 @@ export class LearningAndEvolutionService {
       } else if (unescapedExisting !== existing.contentMarkdown) {
         nextContentMarkdown = unescapedExisting;
       }
-      await this.db
-        .update(learningItems)
-        .set({
-          ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
-          status: 'applied',
-          appliedAt: now,
-          updatedAt: now,
-        })
-        .where(eq(learningItems.id, id));
+      await activate(nextContentMarkdown);
       this.hostGlobalSyncDigest.clear();
       const res = await this.syncGlobalLearningsToAllOnlineHosts({ force: true });
       syncOutcome = {
@@ -7452,21 +7481,13 @@ export class LearningAndEvolutionService {
           redactLearningSecrets(res.diskContentSnapshot).text.trim(),
         );
       }
-      await this.db
-        .update(learningItems)
-        .set({
-          ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
-          status: 'applied',
-          appliedAt: now,
-          updatedAt: now,
-        })
-        .where(eq(learningItems.id, id));
+      await activate(nextContentMarkdown);
     }
 
     const [updated] = await this.db
       .select()
       .from(learningItems)
-      .where(eq(learningItems.id, id))
+      .where(eq(learningItems.id, destinationId))
       .limit(1);
 
     await recordAudit(this.db, {
@@ -7505,6 +7526,10 @@ export class LearningAndEvolutionService {
       .limit(1);
     if (!existing) throw new Error('Learning item not found');
 
+    if (isAutonomousL5SessionContext({ actor })) throw new Error('Learning status requires human review');
+    if (status === 'applied' && existing.status !== 'applied') {
+      return (await this.applyLearning(id, actor, ip, userAgent)).item;
+    }
     const now = new Date();
     await this.db
       .update(learningItems)
@@ -7520,7 +7545,7 @@ export class LearningAndEvolutionService {
     if (isGlobal) {
       this.hostGlobalSyncDigest.clear();
       if (
-        status === 'archived' &&
+        status === 'archived' && existing.status === 'applied' && !existing.proposalForId &&
         (ALLOWED_RULE_REL_RE.test(existing.targetPath) ||
           ALLOWED_SKILL_REL_RE.test(existing.targetPath))
       ) {
@@ -7831,7 +7856,7 @@ export class LearningAndEvolutionService {
   // ==================== RSI Revisions, MGM Routing & Universal Project Optimizer APIs ====================
 
   async listRevisions(learningItemId: string): Promise<LearningRevisionView[]> {
-    await backfillMissingInitialRevisions(this.db).catch(() => {});
+    await backfillMissingInitialRevisions(this.db);
     return listLearningRevisions(this.db, learningItemId);
   }
 
@@ -7840,6 +7865,7 @@ export class LearningAndEvolutionService {
     targetRevisionId: string | null | undefined,
     actor: string,
   ): Promise<{ item: LearningItemView; revision: LearningRevisionView; syncedToHost: boolean }> {
+    if (isAutonomousL5SessionContext({ actor })) throw new Error('Learning rollback requires human review');
     const { item, revision } = await rollbackLearningItemToRevision(this.db, {
       learningItemId,
       targetRevisionId,

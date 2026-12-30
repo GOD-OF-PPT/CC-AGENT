@@ -276,6 +276,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
+  `ALTER TABLE external_sessions ADD COLUMN IF NOT EXISTS harvest_attempt_at TIMESTAMPTZ;`,
+  `ALTER TABLE external_sessions ADD COLUMN IF NOT EXISTS harvested_at_ext TIMESTAMPTZ;`,
+  `CREATE INDEX IF NOT EXISTS idx_external_sessions_harvest_queue
+    ON external_sessions(host_id, harvest_attempt_at NULLS FIRST, updated_at_ext, id)
+    WHERE harvested_at_ext IS DISTINCT FROM updated_at_ext;`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_external_sessions_host_harness_ext ON external_sessions(host_id, harness, external_id);`,
   // M2 Schema Migrations (idempotent for existing DBs)
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS github_repo TEXT;`,
@@ -301,7 +306,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE TABLE IF NOT EXISTS workflow_runs (
     id TEXT PRIMARY KEY,
-    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE RESTRICT,
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'running',
     current_step_index INTEGER NOT NULL DEFAULT 0,
@@ -310,6 +315,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     ended_at TIMESTAMPTZ
   );`,
+  `DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'workflow_runs'::regclass
+      AND conname = 'workflow_runs_workflow_id_fkey' AND confdeltype = 'c') THEN
+      ALTER TABLE workflow_runs DROP CONSTRAINT workflow_runs_workflow_id_fkey,
+        ADD CONSTRAINT workflow_runs_workflow_id_fkey FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE RESTRICT;
+    END IF;
+  END $$;`,
   `CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_id ON workflow_runs(task_id);`,
   `CREATE TABLE IF NOT EXISTS step_runs (
     id TEXT PRIMARY KEY,
@@ -694,6 +706,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `ALTER TABLE self_evolution_config ADD COLUMN IF NOT EXISTS fallback_executors_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
   `ALTER TABLE self_evolution_config ADD COLUMN IF NOT EXISTS auto_pool_fallback_enabled BOOLEAN NOT NULL DEFAULT TRUE;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS proposal_for_id TEXT;`,
+  `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS proposal_base_revision_id TEXT;`,
   `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS current_revision_id TEXT;`,
   `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS injection_tier TEXT NOT NULL DEFAULT 'turn1_core';`,
   `ALTER TABLE learning_items ADD COLUMN IF NOT EXISTS trigger_globs_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
@@ -716,7 +730,32 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     created_by TEXT NOT NULL DEFAULT 'system',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
-  `CREATE INDEX IF NOT EXISTS idx_learning_revisions_item_ver ON learning_revisions(learning_item_id, version_no DESC);`,
+  `ALTER TABLE learning_revisions ADD COLUMN IF NOT EXISTS snapshot_meta_json JSONB;`,
+  // Preserve legacy IDs and parent links while repairing duplicate version numbers once.
+  `DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass('uq_learning_revisions_item_ver')) THEN
+      LOCK TABLE learning_revisions IN SHARE ROW EXCLUSIVE MODE;
+      WITH collisions AS (
+        SELECT learning_item_id FROM learning_revisions GROUP BY learning_item_id, version_no HAVING count(*) > 1
+      ), ordered AS (
+        SELECT id, row_number() OVER (PARTITION BY learning_item_id ORDER BY version_no, created_at, id) AS n
+        FROM learning_revisions WHERE learning_item_id IN (SELECT learning_item_id FROM collisions)
+      )
+      UPDATE learning_revisions r SET version_no = ordered.n FROM ordered WHERE r.id = ordered.id;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_revisions_item_ver ON learning_revisions(learning_item_id, version_no);
+    END IF;
+  END $$;`,
+  `CREATE TABLE IF NOT EXISTS learning_arc_credits (
+    arc_key TEXT NOT NULL,
+    learning_item_id TEXT NOT NULL REFERENCES learning_items(id) ON DELETE CASCADE
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_arc_credit ON learning_arc_credits(arc_key, learning_item_id);`,
+  `INSERT INTO learning_arc_credits (arc_key, learning_item_id)
+    SELECT e.dedup_key, i.id FROM learning_episodes e
+    CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(e.learning_item_ids_json) = 'array'
+      THEN e.learning_item_ids_json ELSE '[]'::jsonb END) AS link(id)
+    JOIN learning_items i ON i.id = link.id
+    WHERE e.status = 'distilled' ON CONFLICT DO NOTHING;`,
   `CREATE TABLE IF NOT EXISTS session_learning_attributions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

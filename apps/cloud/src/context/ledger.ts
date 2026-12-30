@@ -1,3 +1,4 @@
+import { isSideChannelSessionRole } from '../sessions/service.js';
 import type { SessionRow, TaskRow } from '../db/schema.js';
 import { redactSecrets } from '../external/transcript.js';
 import { sliceUtf8Bytes } from '../sessions/wireProjection.js';
@@ -87,7 +88,15 @@ export interface TaskLedgerSwitchEntry {
   toHarness: string;
 }
 
+export interface LedgerStopCause {
+  kind: 'host_interrupted' | 'rate_limit' | 'failed' | 'interrupted' | 'cancelled' | 'error';
+  reason: string;
+  sessionId?: string | null;
+  eventId?: string;
+}
+
 export interface TaskProgressLedgerInput {
+  stopCause?: LedgerStopCause;
   task: TaskRow;
   events: DynamicHandoffEventInput[];
   importedEvents?: DynamicHandoffEventInput[];
@@ -102,6 +111,7 @@ export interface TaskProgressLedgerInput {
 }
 
 export interface TaskProgressLedgerResult {
+  stopCause: LedgerStopCause | null;
   markdown: string;
   preservedNotes: string;
   completedCount: number;
@@ -300,6 +310,9 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   const imported = sortEventsChronologically(input.importedEvents ?? []);
   const live = sortEventsChronologically(input.events ?? []);
   const allEvents = [...imported, ...live];
+  const sideSessions = new Set(
+    input.priorSessions?.filter(s => isSideChannelSessionRole(s.role)).map(s => s.id),
+  );
 
   interface TurnSummary {
     user: string;
@@ -312,6 +325,9 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   let latestMarkdownTodos: TaskLedgerTodoItem[] = [];
   const commandRecords: Array<{ command: string; failed: boolean; tail: string }> = [];
   const errors: string[] = [];
+  let stopCause: LedgerStopCause | null = null;
+  let sessionId: string | null | undefined;
+  let confirmedIdle = false;
   let lastRateLimitMsg = '';
   let lastErrorMsg = '';
   let lastToolCallSummary = '';
@@ -327,9 +343,50 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
 
   for (const ev of allEvents) {
     if (ev.eventType === 'reasoning') continue;
+    if (ev.sessionId && sideSessions.has(ev.sessionId)) continue;
     const p = (ev.payloadJson && typeof ev.payloadJson === 'object' ? ev.payloadJson : {}) as Record<string, unknown>;
 
-    if (ev.eventType === 'message') {
+    if (p.systemEvent === true || p.origin === 'system' || p.crossSession) continue;
+    if ((ev.sessionId && sessionId && ev.sessionId !== sessionId) ||
+        (ev.eventType === 'message' && p.role === 'user')) {
+      stopCause = null;
+      lastRateLimitMsg = '';
+      lastErrorMsg = '';
+      confirmedIdle = false;
+      lastToolCompleted = true;
+      lastToolCallSummary = '';
+      lastToolCallCategory = '';
+    }
+    sessionId = ev.sessionId ?? sessionId;
+    const markStopped = (kind: LedgerStopCause['kind'], reason: string) => {
+      confirmedIdle = false;
+      stopCause = { kind, reason: redactSecrets(reason.slice(0, 320)), sessionId, eventId: ev.id };
+      const turn = ensureTurn();
+      turn.hadError = true;
+      turn.hadRateLimit = kind === 'rate_limit';
+    };
+    if (ev.eventType === 'status') {
+      if (p.kind === 'host_interrupted' || p.status === 'host_interrupted') {
+        markStopped('host_interrupted', String(p.reason || 'host_interrupted'));
+      } else if (p.status === 'failed' || p.status === 'interrupted' || p.status === 'cancelled') {
+        const reason = String(p.reason || p.error || p.message || p.status);
+        // A generic terminal frame may follow an error with a more precise reason in this turn.
+        if (p.status !== 'failed' || !stopCause || p.reason || p.error || p.message) {
+          markStopped(p.reason === 'rate_limit' ? 'rate_limit' : p.status, reason);
+        }
+      } else if (p.kind === 'turn_failed' || p.turn === 'failed' || p.turn === 'interrupted' || p.turn === 'cancelled') {
+        const kind = p.turn === 'interrupted' || p.turn === 'cancelled' ? p.turn : 'failed';
+        markStopped(p.reason === 'rate_limit' ? 'rate_limit' : kind, String(p.reason || p.message || kind));
+      } else if (p.status === 'idle' && (p.turn === 'completed' || p.turn === 'success')) {
+        confirmedIdle = true;
+        stopCause = null;
+        lastRateLimitMsg = '';
+        lastErrorMsg = '';
+        lastToolCompleted = true;
+        const turn = turns.at(-1);
+        if (turn) turn.hadError = turn.hadRateLimit = false;
+      }
+    } else if (ev.eventType === 'message') {
       const rawText = typeof p.text === 'string' ? p.text : '';
       if (!rawText.trim()) continue;
       if (p.role === 'user') {
@@ -417,6 +474,7 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
       const clean = redactSecrets(`[额度耗尽 / Rate Limit] ${msg.slice(0, 320)}`);
       errors.push(clean);
       lastRateLimitMsg = clean;
+      markStopped('rate_limit', clean);
       if (turns.length > 0) {
         turns[turns.length - 1].hadRateLimit = true;
         turns[turns.length - 1].hadError = true;
@@ -437,10 +495,24 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
         const clean = redactSecrets(msg.replace(/\s+/g, ' ').slice(0, 320));
         errors.push(clean);
         lastErrorMsg = clean;
-        if (turns.length > 0) turns[turns.length - 1].hadError = true;
+        markStopped('error', clean);
+      } else {
+        markStopped('error', 'error');
       }
     }
   }
+  const currentCause = input.stopCause &&
+    (!input.stopCause.sessionId || !sessionId || input.stopCause.sessionId === sessionId)
+    ? input.stopCause : null;
+  const failedStatus = input.task.status === 'failed' || input.task.status === 'cancelled';
+  const fallback: LedgerStopCause | null = failedStatus || input.trigger === 'turn_failed'
+    ? {
+        kind: input.task.status === 'cancelled' ? 'cancelled' : 'failed',
+        reason: redactSecrets(input.stopReason || (failedStatus ? input.task.status : 'turn_failed')),
+        sessionId,
+      }
+    : null;
+  const cause = stopCause ?? (confirmedIdle ? null : currentCause ?? fallback);
 
   // Build Checklist: prefer structured todo tool items > assistant markdown checklists > turn-level trajectory
   let checklist: TaskLedgerTodoItem[] =
@@ -457,16 +529,19 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
       .map((t, idx, arr) => {
         const isLast = idx === arr.length - 1;
         const label = summarizeFirstLine(t.user, 140);
-        if (t.hadRateLimit || t.hadError) {
+        if (t.hadRateLimit || t.hadError || (isLast && cause)) {
           return { text: `${label}（执行中断，待继续）`, status: 'in_progress' as const };
         }
-        if (t.assistant.trim().length > 0 && (!isLast || input.task.status !== 'running')) {
+        if (t.assistant.trim().length > 0 && (!isLast || input.task.status !== 'running' || confirmedIdle)) {
           return { text: label, status: 'completed' as const };
         }
         return { text: label, status: isLast ? ('in_progress' as const) : ('pending' as const) };
       });
   }
 
+  if (cause && checklist.every((item) => item.status === 'completed')) {
+    checklist.push({ text: '核验中断前的执行结果并继续剩余工作', status: 'in_progress' });
+  }
   const completedTodos = checklist.filter((t) => t.status === 'completed');
   const pendingTodos = checklist.filter((t) => t.status !== 'completed');
 
@@ -506,11 +581,13 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   const lastTurn = turns[turns.length - 1];
   let stopPointLine = '当前处于安全停靠点，可直接继续下一项待办。';
   if (input.stopReason?.trim()) {
-    stopPointLine = input.stopReason.trim();
-  } else if (lastTurn?.hadRateLimit || lastRateLimitMsg) {
+    stopPointLine = redactSecrets(input.stopReason.trim());
+  } else if (cause && cause.kind !== 'rate_limit') {
+    stopPointLine = `本轮中断（${cause.reason}），请核验部分输出并继续未完成项。`;
+  } else if (cause?.kind === 'rate_limit' || lastTurn?.hadRateLimit || lastRateLimitMsg) {
     const interruptedCmd = lastTurn?.user ? `，待续指令：「${summarizeFirstLine(lastTurn.user, 120)}」` : '';
     stopPointLine = `因原引擎额度耗尽 / 限流中断${interruptedCmd}。`;
-  } else if (input.trigger === 'turn_failed' || lastTurn?.hadError) {
+  } else if (cause || lastTurn?.hadError) {
     const interruptedCmd = lastTurn?.user ? `，上一条指令：「${summarizeFirstLine(lastTurn.user, 120)}」` : '';
     stopPointLine = `上一轮因错误中断${interruptedCmd}（详见下方报错区）。`;
   } else if (lastTurn?.assistant) {
@@ -607,7 +684,7 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   }
 
   const isInterruptedMidTurn = Boolean(
-    input.trigger === 'turn_failed' ||
+    cause ||
       lastTurn?.hadRateLimit ||
       lastTurn?.hadError ||
       lastRateLimitMsg ||
@@ -615,7 +692,7 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
   );
   if (isInterruptedMidTurn) {
     lines.push('', '## 中断现场 (Interrupted Turn State)');
-    lines.push(`- **中断原因**: ${lastRateLimitMsg || lastErrorMsg || input.stopReason || '上一回合在执行中途异常终止'}`);
+    lines.push(`- **中断原因**: ${cause?.reason || input.stopReason || lastRateLimitMsg || lastErrorMsg || '上一回合在执行中途异常终止'}`);
     if (lastToolCallSummary) {
       lines.push(
         `- **中断前最后操作**: \`${lastToolCallSummary}\`${lastToolCallCategory ? ` (${lastToolCallCategory})` : ''}${!lastToolCompleted ? ' — **尚未收到工具完成回报，可能留有半成品改动**' : ''}`,
@@ -661,6 +738,7 @@ export function buildTaskProgressLedger(input: TaskProgressLedgerInput): TaskPro
 
   const byteLength = Buffer.byteLength(finalMarkdown, 'utf8');
   return {
+    stopCause: cause,
     markdown: finalMarkdown,
     preservedNotes,
     completedCount: completedTodos.length,

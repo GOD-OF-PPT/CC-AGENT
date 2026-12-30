@@ -1420,8 +1420,10 @@ export class ExternalSessionService {
           const parsed = parseExternalTranscript(ext.harness, contentStr, {
             idPrefix: `ext:${startOffset}`,
           });
+          let headProvider: string | undefined;
           if (typeof direct.headContent === 'string' && direct.headContent.trim()) {
             const headMeta = extractTranscriptHeadMeta(ext.harness, direct.headContent);
+            headProvider = headMeta.contextMeta.modelProvider;
             if (!parsed.inferredTitle && headMeta.inferredTitle) {
               parsed.inferredTitle = headMeta.inferredTitle;
             }
@@ -1431,7 +1433,9 @@ export class ExternalSessionService {
             parsed.contextMeta = mergeExternalContextMeta(headMeta.contextMeta, parsed.contextMeta);
           }
 
-          const liveState = inspectTranscriptLiveState(ext.harness, contentStr);
+          // The host supplies a separate metadata prefix for bounded reads.
+          // Tail metadata may describe a later turn than the first token_count.
+          const liveState = inspectTranscriptLiveState(ext.harness, contentStr, Date.now(), headProvider);
           const resolvedPath = direct.path || knownFilePath;
           if (
             !opts?.skipSidecar &&

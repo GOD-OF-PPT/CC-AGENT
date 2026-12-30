@@ -59,6 +59,56 @@ function parseTodosArray(raw: unknown): ToolTodoItem[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+export function isSecretQuestion(value: object): boolean {
+  const q = value as Record<string, unknown>;
+  return q.isSecret === true || q.is_secret === true || q.sensitive === true ||
+    q.password === true || q.secret === true;
+}
+
+// A repeated prompt/header is not an identity. Only fall back to an unambiguous label.
+export function questionIndex(
+  questions: readonly InteractiveQuestionItem[],
+  id?: string,
+  label?: string,
+  index?: number,
+): number {
+  if (id) {
+    const byId = questions.findIndex((q) => q.id === id);
+    if (byId >= 0) return byId;
+  }
+  if (index !== undefined) {
+    const atIndex = questions[index];
+    if (atIndex && (!label || atIndex.question === label || atIndex.header === label)) return index;
+  }
+  if (!label) return -1;
+  const matches = questions.filter((q) => q.question === label || q.header === label || q.id === label);
+  return matches.length === 1 ? questions.indexOf(matches[0]!) : -1;
+}
+
+// Canonical tool results can omit flags carried by the raw input or the initial call.
+export function inheritQuestionSensitivity(
+  questions: InteractiveQuestionItem[],
+  original?: readonly InteractiveQuestionItem[],
+): InteractiveQuestionItem[] {
+  if (!original?.some(isSecretQuestion)) return questions;
+  return questions.map((q, index) => {
+    const source = original[questionIndex(original, q.id, q.question, index)];
+    if (source && isSecretQuestion(source)) return { ...q, isSecret: true };
+    return q;
+  });
+}
+
+export function maskQuestionAnswer(
+  questions: readonly InteractiveQuestionItem[],
+  answer: ToolQuestionAnswerItem,
+): ToolQuestionAnswerItem {
+  const index = questionIndex(questions, answer.questionItemId, answer.question);
+  const secret = isSecretQuestion(answer) || (index >= 0
+    ? questions[index]?.isSecret
+    : questions.some((q) => q.isSecret));
+  return secret ? { ...answer, answer: '••••••', isSecret: true } : answer;
+}
+
 function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const items: InteractiveQuestionItem[] = [];
@@ -99,19 +149,14 @@ function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefine
         : typeof obj.is_other === 'boolean'
           ? obj.is_other
           : undefined;
-    const isSecret =
-      typeof obj.isSecret === 'boolean'
-        ? obj.isSecret
-        : typeof obj.is_secret === 'boolean'
-          ? obj.is_secret
-          : undefined;
+    const isSecret = isSecretQuestion(obj);
     items.push({
       ...(id ? { id } : {}),
       question,
       ...(header ? { header } : {}),
       ...(multiSelect !== undefined ? { multiSelect } : {}),
       ...(isOther !== undefined ? { isOther } : {}),
-      ...(isSecret !== undefined ? { isSecret } : {}),
+      ...(isSecret || obj.isSecret === false || obj.is_secret === false ? { isSecret } : {}),
       options,
     });
   }
@@ -132,7 +177,7 @@ function parseQuestionAnswersArray(raw: unknown): ToolQuestionAnswerItem[] | und
         : undefined;
     const question =
       typeof o.question === 'string' && o.question.trim() ? o.question.trim() : undefined;
-    const isSecret = o.isSecret === true;
+    const isSecret = isSecretQuestion(o);
     items.push({
       ...(questionItemId ? { questionItemId } : {}),
       ...(question ? { question } : {}),
@@ -222,7 +267,7 @@ export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQue
             ? String(o.answer).trim()
             : '';
     if (!answer) continue;
-    const isSecret = o.isSecret === true;
+    const isSecret = isSecretQuestion(o);
     if (questionItemId) {
       const cid = extractAsyncCallIdFromQuestionItemId(questionItemId);
       if (cid) callIdSet.add(cid);
@@ -716,12 +761,10 @@ export function extractStructuredTool(
   }
 
   // 2. AskUserQuestion / Codex request_user_input(_async)
-  const questions =
-    parseQuestionsArray(norm?.questions) ??
-    parseQuestionsArray(raw.questions) ??
-    parseQuestionsArray(rawInput.questions);
-
-  if (questions && questions.length > 0) {
+  const original = parseQuestionsArray(rawInput.questions) ?? extractQuestionsFromApproval(raw) ?? undefined;
+  const parsed = parseQuestionsArray(norm?.questions) ?? parseQuestionsArray(raw.questions) ?? original;
+  if (parsed?.length) {
+    const questions = inheritQuestionSensitivity(parsed, original);
     const rawDelivery = norm?.questionDelivery ?? raw.questionDelivery;
     const questionDelivery: 'blocking' | 'async' | undefined =
       rawDelivery === 'async' ||
@@ -739,7 +782,7 @@ export function extractStructuredTool(
       kind: 'question',
       questions,
       ...(questionDelivery ? { questionDelivery } : {}),
-      ...(resolvedAnswers ? { resolvedAnswers } : {}),
+      ...(resolvedAnswers ? { resolvedAnswers: resolvedAnswers.map((a) => maskQuestionAnswer(questions, a)) } : {}),
       additions,
       deletions,
     };

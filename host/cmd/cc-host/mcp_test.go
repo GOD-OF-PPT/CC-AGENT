@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,56 @@ import (
 	"strings"
 	"testing"
 )
+
+type shortMcpWriter struct{}
+
+func (shortMcpWriter) Write(p []byte) (int, error) {
+	return len(p) - 1, nil
+}
+
+func TestMcpAckAfterStdioWrite(t *testing.T) {
+	var out bytes.Buffer
+	acks := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			Params struct {
+				EventIDs []string `json:"eventIds"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Method == "cc/ackSubtaskEvents" {
+			if r.Header.Get("X-CC-Task-Id") != "parent" {
+				t.Error("missing caller binding")
+			}
+			acks <- strings.Join(req.Params.EventIDs, ",")
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"pendingSubtaskEventIds":["ev-1"],"pendingSubtaskEvents":["child complete"],"subtaskReceipt":{"taskId":"parent","eventIds":["ev-1"],"claimId":"claim-1"}}}}`))
+	}))
+	defer server.Close()
+	opts := mcpStdioOptions{CloudHTTPURL: server.URL, TaskID: "parent", Client: server.Client()}
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks"}}`
+	if err := runMcpStdioLoop(strings.NewReader(input), shortMcpWriter{}, opts); err != io.ErrShortWrite || len(acks) != 0 {
+		t.Fatalf("short write must leave receipt unacked: %v, acks=%d", err, len(acks))
+	}
+	if err := runMcpStdioLoop(strings.NewReader(input), &out, opts); err != nil || len(acks) != 1 {
+		t.Fatalf("successful write must ack once: %v, acks=%d", err, len(acks))
+	}
+	if <-acks != "ev-1" || !strings.Contains(out.String(), "ev-1") || strings.Count(out.String(), "\n") != 1 {
+		t.Fatal("expected stable ID and exactly one response line")
+	}
+	out.Reset()
+	if err := runMcpStdioLoop(strings.NewReader(input+"\n"+input), &out, opts); err != nil || len(acks) != 2 {
+		t.Fatalf("replay must retry ACK: %v", err)
+	}
+	if strings.Count(out.String(), "child complete") != 1 || strings.Count(out.String(), "\n") != 2 {
+		t.Fatal("same event was delivered twice after lost ACK")
+	}
+}
 
 func TestMcpStdioRoundtrip(t *testing.T) {
 	var seenAuth, seenTask string

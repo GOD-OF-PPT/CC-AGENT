@@ -6,7 +6,7 @@ import { ApiError } from '../../../lib/api';
 import { Composer } from '../Composer';
 import { buildTimelineBlocks } from '../ConversationTimeline';
 import { QuestionCard, type StructuredQuestionAnswerPayload } from '../timeline/StructuredCards';
-import { formatCodexAsyncQuestionReply } from '../timeline/structuredTools';
+import { extractQuestionsFromApproval, formatCodexAsyncQuestionReply } from '../timeline/structuredTools';
 import { DockedQuestionTray, type DockedQuestionDescriptor } from './DockedQuestionTray';
 
 describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
@@ -208,7 +208,8 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     act(() => root.unmount());
   });
 
-  it('supports multi-step navigation, isOther=false, isSecret masking, markdown file link clicks, and preserves draft across collapse/expand', async () => {
+  const flags = ['isSecret', 'is_secret', 'sensitive', 'secret', 'password'];
+  it.each(flags)('masks %s in stepped input, summary and local receipt across collapse/expand', async (flag) => {
     const onSubmit = vi.fn<
       (descriptor: DockedQuestionDescriptor, payload: StructuredQuestionAnswerPayload) => Promise<void>
     >(async () => {});
@@ -221,25 +222,27 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
       source: 'approval',
       approvalId: 'apr_1',
       harness: 'codex',
-      questions: [
-        {
-          id: 'q_scope',
-          header: '方案确认',
-          question: '请确认 [范围提案 v1](/work/proposal-v1.md) 的实施边界？',
-          isOther: false,
-          options: [
-            { label: '方案 A（推荐）', description: '最小变更集' },
-            { label: '方案 B', description: '全量重构' },
-          ],
-        },
-        {
-          id: 'q_secret',
-          header: '凭证',
-          question: '请输入部署密钥',
-          isSecret: true,
-          options: [],
-        },
-      ],
+      questions: extractQuestionsFromApproval({
+        questions: [
+          {
+            id: 'q_scope',
+            header: '方案确认',
+            question: '请确认 [范围提案 v1](/work/proposal-v1.md) 的实施边界？',
+            isOther: false,
+            options: [
+              { label: '方案 A（推荐）', description: '最小变更集' },
+              { label: '方案 B', description: '全量重构' },
+            ],
+          },
+          {
+            id: 'q_secret',
+            header: '凭证',
+            question: '请输入部署密钥',
+            [flag]: true,
+            options: [],
+          },
+        ],
+      })!,
     };
 
     const container = document.createElement('div');
@@ -315,7 +318,7 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     // Type secret value
     const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
     act(() => {
-      nativeSetter.call(secretInput!, 'super-secret-token');
+      nativeSetter.call(secretInput!, 'synthetic-answer-draft-44');
       secretInput!.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
@@ -333,10 +336,10 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     const [, submittedPayload] = onSubmit.mock.calls[0]!;
     expect(submittedPayload.answersById).toEqual({
       q_scope: ['方案 A（推荐）'],
-      q_secret: ['super-secret-token'],
+      q_secret: ['synthetic-answer-draft-44'],
     });
     // Summary string masks the secret value
-    expect(submittedPayload.summary).not.toContain('super-secret-token');
+    expect(submittedPayload.summary).not.toContain('synthetic-answer-draft-44');
     expect(submittedPayload.summary).toContain('••••••');
 
     // The post-submit receipt view inside the docked tray also masks secret answers.
@@ -347,7 +350,7 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     });
     expect(container.textContent).toContain('✓ 已回答');
     expect(container.textContent).toContain('••••••');
-    expect(container.textContent).not.toContain('super-secret-token');
+    expect(container.textContent).not.toContain('synthetic-answer-draft-44');
 
     act(() => {
       root.unmount();
@@ -478,6 +481,56 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
       await Promise.resolve();
     });
     expect(container.textContent).toContain('✓ 已回答');
+    act(() => root.unmount());
+  });
+
+  it('masks duplicate-label legacy receipts, raw summaries and retry diagnostics', async () => {
+    const marker = 'synthetic-replay-44';
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const questions = extractQuestionsFromApproval({ params: { questions: [
+      { id: 'public', header: '同名', question: '同题' },
+      { id: 'private', header: '同名', question: '同题', secret: true },
+    ] } })!;
+    const replay = (resolvedNote: string) => act(() => {
+      root.render(
+        <QuestionCard questions={questions} interactive={false} forceExpand
+          resolvedStatus="allowed" resolvedNote={resolvedNote} />,
+      );
+    });
+    replay(JSON.stringify({
+      answersById: { public: ['普通回答'], private: [marker] },
+      answers: { 同题: marker },
+      answersByIndex: [{ id: 'private', index: 0, question: '同题', answers: [marker] }],
+      summary: '•••••• ' + marker,
+    }));
+    expect(container.textContent).toContain('普通回答');
+    expect(container.textContent).toContain('••••••');
+    expect(container.innerHTML).not.toContain(marker);
+    for (const note of ['•••••• ' + marker, JSON.stringify({ summary: '•••••• ' + marker })]) {
+      replay(note);
+      expect(container.innerHTML).not.toContain(marker);
+      expect(container.textContent).toContain('••••••');
+    }
+    const onSubmit = vi.fn(async () => { throw new Error(marker); });
+    act(() => {
+      root.render(
+        <QuestionCard key="retry" questions={questions.slice(1)} interactive
+          onSubmitStructured={onSubmit} />,
+      );
+    });
+    const input = container.querySelector<HTMLInputElement>('input[type="password"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, marker);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '提交回答')!.click();
+    });
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(input.type).toBe('password');
+    expect(input.value).toBe(marker);
+    expect(container.textContent).not.toContain(marker);
     act(() => root.unmount());
   });
 

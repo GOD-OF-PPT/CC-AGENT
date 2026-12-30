@@ -844,6 +844,7 @@ describe('Codex ghost pruning & Droid resume/fallback/error handling fixes', () 
     externalReadOverride = (p) => {
       if (p.harness === 'codex') {
         return [
+          JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
           JSON.stringify({
             timestamp: '2026-12-09T08:10:56.506Z',
             type: 'event_msg',

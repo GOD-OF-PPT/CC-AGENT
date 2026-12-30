@@ -210,6 +210,7 @@
         { "name": "arch", "type": "string", "required": true },
         { "name": "version", "type": "string", "required": true },
         { "name": "defaultCloneRoot", "type": "string", "required": false },
+        { "name": "processStartId", "type": "string", "required": false },
         { "name": "lastSeq", "type": "integer", "required": true },
         { "name": "clis", "type": "CLIProbeInfo[]", "required": true },
         { "name": "capabilities", "type": "string[]", "required": false }

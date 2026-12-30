@@ -3,7 +3,7 @@ import { FilterFunnelIcon, PlusIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
-import type { ApprovalItem } from '../approvals/ApprovalSheet';
+import { acceptanceDisposalCopy, isQuestionApproval, type ApprovalItem } from '../approvals/ApprovalSheet';
 import { formatShortTime, type UnifiedSessionItem } from '../workbench/sessionGrouping';
 
 interface KanbanBoardPageProps {
@@ -120,21 +120,28 @@ function ApprovalActions({
 }) {
   if (!onOpenApproval || !approvals?.length) return null;
   return approvals.map((approval) => {
-    const label = approval.category === 'user_question' ? '回答提问' : '立即审批';
+    const disposal = acceptanceDisposalCopy(approval);
+    const label = isQuestionApproval(approval)
+      ? '回答提问'
+      : disposal ? '确认验收处置' : approval.category === 'optimization_review' ? '确认自优化合入' : '立即审批';
+    const summary = disposal?.scope ?? approval.title;
     return (
       <button
         key={approval.id}
         type="button"
         className="v4-kanban-approval"
-        aria-label={`${label} · ${approval.title} · ${approval.id}`}
-        title={approval.title}
+        aria-label={`${label} · ${summary} · ${approval.id}`}
+        title={disposal ? `${summary}。${disposal.denialEffect}` : summary}
         onClick={(event) => {
           event.currentTarget.focus({ preventScroll: true });
           onOpenApproval(approval.id);
         }}
       >
         <strong>{label}</strong>
-        <span>{approval.title}</span>
+        <span style={disposal ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : undefined}>
+          {summary}
+          {disposal && <small style={{ display: 'block' }}>{disposal.denialDestination}</small>}
+        </span>
       </button>
     );
   });

@@ -16,7 +16,7 @@ import {
   type TeamTemplateItem,
 } from '../../lib/api';
 import { inferModelEffortLadder, resolveChannelModels } from '../../lib/modelCatalog';
-import { WorkflowPage } from './WorkflowPage';
+import { WorkflowPage, remapWorkflowLoops } from './WorkflowPage';
 
 const NOW_ISO = '2026-12-22T03:00:00.000Z';
 
@@ -215,6 +215,66 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
   afterEach(() => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it('retargets loop edges by source identity, including duplicate labels and an explicit null limit', async () => {
+    const items = (await workflowsApi.list()).items[0]!.steps;
+    const [a, b, c, d] = items;
+    const first = { ...a!, name: 'Duplicate' };
+    const target = { ...b!, name: 'Duplicate' };
+    const gate = { ...c!, loopBackToStep: 1, maxLoops: null };
+    const fix = { ...d!, loopBackToStep: 0, maxLoops: 1 };
+    const previous = [first, target, gate, fix];
+    const moved = remapWorkflowLoops(previous, [target, first, gate, fix]);
+    expect(moved[2]).toMatchObject({ loopBackToStep: 0, maxLoops: null });
+    expect(moved[3]).toMatchObject({ loopBackToStep: 1, maxLoops: 1 });
+    const removed = remapWorkflowLoops(previous, [first, gate, fix]);
+    expect(removed[1]?.loopBackToStep).toBeUndefined();
+    expect(removed[1]?.maxLoops).toBeUndefined();
+    expect(removed[2]).toMatchObject({ loopBackToStep: 0, maxLoops: 1 });
+    const shifted = remapWorkflowLoops(previous, [target, gate, fix]);
+    expect(shifted[1]).toMatchObject({ loopBackToStep: 0, maxLoops: null });
+  });
+
+  it('submits each launch edge with its own configured budget and no blanket run override', async () => {
+    const wf = (await workflowsApi.list()).items[0]!;
+    const first = { ...wf.steps[1]!, name: 'First repair', loopBackToStep: 0, maxLoops: 5 };
+    const second = { ...wf.steps[3]!, name: 'Second repair', loopBackToStep: 2, maxLoops: null };
+    vi.mocked(workflowsApi.list).mockResolvedValue({ items: [
+      { ...wf, steps: [wf.steps[0]!, first, wf.steps[2]!, second] },
+    ] });
+    const run = vi.spyOn(workflowsApi, 'run').mockResolvedValue({
+      runId: 'loop-test', taskId: 'loop-task', workflowId: wf.id, status: 'running',
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowPage
+            projects={[MOCK_PROJECT]}
+            hosts={[MOCK_HOST]}
+            modelCatalogs={MOCK_CATALOGS}
+            modelChannels={[MOCK_CHANNEL]}
+            onOpenTask={vi.fn()}
+            onWorkflowStarted={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const goal = container.querySelector('textarea[aria-label="工作流任务目标"]') as HTMLTextAreaElement;
+      await act(async () => { setTextareaValue(goal, 'verify budgets'); });
+      const submit = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('运行此工作流'));
+      expect(submit).toBeDefined();
+      await act(async () => { submit!.click(); await Promise.resolve(); });
+      expect(run).toHaveBeenCalledOnce();
+      const payload = run.mock.calls[0]![1];
+      expect(payload).not.toHaveProperty('maxLoops');
+      expect(payload.stepsOverride?.map(s => s.maxLoops)).toEqual([undefined, 5, undefined, null]);
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('provides true StudioSelect model pickers on step cards, blocks empty goal, passes WYSIWYG stepsOverride/maxLoops/mode on run, and warns on missing mcp.inject', async () => {

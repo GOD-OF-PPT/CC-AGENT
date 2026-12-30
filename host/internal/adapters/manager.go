@@ -78,6 +78,22 @@ type activeSession struct {
 	idleGen   uint64
 }
 
+// Caller holds approvalMu. A successful send consumes the request immediately,
+// even when the waiting adapter hasn't resumed yet.
+func (as *activeSession) deliverApprovalLocked(id string, result ApprovalResolution) bool {
+	pa := as.approvals[id]
+	if pa == nil {
+		return false
+	}
+	select {
+	case pa.ch <- result:
+		delete(as.approvals, id)
+		return true
+	default:
+		return false
+	}
+}
+
 func (as *activeSession) pendingApprovalCount() int {
 	as.approvalMu.Lock()
 	defer as.approvalMu.Unlock()
@@ -149,6 +165,8 @@ type Manager struct {
 	catalogProbeMu        sync.Mutex
 	cachedCatalogs        []protocol.HarnessModelCatalog
 	lastCatalogProbe      time.Time
+	catalogGeneration     uint64
+	catalogApplied        map[protocol.HarnessKind]uint64
 }
 
 func NewManager(
@@ -303,13 +321,10 @@ func (m *Manager) teardownSession(as *activeSession, reason string, emitReleased
 	// then call handle.Close() BEFORE cancelling sessCtx so Codex can cleanly execute
 	// `thread/unsubscribe` while the subprocess is still alive.
 	as.approvalMu.Lock()
-	for reqID, pa := range as.approvals {
-		select {
-		case pa.ch <- ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session closed"}:
-		default:
-		}
-		delete(as.approvals, reqID)
+	for reqID := range as.approvals {
+		as.deliverApprovalLocked(reqID, ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session closed"})
 	}
+	as.approvals = nil
 	as.approvalMu.Unlock()
 
 	if as.handle != nil {
@@ -431,15 +446,14 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 			as.cancelIdleTimer()
 			pa := &pendingApproval{ch: make(chan ApprovalResolution, 1)}
 			as.approvalMu.Lock()
+			if as.approvals == nil || as.approvals[req.RPCRequestID] != nil {
+				as.approvalMu.Unlock()
+				return ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, fmt.Errorf("approval request %s closed or already pending", req.RPCRequestID)
+			}
 			as.approvals[req.RPCRequestID] = pa
 			as.approvalMu.Unlock()
 
-			defer func() {
-				as.approvalMu.Lock()
-				delete(as.approvals, req.RPCRequestID)
-				as.approvalMu.Unlock()
-				m.maybeArmIdleTimer(as)
-			}()
+			defer m.maybeArmIdleTimer(as)
 
 			if m.emit != nil {
 				m.emit(cmd.SessionID, cmd.TaskID, protocol.UnifiedEventTypeApprovalRequest, map[string]any{
@@ -458,7 +472,15 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 			case res := <-pa.ch:
 				return res, nil
 			case <-ctx.Done():
-				return ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session cancelled"}, ctx.Err()
+				as.approvalMu.Lock()
+				if as.approvals[req.RPCRequestID] == pa {
+					delete(as.approvals, req.RPCRequestID)
+					as.approvalMu.Unlock()
+					return ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "session cancelled"}, ctx.Err()
+				}
+				as.approvalMu.Unlock()
+				// A decision already won the race against cancellation.
+				return <-pa.ch, nil
 			}
 		},
 		OnApprovalResolved: func(rpcRequestID string) {
@@ -466,18 +488,9 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 				return
 			}
 			as.approvalMu.Lock()
-			pa, found := as.approvals[rpcRequestID]
-			if found {
-				delete(as.approvals, rpcRequestID)
-			}
+			delivered := as.deliverApprovalLocked(rpcRequestID, ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "resolved remotely"})
 			as.approvalMu.Unlock()
-			if found {
-				select {
-				case pa.ch <- ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny, Note: "resolved remotely"}:
-				default:
-				}
-			}
-			if m.emit != nil {
+			if delivered && m.emit != nil {
 				m.emit(cmd.SessionID, cmd.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
 					"kind":         "approval_resolved_remotely",
 					"rpcRequestId": rpcRequestID,
@@ -647,20 +660,15 @@ func (m *Manager) SetPermission(cmd protocol.SessionSetPermissionCommand) error 
 
 func (m *Manager) ResolveApproval(cmd protocol.ApprovalDecisionCommand) error {
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	as, ok := m.sessions[cmd.SessionID]
-	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("session %s not active", cmd.SessionID)
 	}
 	as.approvalMu.Lock()
-	pa, found := as.approvals[cmd.RpcRequestId]
-	as.approvalMu.Unlock()
-	if !found {
+	defer as.approvalMu.Unlock()
+	if !as.deliverApprovalLocked(cmd.RpcRequestId, ApprovalResolution{Decision: cmd.Decision, Note: cmd.Note}) {
 		return fmt.Errorf("approval request %s not pending", cmd.RpcRequestId)
-	}
-	select {
-	case pa.ch <- ApprovalResolution{Decision: cmd.Decision, Note: cmd.Note}:
-	default:
 	}
 	return nil
 }
@@ -888,12 +896,10 @@ func (m *Manager) ListAllModels(
 		return string(list[i].Kind()) < string(list[j].Kind())
 	})
 
-	m.catalogMu.RLock()
-	prevByHarness := make(map[protocol.HarnessKind]protocol.HarnessModelCatalog, len(m.cachedCatalogs))
-	for _, cat := range m.cachedCatalogs {
-		prevByHarness[cat.Harness] = cat
-	}
-	m.catalogMu.RUnlock()
+	m.catalogMu.Lock()
+	m.catalogGeneration++
+	generation := m.catalogGeneration
+	m.catalogMu.Unlock()
 
 	results := make([]protocol.HarnessModelCatalog, len(list))
 	var wg sync.WaitGroup
@@ -911,15 +917,6 @@ func (m *Manager) ListAllModels(
 				notInstalled := errors.Is(err, exec.ErrNotFound) ||
 					strings.Contains(strings.ToLower(errStr), "not found") ||
 					strings.Contains(strings.ToLower(errStr), "executable file not found")
-				if !notInstalled {
-					if prev, ok := prevByHarness[a.Kind()]; ok && len(prev.Models) > 0 {
-						preserved := prev
-						preserved.ProbedAt = nowISO
-						preserved.Error = errStr
-						results[i] = preserved
-						return
-					}
-				}
 				src := "error"
 				if notInstalled {
 					src = "not_installed"
@@ -980,12 +977,43 @@ func (m *Manager) ListAllModels(
 	}
 	wg.Wait()
 
-	if filterHarness == "" && ctx.Err() == nil {
-		m.catalogMu.Lock()
-		m.cachedCatalogs = make([]protocol.HarnessModelCatalog, len(results))
-		copy(m.cachedCatalogs, results)
+	if ctx.Err() != nil {
+		return results
+	}
+
+	// Full and filtered probes may overlap. Reconcile against the current cache
+	// under the lock so even a late full report returns the newer harness entry.
+	m.catalogMu.Lock()
+	defer m.catalogMu.Unlock()
+	if m.catalogApplied == nil {
+		m.catalogApplied = make(map[protocol.HarnessKind]uint64)
+	}
+	for i, cat := range results {
+		idx := sort.Search(len(m.cachedCatalogs), func(j int) bool {
+			return m.cachedCatalogs[j].Harness >= cat.Harness
+		})
+		if idx < len(m.cachedCatalogs) && m.cachedCatalogs[idx].Harness == cat.Harness {
+			current := m.cachedCatalogs[idx]
+			if m.catalogApplied[cat.Harness] > generation {
+				results[i] = current
+				continue
+			}
+			if cat.Installed && len(cat.Models) == 0 && len(current.Models) > 0 {
+				current.Error = cat.Error
+				current.ProbedAt = cat.ProbedAt
+				results[i] = current
+			}
+			m.cachedCatalogs[idx] = results[i]
+		} else {
+			m.cachedCatalogs = append(m.cachedCatalogs, protocol.HarnessModelCatalog{})
+			copy(m.cachedCatalogs[idx+1:], m.cachedCatalogs[idx:])
+			m.cachedCatalogs[idx] = cat
+		}
+		m.catalogApplied[cat.Harness] = generation
+	}
+	// A partial repair must never extend the TTL of unrelated harnesses.
+	if filterHarness == "" {
 		m.lastCatalogProbe = time.Now()
-		m.catalogMu.Unlock()
 	}
 	return results
 }

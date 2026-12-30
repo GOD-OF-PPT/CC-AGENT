@@ -3,7 +3,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { auditLogs, learningEpisodes } from '../src/db/schema.js';
+import { auditLogs, learningEpisodes, learningItems, learningRevisions, externalSessions } from '../src/db/schema.js';
 import {
   buildPersonalAssistantWirePreamble,
   GLOBAL_FOUNDATIONAL_LEARNINGS,
@@ -22,6 +22,7 @@ import {
   compileStageAwareAssistantPreamble,
   isAutonomousL5SessionContext,
 } from '../src/learning/rsiKernel.js';
+import { LearningAndEvolutionService } from '../src/learning/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -36,6 +37,11 @@ function extractCookie(setCookieHeader: string | null, name: string): string | n
 
 describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn Engine', () => {
   it('shares one system-wakeup detector between the cleaning pipeline and live signal inspection', () => {
+    const forced = cleanDialogueTurns([
+      { role: 'user', text: '[SUBTASK_EVENT] child failed', signalTypeOverride: 'mid_turn_steer' },
+      { role: 'user', text: 'Keep the users manually entered context intact.', signalTypeOverride: 'mid_turn_steer' },
+    ]);
+    expect(forced.turns.map((t) => t.signalTypeOverride)).toEqual(['mid_turn_steer']);
     const wakeups = [
       '[云端 Wave 5 零Jest 10 分钟巡检] 请调用 wait_result(...) 核查是否报错或卡住',
       '[SUBTASK_EVENT] child t-1 failed',
@@ -354,6 +360,18 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       };
     }
 
+    function learningService(requestHost = vi.fn()) {
+      return new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: {
+          isHostOnline: () => true,
+          hasHostCapability: () => true,
+          requestHost,
+        } as never,
+        sessionService: { onTaskTurnSettled: vi.fn() } as never,
+      });
+    }
+
     beforeAll(async () => {
       server = await startCloudServer({
         port: 0,
@@ -421,6 +439,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.24',
+                lastSeq: 0,
                 capabilities: ['skills.catalog', 'learning.write', 'learning.write_global', 'session.steer'],
                 clis: [
                   { kind: 'codex', installed: true, credentialPresent: true },
@@ -655,7 +674,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       );
 
       // Verify idempotency: re-ingesting identical corpus adds 0 duplicate episodes
-      const reIngest = await apiJson<{ persistedEpisodes: number }>(
+      const reIngest = await apiJson<{ persistedEpisodes: number; updatedLearningCount: number }>(
         '/api/learnings/pipeline/ingest-corpus',
         {
           method: 'POST',
@@ -677,6 +696,11 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       );
       expect(reIngest.status).toBe(200);
       expect(reIngest.data.persistedEpisodes).toBe(0);
+      expect(reIngest.data.updatedLearningCount).toBe(0);
+      const live = learningService();
+      await expect(live.ingestLiveOperationSignal({
+        text: '[SUBTASK_EVENT] child completed', signalTypeOverride: 'mid_turn_steer',
+      })).resolves.toEqual({ captured: 0, episodeIds: [] });
 
       // 2. Start a task on a BRAND-NEW unrelated project -> Turn 1 wire prompt MUST include Personal Assistant Profile & Guardrails, while visible bubble stays clean!
       const newTask = await apiJson<{ id: string }>('/api/tasks', {
@@ -1007,7 +1031,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         return res.data.result.structuredContent;
       }
 
-      let seq = 5000;
+      let seq = 0;
       async function settleDistiller(sessionId: string, action: string) {
         hostWs!.send(
           JSON.stringify(
@@ -1599,6 +1623,267 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         reason: 'no_pending_episodes',
         candidateCount: 0,
       });
+    });
+
+    it('isolates L5 revisions until review, and atomically versions changes and rollbacks', async () => {
+      const service = learningService();
+      const db = server.dbHandle.db;
+      const rule = {
+        scope: 'global' as const, kind: 'rule' as const, slug: 'atomic-review-test',
+        title: 'Audit delivery counters', contentMarkdown: 'original', fixSummary: 'preserve original',
+        declarativeCheck: { regex: 'original' }, actor: 'human', apply: true,
+        skipSemanticMerge: true, writeMode: 'metadata_only' as const,
+      };
+      const { item } = await service.recordLearning(rule);
+      await server.dbHandle.ensureSchema();
+      const revision = await service.recordLearning({
+        ...rule, actor: 'system:foundation-distill', contentMarkdown: 'changed', declarativeCheck: { regex: 'changed' },
+      });
+      expect(revision.item.id).not.toBe(item.id);
+      expect(revision.item.status).toBe('proposed');
+      const current = async () => (await db.select().from(learningItems).where(eq(learningItems.id, item.id)))[0]!;
+      expect(await current()).toMatchObject({
+        currentRevisionId: item.currentRevisionId, status: 'applied',
+        declarativeCheckJson: { regex: 'original' }, contentMarkdown: 'original',
+      });
+      const semantic = await service.recordLearning({
+        ...rule, slug: 'audit-delivery-counters-recheck', skipSemanticMerge: false, apply: false,
+        contentMarkdown: 'second proposal',
+      });
+      expect(semantic.item.status).toBe('proposed');
+      expect(semantic.item.id).not.toBe(item.id);
+      await service.applyLearning(revision.item.id, 'human');
+      await expect(service.applyLearning(semantic.item.id, 'human')).rejects.toThrow('review');
+      await expect(service.applyLearning(revision.item.id, 'human')).rejects.toThrow('pending');
+      expect(await current()).toMatchObject({ contentMarkdown: 'changed', declarativeCheckJson: { regex: 'changed' } });
+      const before = await current();
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected snapshot failure'; END $$;
+        CREATE TRIGGER reject_revision BEFORE INSERT ON learning_revisions
+        FOR EACH ROW WHEN (NEW.learning_item_id = '${item.id}') EXECUTE FUNCTION fail_snapshot();
+      `);
+      try {
+        await expect(service.recordLearning({ ...rule, contentMarkdown: 'uncommitted' })).rejects.toThrow();
+        await expect(service.rollbackRevision(item.id, null, 'human')).rejects.toThrow();
+        expect(await current()).toEqual(before);
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER reject_revision ON learning_revisions');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_snapshot()');
+      }
+      await Promise.all(['third', 'fourth'].map((contentMarkdown) => service.recordLearning({ ...rule, contentMarkdown })));
+      const versions = await db.select().from(learningRevisions)
+        .where(eq(learningRevisions.learningItemId, item.id)).orderBy(learningRevisions.versionNo);
+      expect(versions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4]);
+      expect((await current()).currentRevisionId).toBe(versions[3]!.id);
+      expect(versions[3]!.parentRevisionId).toBe(versions[2]!.id);
+      await service.rollbackRevision(item.id, versions[0]!.id, 'human');
+      expect(await current()).toMatchObject({ contentMarkdown: 'original', declarativeCheckJson: { regex: 'original' } });
+    });
+
+    it('keeps project seed content and pointer together across refresh failure and recovery', async () => {
+      const { projects } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const [project] = await db.select().from(projects).where(eq(projects.id, ccProjectId));
+      const service = learningService();
+      await service.seedFoundationalLearnings(project!);
+      const [seed] = await db.select().from(learningItems)
+        .where(and(eq(learningItems.scopeKey, ccProjectId), eq(learningItems.slug, 'pg-json-sanitization-and-hub-isolation')));
+      expect(seed?.currentRevisionId).toBeTruthy();
+      await db.update(learningItems).set({ contentMarkdown: 'prior release', sourceSessionId: null })
+        .where(eq(learningItems.id, seed!.id));
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_seed() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'seed snapshot failure'; END $$;
+        CREATE TRIGGER reject_seed BEFORE INSERT ON learning_revisions
+        FOR EACH ROW WHEN (NEW.mutation_kind = 'seed') EXECUTE FUNCTION fail_seed();
+      `);
+      const read = async () => (await db.select().from(learningItems).where(eq(learningItems.id, seed!.id)))[0]!;
+      try {
+        await expect(service.seedFoundationalLearnings(project!)).rejects.toThrow();
+        expect(await read()).toMatchObject({ currentRevisionId: seed!.currentRevisionId, contentMarkdown: 'prior release' });
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER reject_seed ON learning_revisions');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_seed()');
+      }
+      await service.seedFoundationalLearnings(project!);
+      const row = await read();
+      expect(row.contentMarkdown).toEqual(seed!.contentMarkdown);
+      expect(row.currentRevisionId).not.toEqual(seed!.currentRevisionId);
+    });
+
+    it('maps only exact legacy six-role proposals when approved, with a deterministic ASCII path', async () => {
+      const { projects } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const [project] = await db.select().from(projects).where(eq(projects.id, ccProjectId));
+      const writes: string[] = [];
+      const host = vi.fn(async (_id, frame) => {
+        if (frame.type === 'git.learning.write') writes.push(frame.payload.relPath);
+        return { syncedFiles: [] };
+      });
+      const service = learningService(host);
+      const slug = 'opt-6role-审批中文条目';
+      const rule = {
+        id: 'legacy-proof', scope: 'project', scopeKey: ccProjectId, kind: 'rule', category: 'project_rule',
+        projectId: ccProjectId, hostId: project!.hostId, title: 'Review old proposal', slug,
+        status: 'proposed', contentMarkdown: '# Confirm pending changes',
+        targetPath: '.agents/rules/' + slug + '.md',
+      };
+      await db.insert(learningItems).values(rule);
+      await expect(service.applyLearning(rule.id, 'human')).rejects.toThrow();
+      expect(writes).toEqual([]);
+      await db.update(learningItems).set({
+        evidenceJson: [{ source: 'evolver_6role', runId: 'old-run' }],
+      }).where(eq(learningItems.id, rule.id));
+      const { item } = await service.applyLearning(rule.id, 'human');
+      expect(item.targetPath).toMatch(/^\.agents\/rules\/opt-6role-[a-z0-9-]+\.md$/);
+      expect(writes).toEqual([item.targetPath]);
+      const applied = await service.applyLearning(rule.id, 'human');
+      expect(applied.item.targetPath).toBe(item.targetPath);
+      expect(writes).toEqual([item.targetPath, item.targetPath]);
+    });
+
+    it('rolls back arc credit and item score when episode settlement fails, then scores once', async () => {
+      const service = learningService();
+      const db = server.dbHandle.db;
+      const def = GLOBAL_FOUNDATIONAL_LEARNINGS[0]!;
+      const [rule] = await db.select().from(learningItems).where(eq(learningItems.slug, def.slug));
+      const episode = {
+        id: 'ep-rollback-test', dedupKey: 'unit-delivery-1', signalType: 'user_correction',
+        clusterKey: def.slug, scopeHint: 'global', categoryHint: def.category,
+        signalWeight: 2, userExcerpt: 'Keep the evidence behind this instruction.',
+        arcJson: { secondaryClusters: [{ scope: 'global', category: def.category, slug: def.slug }] },
+      };
+      await db.insert(learningEpisodes).values(episode);
+      const readCount = async () => (await db.select().from(learningItems).where(eq(learningItems.id, rule!.id)))[0]!.hitCount;
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected status failure'; END $$;
+        CREATE TRIGGER refuse_completion BEFORE UPDATE ON learning_episodes
+        FOR EACH ROW WHEN (NEW.id = 'ep-rollback-test') EXECUTE FUNCTION fail_mark();
+      `);
+      const refine = () => service.distillPendingEpisodes({ limit: 200 });
+      try {
+        await expect(refine()).rejects.toThrow();
+        expect(await readCount()).toBe(rule!.hitCount);
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER refuse_completion ON learning_episodes');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_mark()');
+      }
+      await Promise.all([refine(), refine()]);
+      expect(await readCount()).toBe(rule!.hitCount + 1);
+      await db.update(learningEpisodes).set({ status: 'pending' }).where(eq(learningEpisodes.id, episode.id));
+      await refine();
+      expect(await readCount()).toBe(rule!.hitCount + 1);
+    });
+
+    it('refuses ambiguous and changed AGENTS.md reads before bootstrap', async () => {
+      const project = { id: 'test-project', hostId, repoPath: '/project', name: 'Demo' };
+      const request = vi.fn();
+      const service = learningService(request);
+      const bootstrap = () => service.autoBootstrapProjectIfNeeded(project as never);
+      request.mockRejectedValueOnce(new Error('permission denied'));
+      await expect(bootstrap()).rejects.toThrow('permission denied');
+      request.mockRejectedValueOnce(new Error('read timed out'));
+      await expect(bootstrap()).rejects.toThrow('timed out');
+      request.mockResolvedValueOnce({}).mockResolvedValueOnce({ exists: false });
+      await expect(bootstrap()).rejects.toThrow();
+      request.mockResolvedValueOnce({ content: '# Manual edit' });
+      await expect(bootstrap()).resolves.toMatchObject({ action: 'preserved_existing' });
+      expect(request.mock.calls.every(([, frame]) => frame.type === 'git.worktree.read_file')).toBe(true);
+    });
+
+    it('keeps the same material across start and settlement failures, then stops on exhaustion', async () => {
+      const { hosts, selfEvolutionConfig } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const service = learningService();
+      const peer = 'w3-backup';
+      const primary = 'w3-primary';
+      const cli = [{ kind: 'codex', installed: true, credentialPresent: true }];
+      await db.insert(hosts).values([primary, peer].map((id) => ({
+        id, name: id, os: 'linux', arch: 'amd64', version: '1', tokenHash: id, clisJson: cli,
+      })));
+      const [cfg] = await db.select().from(selfEvolutionConfig);
+      const spec = { harness: 'codex' as const, model: 'gpt-5.4', effort: 'high', channelId: null };
+      await db.update(selfEvolutionConfig).set({
+        ...spec, hostId: primary, autoPoolFallbackEnabled: false, fallbackExecutorsJson: [{ ...spec, hostId: peer }],
+      });
+      const id = 'ep-start-retry';
+      await db.insert(learningEpisodes).values({
+        id, dedupKey: id, signalType: 'user_correction', signalWeight: 30, userExcerpt: 'Preserve this material',
+      });
+      const start = vi.fn().mockRejectedValueOnce(new Error('429')).mockImplementation(async (_task, _project, args) => {
+        expect(service['activeAiDistillState']?.sessionId).toBe(args.sessionId);
+        return { id: args.sessionId };
+      });
+      Object.assign(service['sessionService'], { startSessionForTask: start });
+      const dispatch = () => service.dispatchAiSemanticDistillation({ batchSize: 5, maxBatches: 1 });
+      const settle = async () => {
+        const state = service['activeAiDistillState']!;
+        const info = { hostId: state.hostId, taskId: state.taskId, sessionId: state.sessionId, status: 'failed' as const };
+        await Promise.all([service['handleAiDistillTurnSettled'](info), service['handleAiDistillTurnSettled'](info)]);
+      };
+      try {
+        const result = await dispatch();
+        expect(result.executor?.hostId).toBe(peer);
+        expect(start.mock.calls.map(([task]) => task.hostId)).toEqual([primary, peer]);
+        await settle();
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(service['activeAiDistillState']).toBeNull();
+        start.mockClear();
+        service['hub'].isHostOnline = (id) => id !== primary;
+        expect((await dispatch()).executor?.hostId).toBe(peer);
+        expect(start).toHaveBeenCalledTimes(1);
+        await settle();
+        service['hub'].isHostOnline = (id) => id !== primary && id !== peer;
+        expect(await dispatch()).toMatchObject({ triggered: false, reason: 'executor_unavailable' });
+        expect(start).toHaveBeenCalledTimes(1);
+        service['hub'].isHostOnline = () => true;
+        start.mockClear();
+        await dispatch();
+        start.mockRejectedValueOnce(new Error('503'));
+        await settle();
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(service['activeAiDistillState']).toBeNull();
+        const [final] = await db.select().from(selfEvolutionConfig);
+        expect(final?.lastRefineStatus).toBe('failed');
+        expect((await db.select().from(learningEpisodes).where(eq(learningEpisodes.id, id)))[0]!.status).toBe('pending');
+      } finally {
+        await db.update(selfEvolutionConfig).set(cfg!);
+        await db.delete(learningEpisodes).where(eq(learningEpisodes.id, id));
+        await db.delete(hosts).where(inArray(hosts.id, [primary, peer]));
+      }
+    });
+
+    it('harvests equal-time transcripts across batches and retries read and ingestion gaps', async () => {
+      const db = server.dbHandle.db;
+      const version = new Date('2026-01-03T00:00:00Z');
+      const rows = Array.from({ length: 13 }, (_, i) => ({
+        id: 'ext-retry-' + i, hostId, harness: 'codex', externalId: 'w3-' + i,
+        title: 'sample', updatedAtExt: version,
+      }));
+      await db.insert(externalSessions).values(rows);
+      let failRead = true;
+      const request = vi.fn(async (_host, frame) => {
+        if (frame.payload.externalId === 'w3-0' && failRead) throw new Error('read timed out');
+        return { content: JSON.stringify({ type: 'response_item', payload: {
+          type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Always verify the report columns before export.' }],
+        } }) };
+      });
+      const service = learningService(request);
+      const ingest = vi.spyOn(service, 'ingestDialogueCorpus').mockRejectedValueOnce(new Error('ingest failed'));
+      const read = () => service['harvestIncrementalExternalTranscripts'](hostId, 'test');
+      const receipts = async () => (await db.select().from(externalSessions)
+        .where(inArray(externalSessions.id, rows.map((row) => row.id)))).filter((ep) => ep.harvestedAtExt);
+      await expect(read()).rejects.toThrow('ingest failed');
+      expect(await receipts()).toHaveLength(0);
+      ingest.mockResolvedValue({} as never);
+      await read();
+      await read();
+      expect(await receipts()).toHaveLength(12);
+      failRead = false;
+      await read();
+      expect(await receipts()).toHaveLength(13);
     });
   });
 });

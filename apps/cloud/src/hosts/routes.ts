@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type HarnessKind, type WorktreeFilesCommand } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp, sha256Hex } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts, pairingCodes, projects } from '../db/schema.js';
+import { auditLogs, hostEvents, hosts, pairingCodes, projects } from '../db/schema.js';
 import type { SessionService } from '../sessions/service.js';
 import type { HostHub } from './hub.js';
 
@@ -62,76 +62,82 @@ export function createPublicHostPairRoute(db: AppDb): Hono {
     }
 
     const code = normalizeCode(parsed.data.code);
-    const rows = await db
-      .select()
-      .from(pairingCodes)
-      .where(eq(pairingCodes.code, code))
-      .limit(1);
-
-    if (rows.length === 0) {
-      await recordAudit(db, {
-        actor: 'host-pairing',
-        action: 'host.pair.rejected',
-        targetType: 'pairing_code',
-        detail: { reason: 'not_found' },
-        ip: getClientIp(c),
-        userAgent: c.req.header('user-agent'),
-      });
-      return c.json({ error: 'Invalid pairing code' }, 401);
-    }
-
-    const pc = rows[0];
-    if (pc.usedAt || pc.expiresAt.getTime() <= Date.now()) {
-      await recordAudit(db, {
-        actor: 'host-pairing',
-        action: 'host.pair.rejected',
-        targetType: 'pairing_code',
-        targetId: pc.id,
-        detail: { reason: pc.usedAt ? 'already_used' : 'expired' },
-        ip: getClientIp(c),
-        userAgent: c.req.header('user-agent'),
-      });
-      return c.json({ error: 'Pairing code expired or already used' }, 401);
-    }
-
     const hostId = `hst_${crypto.randomUUID().replace(/-/g, '')}`;
     const deviceToken = `cch_${crypto.randomBytes(32).toString('hex')}`;
     const tokenHash = sha256Hex(deviceToken);
-    const now = new Date();
-
-    await db.update(pairingCodes).set({ usedAt: now }).where(eq(pairingCodes.id, pc.id));
-    await db.insert(hosts).values({
-      id: hostId,
-      name: pc.labelHint?.trim() || parsed.data.name,
-      os: parsed.data.os,
-      arch: parsed.data.arch,
-      version: parsed.data.version,
-      tokenHash,
-      online: false,
-      lastAckSeq: 0,
-      metricsJson: {},
-      clisJson: parsed.data.clis ?? [],
-      cloneRoot: parsed.data.cloneRoot ?? null,
-    });
-
-    await recordAudit(db, {
+    const auditContext = {
       actor: 'host-pairing',
-      action: 'host.paired',
-      targetType: 'host',
-      targetId: hostId,
-      detail: { name: pc.labelHint?.trim() || parsed.data.name, os: parsed.data.os, arch: parsed.data.arch },
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
+    };
+    let claimedCodeId: string | undefined;
+    const redemption = await db.transaction(async (tx) => {
+      const claimed = await tx.update(pairingCodes)
+        .set({ usedAt: sql`clock_timestamp()` })
+        .where(and(
+          eq(pairingCodes.code, code),
+          isNull(pairingCodes.usedAt),
+          gt(pairingCodes.expiresAt, sql`clock_timestamp()`),
+        ))
+        .returning({ id: pairingCodes.id, labelHint: pairingCodes.labelHint });
+      if (claimed.length === 0) return { kind: 'unavailable' } as const;
+      if (claimed.length !== 1) throw new Error('Expected to claim exactly one pairing code');
+      claimedCodeId = claimed[0].id;
+      const name = claimed[0].labelHint?.trim() || parsed.data.name;
+      const inserted = await tx.insert(hosts).values({
+        id: hostId,
+        name,
+        os: parsed.data.os,
+        arch: parsed.data.arch,
+        version: parsed.data.version,
+        tokenHash,
+        online: false,
+        lastAckSeq: 0,
+        metricsJson: {},
+        clisJson: parsed.data.clis ?? [],
+        cloneRoot: parsed.data.cloneRoot ?? null,
+      }).returning({ id: hosts.id });
+      if (inserted.length !== 1) throw new Error('Expected to create exactly one host');
+
+      await recordAudit(tx, {
+        ...auditContext,
+        action: 'host.paired',
+        targetType: 'host',
+        targetId: hostId,
+        detail: { name, os: parsed.data.os, arch: parsed.data.arch },
+      });
+      return { kind: 'paired', name } as const;
+    }).catch(async () => {
+      if (claimedCodeId) {
+        await recordAudit(db, {
+          ...auditContext,
+          action: 'host.pair.failed',
+          targetType: 'pairing_code',
+          targetId: claimedCodeId,
+        }).catch(() => {});
+      }
+      return { kind: 'retryable' } as const;
     });
 
-    return c.json(
-      {
-        hostId,
-        deviceToken,
-        name: pc.labelHint?.trim() || parsed.data.name,
-      },
-      201,
-    );
+    if (redemption.kind === 'paired') {
+      return c.json({ hostId, deviceToken, name: redemption.name }, 201);
+    }
+    if (redemption.kind === 'retryable') {
+      return c.json({ error: 'Pairing temporarily failed. Check the code status and retry if it is still active.', code: 'pairing_retryable' }, 503);
+    }
+
+    const [pc] = await db.select({ id: pairingCodes.id, usedAt: pairingCodes.usedAt })
+      .from(pairingCodes).where(eq(pairingCodes.code, code)).limit(1);
+    const reason = !pc ? 'not_found' : pc.usedAt ? 'already_used' : 'expired';
+    await recordAudit(db, {
+      ...auditContext,
+      action: 'host.pair.rejected',
+      targetType: 'pairing_code',
+      targetId: pc?.id,
+      detail: { reason },
+    });
+    const error = !pc ? 'Invalid pairing code' : pc.usedAt ? 'Pairing code already used' : 'Pairing code expired';
+    return c.json({ error, code: reason }, 401);
   });
 
   return router;
@@ -185,6 +191,20 @@ export function createHostRoutes(
       },
       201,
     );
+  });
+
+  router.get('/pairing-codes/:id', async (c) => {
+    const id = c.req.param('id');
+    const [pc] = await db.select({
+      usedAt: pairingCodes.usedAt,
+      expired: sql<boolean>`${pairingCodes.expiresAt} <= clock_timestamp()`,
+      failed: sql<boolean>`exists (select 1 from ${auditLogs}
+        where ${auditLogs.targetId} = ${id}
+          and ${auditLogs.targetType} = 'pairing_code' and ${auditLogs.action} = 'host.pair.failed')`,
+    }).from(pairingCodes).where(eq(pairingCodes.id, id)).limit(1);
+    c.header('Cache-Control', 'no-store');
+    if (!pc) return c.json({ error: 'Pairing code not found' }, 404);
+    return c.json({ status: pc.usedAt ? 'already_used' : pc.expired ? 'expired' : pc.failed ? 'pairing_retryable' : 'ready' });
   });
 
   router.get('/', async (c) => {

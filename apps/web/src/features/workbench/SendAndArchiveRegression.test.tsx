@@ -23,6 +23,7 @@ import {
   type ProjectItem,
   type TaskDetailResponse,
   type TaskItem,
+  type TaskPlanResponse,
 } from '../../lib/api';
 import { Composer } from './Composer';
 import { ThreadSidebar } from './ThreadSidebar';
@@ -431,7 +432,7 @@ describe('Send button feedback & Archive session regressions', () => {
       root,
       updateLifecycleSpy,
       listSpy,
-      emitUpdate: (payload: Partial<TaskItem>) => socket.onmessage?.({
+      emitUpdate: (payload: Partial<TaskItem> & { taskId?: string; planStatus?: string }) => socket.onmessage?.({
         data: JSON.stringify({ type: 'task.updated', payload: { taskId: firstTask.id, ...payload } }),
       }),
     };
@@ -724,6 +725,139 @@ describe('Send button feedback & Archive session regressions', () => {
     );
     expect(activeTitles).toEqual(['Beta 活跃会话']);
     expect(container.querySelector('.sec-settled')).toBeTruthy();
+    await act(async () => root.unmount());
+  });
+
+  it('locks both row actions, waits 150ms, and holds the optimistic pin through stale WS and list snapshots', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy, listSpy, emitUpdate } = await mountWorkspace();
+    let resolvePin!: (task: TaskItem) => void;
+    let resolveList!: (snapshot: { items: TaskItem[] }) => void;
+    updateLifecycleSpy.mockReturnValueOnce(new Promise((resolve) => { resolvePin = resolve; }));
+    listSpy.mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve; }));
+
+    vi.useFakeTimers();
+    try {
+      await clickButton('.sec-active [aria-label="置顶会话"]');
+      expect(container.querySelector('.sec-pinned [aria-label="取消置顶"]:disabled')).toBeTruthy();
+      expect(container.querySelector('.sec-pinned [aria-label="结案归档"]:disabled')).toBeTruthy();
+      await clickButton('.sec-pinned [aria-label="结案归档"]');
+      expect(updateLifecycleSpy).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('.cc-lifecycle-progress')).toBeNull();
+
+      await act(async () => {
+        emitUpdate({ pinnedAt: null, pinOrder: null });
+        await vi.advanceTimersByTimeAsync(149);
+      });
+      expect(container.querySelector('.cc-lifecycle-progress')).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(container.querySelector('.cc-lifecycle-progress')?.textContent).toContain('正在置顶');
+      await act(async () => vi.advanceTimersByTimeAsync(200));
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe(TASK_A.title);
+
+      await act(async () => {
+        resolvePin({ ...TASK_A, pinnedAt: NOW_ISO, pinOrder: 0 });
+      });
+      await act(async () => resolveList({ items: [TASK_A, TASK_B] }));
+      expect(container.querySelector('.sec-pinned [aria-label="取消置顶"]:enabled')).toBeTruthy();
+      expect(container.querySelector('.cc-lifecycle-progress')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for partial batch receipts, restores failed selection, and separates undo from retry', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace();
+    let rejectFirst!: (reason: Error) => void;
+    updateLifecycleSpy.mockReturnValueOnce(new Promise((_, reject) => { rejectFirst = reject; }));
+    expect(container.querySelector('.v3-rail-batch-btn')?.textContent).toContain('(2)');
+    await clickButton('.v3-rail-batch-btn');
+    expect(document.body.textContent).not.toContain('已归档 1 个会话');
+
+    await act(async () => rejectFirst(new ApiError(503, '暂时不可用')));
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain(TASK_A.title);
+    expect(container.querySelector('.sec-active .v3-thread-title')?.textContent).toBe(TASK_A.title);
+    expect(document.body.textContent).toContain('已归档 1 个会话');
+    expect(document.body.textContent).toContain('1 个会话归档失败');
+
+    await clickButton('.v3-toast button', '撤销');
+    expect(updateLifecycleSpy.mock.calls.filter(([, patch]) => patch.lifecycleState === 'active'))
+      .toEqual([[TASK_B.id, { lifecycleState: 'active' }]]);
+    await clickButton('.v3-toast button', '重试失败项');
+    expect(updateLifecycleSpy.mock.calls.filter(([, patch]) => patch.lifecycleState === 'settled'))
+      .toEqual([
+        [TASK_A.id, { lifecycleState: 'settled' }],
+        [TASK_B.id, { lifecycleState: 'settled' }],
+        [TASK_A.id, { lifecycleState: 'settled' }],
+      ]);
+    await act(async () => root.unmount());
+  });
+
+  it.each([320, 375])('reveals the full host-specific project path by touch at %ipx', async (width) => {
+    mockViewport(width, true);
+    localStorage.setItem('cc_sidebar_mode_v1', 'project');
+    const winHost = { ...HOST, id: 'h_win', name: 'WINDOWS-DEV', os: 'windows' as const };
+    const winPath = `E:\\Workspaces\\${'long-path-segment\\'.repeat(20)}CC-AGENT`;
+    const projects = [PROJECT, { ...PROJECT, id: 'prj_win', hostId: winHost.id, repoPath: winPath }];
+    const root = createRoot(container);
+    await act(async () => root.render(
+      <ThreadSidebar
+        collapsed={false}
+        hosts={[HOST, winHost]}
+        currentHost={HOST}
+        projects={projects}
+        unifiedSessions={[]}
+        selection={{ kind: 'new', projectId: null }}
+        onSelectSession={vi.fn()}
+        onTogglePin={vi.fn()}
+        onToggleSettle={vi.fn()}
+      />,
+    ));
+    const hosts = Array.from(container.querySelectorAll('.cc-sidebar-project-host')).map((node) => node.textContent);
+    expect(hosts).toEqual([HOST.name, winHost.name]);
+    await clickButton(`[aria-label="查看 ${winHost.name} 上 CC-AGENT 的项目路径"]`);
+    expect(container.querySelector('.cc-sidebar-project-path code')?.textContent).toBe(winPath);
+    await clickButton(`[aria-label="查看 ${HOST.name} 上 CC-AGENT 的项目路径"]`);
+    expect(container.querySelector('.cc-sidebar-project-path code')?.textContent).toBe(PROJECT.repoPath);
+    await act(async () => root.unmount());
+  });
+
+  it('reloads the open plan for its own task update and defers reload while a draft is dirty', async () => {
+    mockViewport(1280, false);
+    const plan: NonNullable<TaskPlanResponse['plan']> = {
+      id: 'plan-alpha',
+      taskId: TASK_A.id,
+      status: 'pending_review',
+      feedbackNote: null,
+      steps: [{ stepNo: 1, title: '旧版步骤', role: 'implementer', goal: '实现', dependsOn: [] }],
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    };
+    const getPlan = vi.spyOn(tasksApi, 'getPlan').mockResolvedValue({ plan, subtasks: [] });
+    const { root, emitUpdate } = await mountWorkspace({ ...TASK_A, status: 'plan_review' });
+    getPlan.mockClear();
+    await clickButton('.cc-session-bar button', '确认计划');
+    expect(getPlan).toHaveBeenCalledTimes(1);
+    await act(async () => emitUpdate({ taskId: TASK_B.id, planStatus: 'pending_review' }));
+    expect(getPlan).toHaveBeenCalledTimes(1);
+    const newPlan = { ...plan, steps: [{ ...plan.steps[0], title: '新版步骤' }] };
+    getPlan.mockResolvedValue({ plan: newPlan, subtasks: [] });
+    await act(async () => emitUpdate({ planStatus: 'pending_review' }));
+    expect(getPlan).toHaveBeenCalledTimes(2);
+    const feedback = container.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea[placeholder*="编排者"]');
+    expect(feedback).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!.call(feedback, '保留本地意见');
+      feedback!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => emitUpdate({ planStatus: 'pending_review' }));
+    expect(getPlan).toHaveBeenCalledTimes(3);
+    expect(feedback!.value).toBe('保留本地意见');
+    expect(container.textContent).toContain('已读取服务端计划更新');
+    expect(container.textContent).toContain('当前草稿已保留');
     await act(async () => root.unmount());
   });
 });

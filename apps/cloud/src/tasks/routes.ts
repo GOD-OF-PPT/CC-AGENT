@@ -895,51 +895,43 @@ export function createTaskRoutes(
       return c.json({ error: 'Invalid lifecycle payload', details: parsed.error.flatten() }, 400);
     }
 
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
-    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const receipt = await db.transaction(async (tx) => {
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, id)).for('update');
+      if (!task) return null;
 
-    const updates: Partial<typeof tasks.$inferInsert> = {};
-    let shouldNotify = false;
-    const protectResident = isResidentEvolutionTask(task) && !parsed.data.forceResidentOverride;
-    const effectiveLifecycleState =
-      protectResident && parsed.data.lifecycleState === 'settled'
-        ? 'active'
-        : parsed.data.lifecycleState;
-
-    if (effectiveLifecycleState !== undefined) {
-      updates.lifecycleState = effectiveLifecycleState;
-      if (effectiveLifecycleState === 'active') {
+      const updates: Partial<typeof tasks.$inferInsert> = {};
+      const protectResident = isResidentEvolutionTask(task) && !parsed.data.forceResidentOverride;
+      const lifecycle = parsed.data.lifecycleState;
+      const lifecycleChanged = lifecycle !== undefined && lifecycle !== task.lifecycleState
+        && !(protectResident && lifecycle === 'settled');
+      const settled = lifecycleChanged && lifecycle === 'settled';
+      if (lifecycleChanged) updates.lifecycleState = lifecycle;
+      const restoring = lifecycle === 'active' && (lifecycleChanged || task.archivedAt !== null);
+      if (restoring) {
         updates.archivedAt = null;
         updates.updatedAt = new Date();
       }
-      shouldNotify = true;
-    }
-    if (parsed.data.pinned !== undefined) {
-      if (protectResident && !parsed.data.pinned) {
-        updates.pinnedAt = task.pinnedAt ?? new Date();
-        updates.pinOrder = task.pinOrder ?? -1;
-      } else {
-        updates.pinnedAt = parsed.data.pinned ? new Date() : null;
-        if (!parsed.data.pinned) {
-          updates.pinOrder = null;
-        }
+
+      const pinned = parsed.data.pinned;
+      const canUnpin = pinned === false && !protectResident;
+      if (pinned === true && !task.pinnedAt) updates.pinnedAt = new Date();
+      if (canUnpin && task.pinnedAt) updates.pinnedAt = null;
+      const pinOrder = parsed.data.pinOrder !== undefined ? parsed.data.pinOrder : canUnpin ? null : undefined;
+      if (pinOrder !== undefined && pinOrder !== task.pinOrder) updates.pinOrder = pinOrder;
+
+      const shouldNotify = Object.keys(updates).length > 0;
+      if (parsed.data.markVisited) {
+        // Marking a thread read clears unread without reordering it.
+        updates.lastVisitedAt = new Date();
       }
-      shouldNotify = true;
-    }
-    if (parsed.data.pinOrder !== undefined) {
-      updates.pinOrder = parsed.data.pinOrder;
-      shouldNotify = true;
-    }
-    if (parsed.data.markVisited === true) {
-      // Do NOT bump updatedAt so marking a thread read clears unread without reordering
-      updates.lastVisitedAt = new Date();
-    }
+      if (!Object.keys(updates).length) return { task, updated: task, settled, shouldNotify };
+      const [updated] = await tx.update(tasks).set(updates).where(eq(tasks.id, id)).returning();
+      return { task, updated, settled, shouldNotify };
+    });
+    if (!receipt) return c.json({ error: 'Task not found' }, 404);
+    const { task, updated, settled, shouldNotify } = receipt;
 
-    if (Object.keys(updates).length > 0) {
-      await db.update(tasks).set(updates).where(eq(tasks.id, id));
-    }
-
-    if (effectiveLifecycleState === 'settled' && sessionService) {
+    if (settled && sessionService) {
       if (task.status === 'running') {
         await sessionService.interruptTask(task, c.get('auth').user.username).catch(() => {});
       }
@@ -947,7 +939,7 @@ export function createTaskRoutes(
         .releaseTaskSession(task, c.get('auth').user.username, 'task_settled', getClientIp(c), c.req.header('user-agent'))
         .catch(() => {});
     }
-    if (effectiveLifecycleState === 'settled' && automationScheduler && task.watchdogEnabled) {
+    if (settled && automationScheduler && task.watchdogEnabled) {
       await automationScheduler
         .syncTaskWatchdog(id, {
           enabled: false,
@@ -957,20 +949,24 @@ export function createTaskRoutes(
         })
         .catch(() => {});
     }
-    if (effectiveLifecycleState === 'settled' && learningService && !protectResident) {
+    if (settled && learningService) {
       void learningService
         .scheduleAutoDistillationIfReady(id, { immediate: true, notifyResident: false })
         .catch(() => {});
     }
 
-    const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    // Settlement can also interrupt a turn or turn off its watchdog.
+    const current = settled
+      ? (await db.select().from(tasks).where(eq(tasks.id, id)).limit(1))[0] ?? updated
+      : updated;
     if (shouldNotify) {
       taskService.notifyTaskUpdated(id, {
-        lifecycleState: updated.lifecycleState,
-        pinnedAt: updated.pinnedAt instanceof Date ? updated.pinnedAt.toISOString() : updated.pinnedAt,
+        lifecycleState: current.lifecycleState,
+        pinnedAt: current.pinnedAt instanceof Date ? current.pinnedAt.toISOString() : current.pinnedAt,
+        pinOrder: current.pinOrder,
       });
     }
-    return c.json(formatTask(updated));
+    return c.json(formatTask(current));
   });
 
   router.patch('/:id/watchdog', async (c) => {

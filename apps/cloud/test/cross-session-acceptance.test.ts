@@ -1,6 +1,7 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { eq, inArray } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { McpOrchestrationService } from '../src/mcp/server.js';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { tasks, teamTemplates } from '../src/db/schema.js';
@@ -209,6 +210,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
               os: 'darwin',
               arch: 'arm64',
               version: '0.4.19',
+              lastSeq: 0,
               capabilities: [
                 'models.catalog',
                 'mcp.inject',
@@ -1139,11 +1141,20 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
         {
           reviewerTaskId: revId,
           summary: `第 ${round} 轮提交验收`,
-          maxRounds: 5,
+          ...(round === 1 ? { maxRounds: 5, disposalPolicy: 'require_human_approval' } : {}),
           triggerMode: 'immediate',
         },
         { taskId: srcId },
       );
+      const overview = await apiJson<{ asSource: Array<{ currentRound: number; maxRounds: number; disposalPolicy: string }> }>(
+        `/api/tasks/${srcId}/handoff-contracts`,
+      );
+      expect(overview.data.asSource).toHaveLength(1);
+      expect(overview.data.asSource[0]).toMatchObject({ currentRound: round, maxRounds: 5, disposalPolicy: 'require_human_approval' });
+      if (round === 1) {
+        await expect(callHostMcp('request_task_acceptance', { reviewerTaskId: revId }, { taskId: srcId }))
+          .rejects.toThrow(/already in progress|in progress|contract changed/);
+      }
       const latestRev = startedSessions.filter((s) => s.taskId === revId).pop()!;
       emitHostEvent(revId, latestRev.sessionId, 'status', { status: 'idle' });
 
@@ -1171,6 +1182,10 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       } else {
         expect(verdictRes.status).toBe('escalated');
         expect(verdictRes.escalatedToHuman).toBe(true);
+        for (const reviewerTaskId of [revId, 'auto']) {
+          await expect(callHostMcp('request_task_acceptance', { reviewerTaskId }, { taskId: srcId }))
+            .rejects.toThrow(/human approval/);
+        }
         expect(verdictRes.approvalId).toBeTruthy();
       }
     }
@@ -1184,6 +1199,38 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       srcDetail.data.approvals.some((a) => a.category === 'ask_human' && a.status === 'pending'),
     ).toBe(true);
   });
+  it('keeps delivery failures retryable without charging a round or relaxing policy', async () => {
+    const makeTask = async (title: string) => (await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST', body: { projectId, title, description: title, harness: 'codex', model: 'gpt-5.4' },
+    })).data.id;
+    const srcId = await makeTask('retry source');
+    const revId = await makeTask('retry reviewer');
+    const url = '/api/tasks/' + srcId + '/handoff-contracts';
+    const send = vi.spyOn(McpOrchestrationService.prototype, 'sendPeerSessionMessage')
+      .mockRejectedValueOnce(new Error('Host send failed'));
+    try {
+      await expect(callHostMcp('request_task_acceptance', {
+        reviewerTaskId: revId, maxRounds: 2, disposalPolicy: 'require_human_approval',
+      }, { taskId: srcId })).rejects.toThrow(/Host send failed/);
+      const read = () => apiJson<{ asSource: Array<{ id: string; status: string; currentRound: number }> }>(url);
+      const original = (await read()).data.asSource[0]!;
+      expect(original).toMatchObject({ status: 'delivery_failed', currentRound: 0, deliveryError: 'Host send failed' });
+      for (const patch of [{ disposalPolicy: 'merge_push_deploy' }, { maxRounds: 5 }, { deployCommand: 'override' }]) {
+        await expect(callHostMcp('request_task_acceptance', patch, { taskId: srcId })).rejects.toThrow(/Cannot/);
+      }
+      const retried = await apiJson<{ contract: Record<string, unknown> }>(url, {
+        method: 'POST', body: { triggerMode: 'immediate', summary: 'retry' },
+      });
+      expect(retried.status).toBe(201);
+      expect(retried.data.contract).toMatchObject({
+        id: original.id, status: 'in_review', currentRound: 1, maxRounds: 2, disposalPolicy: 'require_human_approval',
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
 
   it('enforces reviewer identity, disposal policy/deployCommand anti-escalation, approval rollback on failure, and safe contract cancellation', async () => {
     const mkTask = (title: string, harness: string, model: string) =>

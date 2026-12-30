@@ -32,7 +32,8 @@ describe('Codex quota account & reset-card metadata retention', () => {
         },
       },
     });
-    const state = inspectTranscriptLiveState('codex', raw);
+    const meta = JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } });
+    const state = inspectTranscriptLiveState('codex', [meta, raw].join('\n'));
     expect(state.codexRateLimits?.credits).toEqual({
       hasCredits: true,
       unlimited: false,

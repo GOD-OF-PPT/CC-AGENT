@@ -4,6 +4,7 @@ import {
   ApiError,
   tasksApi,
   teamsApi,
+  apiFetch,
   workflowsApi,
   type ExecutorFallbackItem,
   type HostItem,
@@ -92,13 +93,28 @@ const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
   queued: '排队中',
 };
 
+const REVIEW_REASONS: Record<string, string> = {
+  INVALID_VERDICT: '缺少明确裁决',
+  NEEDS_CHANGES: '需要修改',
+  MAX_LOOPS_REACHED: '达到循环上限',
+  SAFETY_LIMIT: '达到自动执行保护上限',
+};
+
 export function formatWorkflowRunStatusLabel(
   run: Pick<WorkflowRunItem, 'status' | 'steps'>,
 ): string {
   if (run.status !== 'paused') {
+    if (run.status === 'completed' && run.steps?.some(step => step.verdict === 'MANUAL_PASS')) return '已完成人工放行';
     return WORKFLOW_RUN_STATUS_LABELS[run.status] ?? run.status;
   }
   const latestPaused = [...(run.steps ?? [])].reverse().find((s) => s.status === 'paused');
+  if (latestPaused?.verdict && REVIEW_REASONS[latestPaused.verdict]) {
+    return `待复核（${REVIEW_REASONS[latestPaused.verdict]}）`;
+  }
+  if (latestPaused?.verdict === 'EMPTY_OUTPUT') return '已暂停（步骤输出为空）';
+  if (latestPaused?.verdict === 'ARTIFACT_WRITE_FAILED') return '已暂停（产物写入失败）';
+  if (latestPaused?.verdict === 'SWITCH_FAILED') return '已暂停（切换失败）';
+  if (latestPaused?.verdict === 'START_FAILED') return '已暂停（启动失败）';
   if (latestPaused?.verdict === 'QUOTA_EXHAUSTED') {
     return '已暂停（额度耗尽）';
   }
@@ -131,8 +147,29 @@ const MAX_LOOPS_OPTIONS: StudioSelectOption[] = [
   { value: '3', label: '最多 3 轮（推荐）' },
   { value: '5', label: '最多 5 轮' },
   { value: '10', label: '最多 10 轮' },
-  { value: 'unlimited', label: '不限轮次（慎用）' },
+  { value: 'unlimited', label: '不限轮次（50 轮后暂停复核）' },
 ];
+
+function loopEdgesLabel(steps: WorkflowStepDef[], index: number) {
+  return steps.filter(step => typeof step.loopBackToStep === 'number').length === 1
+    ? '选择审查修复循环上限' : `步骤 ${index + 1} 循环上限`;
+}
+
+function loopOptions(value?: number | null) {
+  if (typeof value !== 'number' || MAX_LOOPS_OPTIONS.some(o => o.value === String(value))) return MAX_LOOPS_OPTIONS;
+  return [...MAX_LOOPS_OPTIONS, { value: String(value), label: `最多 ${value} 轮` }];
+}
+
+export function remapWorkflowLoops(previous: WorkflowStepDef[], next: WorkflowStepDef[]) {
+  return next.map((step, index) => {
+    if (typeof step.loopBackToStep !== 'number') return step;
+    const target = previous[step.loopBackToStep];
+    const newIndex = target ? next.indexOf(target) : -1;
+    return newIndex >= 0 && newIndex < index
+      ? { ...step, loopBackToStep: newIndex }
+      : { ...step, loopBackToStep: undefined, maxLoops: undefined };
+  });
+}
 
 const PROMPT_VARIABLES = [
   { token: '{{task_title}}', label: '任务标题' },
@@ -710,7 +747,7 @@ function reconcileTeams(state: TeamState, templates: TeamTemplateItem[]): TeamSt
 }
 
 type TeamAction = 'save' | 'create' | 'saveAs' | 'delete' | 'reload' | 'launch';
-type LaunchStepEdit = Partial<Omit<RoleBindingItem, 'role' | 'label'> & Pick<WorkflowStepDef, 'promptTemplate'>>;
+type LaunchStepEdit = Partial<Omit<RoleBindingItem, 'role' | 'label'> & Pick<WorkflowStepDef, 'promptTemplate' | 'maxLoops'>>;
 
 function slugifyCustomName(prefix: string, name: string): string {
   const ascii = name
@@ -1335,7 +1372,6 @@ export function WorkflowPage({
   const [projectId, setProjectId] = useState<string>(pickInitialProjectId);
   const [isolationMode, setIsolationMode] = useState<'worktree' | 'main_dir'>('worktree');
   const [isolationTouched, setIsolationTouched] = useState(false);
-  const [maxLoopsChoice, setMaxLoopsChoice] = useState<string>('3');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [autoSwitch, setAutoSwitch] = useState(true);
@@ -1481,14 +1517,6 @@ export function WorkflowPage({
       const allReadOnly =
         activeWf.steps.length > 0 && activeWf.steps.every((s) => s.permissionLevel === 'read_only');
       setIsolationMode(allReadOnly ? 'main_dir' : 'worktree');
-    }
-    const loopStep = activeWf.steps.find((s) => typeof s.loopBackToStep === 'number');
-    if (loopStep) {
-      if (typeof loopStep.maxLoops === 'number' && loopStep.maxLoops >= 1) {
-        setMaxLoopsChoice(String(loopStep.maxLoops));
-      } else {
-        setMaxLoopsChoice('3');
-      }
     }
   }, [activeWf?.id]);
 
@@ -1822,11 +1850,12 @@ export function WorkflowPage({
         ?.slice(0, 64) ||
       `${activeWf.name} 任务`;
     const derivedDesc = description.trim() || title.trim();
-    const resolvedMaxLoops =
-      maxLoopsChoice === 'unlimited' ? null : Math.max(1, Number.parseInt(maxLoopsChoice, 10) || 3);
-    const effectiveStepsPayload = launchSteps.map((s) =>
-      typeof s.loopBackToStep === 'number' ? { ...s, maxLoops: resolvedMaxLoops } : s,
+    const effectiveStepsPayload = launchSteps.map(step =>
+      typeof step.loopBackToStep === 'number' && step.maxLoops === undefined
+        ? { ...step, maxLoops: 3 }
+        : step,
     );
+    const loopEdges = effectiveStepsPayload.filter(step => typeof step.loopBackToStep === 'number');
 
     await runTeamAction('launch', '启动工作流失败', async () => {
       if (useTeamBindings && roleDraft) {
@@ -1844,7 +1873,7 @@ export function WorkflowPage({
         description: derivedDesc,
         teamTemplateId: useTeamBindings && activeTeam ? activeTeam.id : null,
         mode: isolationMode,
-        ...(hasLoopStep ? { maxLoops: resolvedMaxLoops } : {}),
+        ...(loopEdges.length === 1 ? { maxLoops: loopEdges[0]!.maxLoops } : {}),
         stepsOverride: effectiveStepsPayload,
         autoSwitchEnabled: autoSwitch,
         safeReturnEnabled: safeReturn,
@@ -1888,6 +1917,41 @@ export function WorkflowPage({
     } finally {
       setResumingRunId(null);
     }
+  }
+
+  const approveConfirm = useKeyedConfirmArm(3500);
+  function canRetryRun(run: WorkflowRunItem) {
+    const attempt = run.steps?.[run.steps.length - 1];
+    return attempt?.verdict !== 'SAFETY_LIMIT' && attempt?.verdict !== 'MAX_LOOPS_REACHED';
+  }
+
+  function reviewAction(run: WorkflowRunItem) {
+    const step = run.steps?.[run.steps.length - 1];
+    if (run.status !== 'paused' || step?.status !== 'paused' || !step.verdict || !REVIEW_REASONS[step.verdict]) {
+      return null;
+    }
+    const approve = async () => {
+      setResumingRunId(run.id);
+      setError(null);
+      try {
+        await apiFetch(`/api/workflows/runs/${encodeURIComponent(run.id)}/approve`, {
+          method: 'POST', body: JSON.stringify({ stepRunId: step.id }),
+        });
+        setNotice(`已人工放行「${step.stepName}」，工作流已完成`);
+        await refresh();
+      } catch (err) {
+        setError(formatUiError(err, '人工放行失败'));
+        await refresh();
+      } finally {
+        setResumingRunId(null);
+      }
+    };
+    return (
+      <Button type="button" size="sm" variant="default" loading={resumingRunId === run.id}
+        onClick={() => approveConfirm.trigger(step.id, () => void approve())}>
+        {approveConfirm.armedKey === step.id ? '确认放行并结束？' : '人工放行'}
+      </Button>
+    );
   }
 
   function handleRerunFromHistory(run: WorkflowRunItem) {
@@ -2145,32 +2209,27 @@ export function WorkflowPage({
     ]);
   }
 
+  function applyDraftOrder(next: WorkflowStepDef[]) {
+    const mapped = remapWorkflowLoops(wfDraftSteps, next);
+    const cleared = mapped.find((step, i) =>
+      step.loopBackToStep === undefined && next[i]?.loopBackToStep !== undefined,
+    );
+    if (cleared) setError(`「${cleared.name}」的回跳目标已删除或移到后面，请重新选择目标。`);
+    setWfDraftSteps(mapped);
+  }
+
   function moveDraftStep(idx: number, dir: -1 | 1) {
     const nextIdx = idx + dir;
     if (nextIdx < 0 || nextIdx >= wfDraftSteps.length) return;
-    setWfDraftSteps((prev) => {
-      const next = [...prev];
-      const [item] = next.splice(idx, 1);
-      next.splice(nextIdx, 0, item!);
-      return next.map((s, i) =>
-        typeof s.loopBackToStep === 'number' && s.loopBackToStep >= i
-          ? { ...s, loopBackToStep: undefined }
-          : s,
-      );
-    });
+    const next = [...wfDraftSteps];
+    const [item] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, item!);
+    applyDraftOrder(next);
   }
 
   function removeDraftStep(idx: number) {
     if (wfDraftSteps.length <= 1) return;
-    setWfDraftSteps((prev) =>
-      prev
-        .filter((_, i) => i !== idx)
-        .map((s, i) =>
-          typeof s.loopBackToStep === 'number' && s.loopBackToStep >= i
-            ? { ...s, loopBackToStep: undefined }
-            : s,
-        ),
-    );
+    applyDraftOrder(wfDraftSteps.filter((_, i) => i !== idx));
   }
 
   async function handleSaveCustomWorkflow() {
@@ -2213,7 +2272,7 @@ export function WorkflowPage({
         ...(s.outputArtifact?.trim() ? { outputArtifact: s.outputArtifact.trim() } : {}),
         ...(s.reviewGate ? { reviewGate: true } : {}),
         ...(typeof s.loopBackToStep === 'number'
-          ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops ?? 3 }
+          ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops }
           : {}),
         ...(Array.isArray(s.fallbacks) && s.fallbacks.length > 0 ? { fallbacks: s.fallbacks } : {}),
       }));
@@ -2270,7 +2329,9 @@ export function WorkflowPage({
     if (runFilter === 'ended_error') return runs.filter((r) => r.status === 'failed' || r.status === 'cancelled');
     return runs;
   }, [runs, runFilter]);
-  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.slice(0, 20);
+  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.filter((run, index) =>
+    index < 20 || ['running', 'queued', 'paused'].includes(run.status),
+  );
 
   return (
     <div className="cc-wf-shell">
@@ -2427,7 +2488,8 @@ export function WorkflowPage({
                   </span>
                 </div>
                 <div className="cc-wf-active-strip-actions">
-                  {r.status === 'paused' && (
+                  {reviewAction(r)}
+                  {r.status === 'paused' && canRetryRun(r) && (
                     <Button
                       type="button"
                       size="sm"
@@ -3285,17 +3347,19 @@ export function WorkflowPage({
                   />
                 </div>
 
-                {hasLoopStep && (
-                  <div className="cc-field">
-                    <span className="cc-label">审查修复循环上限</span>
+                {launchSteps.map((step, index) => typeof step.loopBackToStep === 'number' && (
+                  <div key={index} className="cc-field" style={{ minWidth: 0 }}>
+                    <span className="cc-label">步骤 {index + 1} · {step.name} 循环上限</span>
                     <StudioSelect
-                      ariaLabel="选择审查修复循环上限"
-                      value={maxLoopsChoice}
-                      onChange={setMaxLoopsChoice}
-                      options={MAX_LOOPS_OPTIONS}
+                      ariaLabel={loopEdgesLabel(launchSteps, index)}
+                      value={step.maxLoops === null ? 'unlimited' : String(step.maxLoops ?? 3)}
+                      onChange={value => updateLaunchStep(index, {
+                        maxLoops: value === 'unlimited' ? null : Number(value),
+                      })}
+                      options={loopOptions(step.maxLoops)}
                     />
                   </div>
-                )}
+                ))}
               </div>
 
               {realProjects.length === 0 && (
@@ -3476,7 +3540,8 @@ export function WorkflowPage({
                         {projName && <Badge tone="default">{projName}</Badge>}
                       </div>
                       <div className="cc-wf-run-actions">
-                        {r.status === 'paused' && (
+                        {reviewAction(r)}
+                        {r.status === 'paused' && canRetryRun(r) && (
                           <Button
                             type="button"
                             size="sm"
@@ -3554,13 +3619,17 @@ export function WorkflowPage({
                                 >
                                   {sr.verdict === 'PASS'
                                     ? 'PASS'
-                                    : sr.verdict === 'MAX_LOOPS_REACHED'
-                                      ? '达上限转复核'
-                                      : sr.verdict === 'QUOTA_EXHAUSTED'
-                                        ? '额度耗尽已暂停'
-                                        : sr.verdict === 'INTERRUPTED'
-                                          ? '中断待恢复'
-                                          : '打回修复'}
+                                    : sr.verdict === 'MANUAL_PASS'
+                                      ? '人工放行'
+                                      : sr.verdict === 'EMPTY_OUTPUT'
+                                        ? '无有效输出'
+                                        : sr.verdict === 'ARTIFACT_WRITE_FAILED'
+                                          ? '产物写入失败'
+                                          : sr.verdict === 'QUOTA_EXHAUSTED'
+                                            ? '额度耗尽已暂停'
+                                            : sr.verdict === 'INTERRUPTED'
+                                              ? '中断待恢复'
+                                              : REVIEW_REASONS[sr.verdict] ?? sr.verdict}
                                 </span>
                               )}
                             </span>
@@ -3935,11 +4004,13 @@ export function WorkflowPage({
                                 type="button"
                                 size="sm"
                                 variant="danger"
+                                disabled={Boolean(('hasRuns' in wf && wf.hasRuns) || runs.some(r => r.workflowId === wf.id))}
                                 onClick={() =>
                                   deleteWfConfirm.trigger(wf.id, () => void handleDeleteCustomWorkflow(wf))
                                 }
                               >
-                                {armed ? '确认删除？' : '删除'}
+                                {('hasRuns' in wf && wf.hasRuns) || runs.some(r => r.workflowId === wf.id)
+                                  ? '已有运行记录' : armed ? '确认删除？' : '删除'}
                               </Button>
                             </>
                           )}
@@ -4121,7 +4192,7 @@ export function WorkflowPage({
                                         idx,
                                         v === 'none'
                                           ? { loopBackToStep: undefined, maxLoops: undefined }
-                                          : { loopBackToStep: Number(v), maxLoops: s.maxLoops ?? 3 },
+                                          : { loopBackToStep: Number(v), maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops },
                                       )
                                     }
                                     options={earlierLoopOptions}
@@ -4132,13 +4203,13 @@ export function WorkflowPage({
                                     <span className="cc-label">默认循环上限</span>
                                     <StudioSelect
                                       ariaLabel={`模板步骤 ${idx + 1} 循环上限`}
-                                      value={s.maxLoops == null ? 'unlimited' : String(s.maxLoops)}
+                                      value={s.maxLoops === null ? 'unlimited' : String(s.maxLoops ?? 3)}
                                       onChange={(v) =>
                                         updateDraftStep(idx, {
                                           maxLoops: v === 'unlimited' ? null : Number(v),
                                         })
                                       }
-                                      options={MAX_LOOPS_OPTIONS}
+                                      options={loopOptions(s.maxLoops)}
                                     />
                                   </div>
                                 )}

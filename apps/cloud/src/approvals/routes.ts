@@ -22,153 +22,135 @@ const decideSchema = z.object({
   note: z.string().max(16000).optional(),
 });
 
-interface SecretQuestionMatchers {
-  hasSecret: boolean;
-  secretIds: Set<string>;
-  secretIndices: Set<number>;
-  secretQuestions: Set<string>;
-  secretHeaders: Set<string>;
-}
+const maskedAnswer = '••••••';
 
-function collectSecretQuestionMatchers(rawInputJson: unknown): SecretQuestionMatchers {
-  const result: SecretQuestionMatchers = {
-    hasSecret: false,
-    secretIds: new Set<string>(),
-    secretIndices: new Set<number>(),
-    secretQuestions: new Set<string>(),
-    secretHeaders: new Set<string>(),
-  };
-  if (!rawInputJson || typeof rawInputJson !== 'object' || Array.isArray(rawInputJson)) {
-    return result;
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
   }
-  const obj = rawInputJson as Record<string, unknown>;
-  const inputObj =
-    obj.input && typeof obj.input === 'object' && !Array.isArray(obj.input)
-      ? (obj.input as Record<string, unknown>)
-      : null;
-  const toolCallObj =
-    obj.toolCall && typeof obj.toolCall === 'object' && !Array.isArray(obj.toolCall)
-      ? (obj.toolCall as Record<string, unknown>)
-      : null;
-  const toolCallRaw =
-    toolCallObj?.rawInput && typeof toolCallObj.rawInput === 'object' && !Array.isArray(toolCallObj.rawInput)
-      ? (toolCallObj.rawInput as Record<string, unknown>)
-      : null;
-  const paramsObj =
-    obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
-      ? (obj.params as Record<string, unknown>)
-      : null;
-
-  const list =
-    (Array.isArray(obj.questions) && obj.questions) ||
-    (Array.isArray(inputObj?.questions) && inputObj.questions) ||
-    (Array.isArray(toolCallRaw?.questions) && toolCallRaw.questions) ||
-    (Array.isArray(paramsObj?.questions) && paramsObj.questions) ||
-    null;
-  if (!list) return result;
-
-  list.forEach((entry, idx) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
-    const q = entry as Record<string, unknown>;
-    const isSecret = q.isSecret === true || q.is_secret === true;
-    if (!isSecret) return;
-    result.hasSecret = true;
-    result.secretIndices.add(idx);
-    if (typeof q.id === 'string' && q.id.trim()) result.secretIds.add(q.id.trim());
-    const text = String(q.question ?? q.prompt ?? q.title ?? q.text ?? '').trim();
-    if (text) result.secretQuestions.add(text);
-    if (typeof q.header === 'string' && q.header.trim()) result.secretHeaders.add(q.header.trim());
-  });
-  return result;
+  return undefined;
 }
 
-/**
- * Redacts answers to `isSecret: true` questions before persisting `decisionNote`
- * in DB, recording audit logs, or broadcasting `approval.updated` receipts to clients.
- * The original unredacted note is sent strictly over Host RPC (`session.approve`).
- */
+function questionIsSecret(item: Record<string, unknown>): boolean {
+  return item.isSecret === true || item.is_secret === true || item.sensitive === true ||
+    item.password === true || item.secret === true;
+}
+
+function originalQuestions(rawInputJson: unknown) {
+  const raw = asRecord(rawInputJson);
+  const toolCall = asRecord(raw?.toolCall);
+  for (const source of [raw, asRecord(raw?.input), asRecord(toolCall?.rawInput), asRecord(raw?.params)]) {
+    if (!Array.isArray(source?.questions)) continue;
+    const questions = source.questions.flatMap((entry) => {
+      const q = asRecord(entry);
+      if (!q) return [];
+      const question = String(q.question ?? q.prompt ?? q.title ?? q.text ?? '').trim();
+      const id = typeof q.id === 'string' ? q.id.trim() : '';
+      const header = typeof q.header === 'string' ? q.header.trim() : '';
+      return [{ id, question, header, isSecret: questionIsSecret(q) }];
+    });
+    if (questions.some((q) => q.question || q.isSecret)) return questions;
+  }
+  return [];
+}
+
+function answerList(value: unknown): string[] {
+  const values = Array.isArray(value) ? value : [value];
+  return values.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()));
+}
+
+/** Only the Host RPC gets the original note. Rebuild receipts from known fields and
+ * the original questions, never from client labels, free-form summaries or extra keys. */
 export function redactSecretQuestionNote(
   note: string | undefined,
   rawInputJson: unknown,
 ): string | null {
   if (!note) return note ?? null;
-  const matchers = collectSecretQuestionMatchers(rawInputJson);
-  if (!matchers.hasSecret) return note;
+  const questions = originalQuestions(rawInputJson);
+  if (!questions.some((q) => q.isSecret)) return note;
+  if (/^(?:用户跳过提问|已跳过提问|skipped)$/i.test(note)) return note;
 
-  const trimmed = note.trim();
-  if (!trimmed) return note;
-  if (!trimmed.startsWith('{')) {
-    return '••••••';
-  }
+  let payload: Record<string, unknown> | undefined;
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return '••••••';
-    }
-    const clone: Record<string, unknown> = { ...parsed };
-
-    if (clone.answersById && typeof clone.answersById === 'object' && !Array.isArray(clone.answersById)) {
-      const nextById: Record<string, unknown> = { ...(clone.answersById as Record<string, unknown>) };
-      for (const id of Object.keys(nextById)) {
-        if (matchers.secretIds.has(id)) {
-          nextById[id] = ['••••••'];
-        }
-      }
-      clone.answersById = nextById;
-    }
-
-    const summaryLines: string[] = [];
-    if (Array.isArray(clone.answersByIndex)) {
-      clone.answersByIndex = clone.answersByIndex.map((entry, idx) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
-        const item = { ...(entry as Record<string, unknown>) };
-        const itemIndex = typeof item.index === 'number' ? item.index : idx;
-        const itemId = typeof item.id === 'string' ? item.id.trim() : '';
-        const itemQ = typeof item.question === 'string' ? item.question.trim() : '';
-        const itemHeader = typeof item.header === 'string' ? item.header.trim() : '';
-        const isSecret =
-          matchers.secretIndices.has(itemIndex) ||
-          (itemId && matchers.secretIds.has(itemId)) ||
-          (itemQ && matchers.secretQuestions.has(itemQ)) ||
-          (itemHeader && matchers.secretHeaders.has(itemHeader));
-        if (isSecret) {
-          item.answers = ['••••••'];
-          item.isSecret = true;
-        }
-        const ansList = Array.isArray(item.answers)
-          ? item.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
-          : [];
-        const label = itemHeader || itemQ || `问题 ${itemIndex + 1}`;
-        if (ansList.length > 0) {
-          summaryLines.push(`- ${label}: ${ansList.join('、')}`);
-        }
-        return item;
-      });
-    }
-
-    if (clone.answers && typeof clone.answers === 'object' && !Array.isArray(clone.answers)) {
-      const nextAnswers: Record<string, unknown> = { ...(clone.answers as Record<string, unknown>) };
-      for (const k of Object.keys(nextAnswers)) {
-        if (
-          matchers.secretQuestions.has(k) ||
-          matchers.secretIds.has(k) ||
-          matchers.secretHeaders.has(k)
-        ) {
-          nextAnswers[k] = '••••••';
-        }
-      }
-      clone.answers = nextAnswers;
-    }
-
-    if (summaryLines.length > 0) {
-      clone.summary = summaryLines.join('\n');
-    } else if (typeof clone.summary === 'string') {
-      clone.summary = '已提交敏感回答（已脱敏）';
-    }
-    return JSON.stringify(clone);
+    payload = asRecord(JSON.parse(note));
   } catch {
-    return '••••••';
+    return maskedAnswer;
   }
+  if (!payload) return maskedAnswer;
+
+  const byId = asRecord(payload.answersById);
+  const byLabel = asRecord(payload.answers);
+  const rows = Array.isArray(payload.answersByIndex) ? payload.answersByIndex : [];
+  const indexed = new Map<number, string[]>();
+  const secretIds = new Set(questions.filter((q) => q.isSecret && q.id).map((q) => q.id));
+  const visible = questions.filter((q) => q.question);
+  const ids = new Map<string, number>();
+  const labels = new Map<string, Set<number>>();
+  visible.forEach((q, index) => {
+    if (q.id) ids.set(q.id, index);
+    for (const key of [q.id, q.header, q.question]) {
+      if (!key) continue;
+      const matches = labels.get(key) ?? new Set<number>();
+      matches.add(index);
+      labels.set(key, matches);
+    }
+  });
+
+  const flagged = new Set<number>();
+  rows.forEach((entry, position) => {
+    const row = asRecord(entry);
+    if (!row) return;
+    const id = typeof row.id === 'string' ? row.id.trim() : '';
+    const index = id ? ids.get(id) : row.index ?? position;
+    if (typeof index !== 'number' || !visible[index]) return;
+    if (typeof row.index === 'number' && row.index !== index) return;
+    const q = visible[index];
+    const prompt = typeof row.question === 'string' ? row.question.trim() : '';
+    if (!id && prompt && prompt !== q.question) return;
+    if (questionIsSecret(row)) {
+      flagged.add(index);
+      if (q.id) secretIds.add(q.id);
+    }
+    const values = answerList(row.answers);
+    if (values.length) indexed.set(index, values);
+  });
+
+  // Label maps lose identity when two prompts share text. Keep the public row
+  // through ID/index only and always mask an ambiguous legacy label.
+  const answersById: Record<string, string[]> = Object.create(null);
+  const answers: Record<string, string> = Object.create(null);
+  const summary: string[] = [];
+  const answersByIndex = visible.map((q, index) => {
+    const isSecret = q.isSecret || secretIds.has(q.id) || flagged.has(index);
+    let values = indexed.get(index) ?? [];
+    if (!values.length && q.id) values = answerList(byId?.[q.id]);
+    for (const key of [q.question, q.header, q.id]) {
+      if (!key || !Object.hasOwn(byLabel ?? {}, key)) continue;
+      const safe = !isSecret && labels.get(key)?.size === 1;
+      const legacy = answerList(byLabel?.[key]);
+      answers[key] = safe ? legacy.join('、') : maskedAnswer;
+      if (!values.length && safe) values = legacy;
+    }
+    if (values.length && isSecret) values = [maskedAnswer];
+    if (values.length) {
+      if (q.id) answersById[q.id] = values;
+      const label = q.header || q.question;
+      summary.push(`- ${label}: ${values.join('、')}`);
+    }
+    return {
+      index,
+      ...(q.id ? { id: q.id } : {}),
+      ...(q.header ? { header: q.header } : {}),
+      question: q.question,
+      answers: values,
+      ...(isSecret ? { isSecret: true } : {}),
+    };
+  });
+  if (!summary.length && !Object.keys(answers).length) return maskedAnswer;
+  return JSON.stringify({
+    answers, answersById, answersByIndex,
+    summary: summary.join('\n') || '已提交敏感回答（已脱敏）',
+  });
 }
 
 export type ApprovalHttpErrorStatus = 400 | 404 | 409 | 502 | 503 | 504;
@@ -486,9 +468,10 @@ export class ApprovalService {
       throw approvalConflict(row.decisionNote);
     }
 
+    const storedNote = redactSecretQuestionNote(note, row.rawInputJson);
     let handledByCustom = false;
     for (const handler of this.customHandlers) {
-      const consumed = await handler({ approval: row, decision, note, actor, ip, userAgent });
+      const consumed = await handler({ approval: row, decision, note: storedNote ?? undefined, actor, ip, userAgent });
       if (consumed === true) handledByCustom = true;
     }
 
@@ -509,7 +492,12 @@ export class ApprovalService {
           10_000,
         );
       } catch (err) {
-        return this.handleRpcFailure(row, classifyHostApproveRpcFailure(err, isHostCurrentlyOnline()));
+        const failure = classifyHostApproveRpcFailure(err, isHostCurrentlyOnline());
+        // Host diagnostics may echo the submitted RPC payload.
+        if (failure.httpStatus === 502 && originalQuestions(row.rawInputJson).some((q) => q.isSecret)) {
+          failure.message = '宿主机审批投递失败，已保留待处理状态，请重试。';
+        }
+        return this.handleRpcFailure(row, failure);
       }
     }
 
@@ -520,10 +508,6 @@ export class ApprovalService {
     ));
     const nextStatus = decision === 'allow_once' ? 'allowed' : 'denied';
     const now = new Date();
-    const storedNote =
-      row.category === 'user_question'
-        ? redactSecretQuestionNote(note, row.rawInputJson)
-        : (note ?? null);
     const claimed = await this.db
       .update(approvals)
       .set({ status: nextStatus, decisionNote: storedNote, resolvedAt: now })
@@ -678,6 +662,21 @@ export class ApprovalService {
   }
 }
 
+// Preserve only known system reasons when reading pre-redaction denials.
+const systemQuestionNotes = new Set([
+  remoteResolution.persistedNote, inactiveSession.persistedNote,
+  'superseded_by_executor_switch', 'session cancelled',
+  '已失效（宿主机会话已释放）', '已失效（宿主机中断）', '已失效（宿主机进程已重启）',
+  '已失效（会话异常终止）', '已失效（任务已手动中断）', '已失效（会话已中断）',
+  '已失效（会话配额耗尽已终止）', '已失效（本轮对话已结束）',
+]);
+
+function receiptForClient(row: typeof approvals.$inferSelect): string | null {
+  const note = row.decisionNote;
+  if (!note || (row.status === 'denied' && systemQuestionNotes.has(note))) return note;
+  return redactSecretQuestionNote(note, row.rawInputJson);
+}
+
 export function createApprovalRoutes(db: AppDb, approvalService: ApprovalService): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -700,7 +699,7 @@ export function createApprovalRoutes(db: AppDb, approvalService: ApprovalService
         filePath: r.filePath,
         rawInputJson: r.rawInputJson,
         status: r.status,
-        decisionNote: r.decisionNote,
+        decisionNote: receiptForClient(r),
         requestedAt: r.requestedAt instanceof Date ? r.requestedAt.toISOString() : String(r.requestedAt),
         resolvedAt: r.resolvedAt instanceof Date ? r.resolvedAt.toISOString() : r.resolvedAt,
       })),

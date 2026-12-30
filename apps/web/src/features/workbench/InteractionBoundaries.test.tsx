@@ -1489,7 +1489,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
         rejectBtn.click();
         await flush();
       });
-      expect(reject).toHaveBeenCalledWith('task_1', '请补充可执行步骤');
+      expect(reject).toHaveBeenCalledWith('task_1', '请补充可执行步骤', NOW_ISO);
       expect(update).not.toHaveBeenCalled();
       expect(approve).not.toHaveBeenCalled();
     } finally {
@@ -1638,21 +1638,27 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       await Promise.resolve();
     });
 
-    // 1. Diagnose non-numeric, self-reference, and out-of-range dependency tokens + normalize on blur
+    // 1. Diagnose non-numeric, self-reference, and out-of-range dependency tokens + preserve on blur
     const depInputs = Array.from(container.querySelectorAll<HTMLInputElement>('input[placeholder="如 1, 2"]'));
     expect(depInputs).toHaveLength(2);
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(depInputs[1], '1, abc, 2, 99');
       depInputs[1]!.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    expect(container.textContent).toContain('忽略非数字项：abc');
+    expect(container.textContent).toContain('编号非法或重复：abc');
     expect(container.textContent).toContain('不能依赖当前步骤自身 (2)');
     expect(container.textContent).toContain('步骤编号不存在：99');
     act(() => {
       depInputs[1]!.focus();
       depInputs[1]!.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
     });
-    expect(depInputs[1]!.value).toBe('1');
+    expect(depInputs[1]!.value).toBe('1, abc, 2, 99');
+    expect(findBtn('仅保存修改')!.disabled).toBe(true);
+    expect(findBtn('确认并派发')!.disabled).toBe(true);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(depInputs[1], '1');
+      depInputs[1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
 
     // 2. Dirty edit shows badge and arms two-step back confirmation (Escape disarms cleanly)
     const titleInput = container.querySelector<HTMLInputElement>('input.cc-input')!;
@@ -1684,9 +1690,16 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       findBtn('退回修改')!.click();
       await Promise.resolve();
     });
-    expect(rejectSpy).toHaveBeenCalledWith('task_1', '请补充回滚验证步骤');
+    expect(rejectSpy).toHaveBeenCalledWith('task_1', '请补充回滚验证步骤', NOW_ISO);
     expect(onPlanChanged).toHaveBeenCalledTimes(1);
 
+    expect(findBtn('确认并派发')).toBeUndefined();
+    expect(findBtn('仅保存修改')).toBeUndefined();
+    currentPlanStatus = 'pending_review';
+    await act(async () => {
+      findBtn('刷新')!.click();
+      await Promise.resolve();
+    });
     // 4. Two-step approveConfirm + honest partial-failure message when updatePlan succeeds but approvePlan fails
     act(() => findBtn('确认并派发')!.click());
     expect(approveSpy).not.toHaveBeenCalled();

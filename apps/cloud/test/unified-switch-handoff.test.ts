@@ -6,6 +6,7 @@ import {
   type WriteHandoffCommand,
   type WSFrame,
 } from '@cc-agent/protocol';
+import { LEDGER_NOTES_START, LEDGER_NOTES_END } from '../src/context/ledger.js';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -38,6 +39,7 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
   const receivedInterrupts: SessionInterruptCommand[] = [];
   const receivedCloses: SessionCloseCommand[] = [];
   const writtenHandoffs: Array<{ taskId?: string; content: string }> = [];
+  let rejectStageWrites = false;
   const diskArtifacts = new Map<string, string>();
   let extThreadCounter = 1;
 
@@ -243,6 +245,9 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
               ),
             ),
           );
+        } else if (rejectStageWrites && (frame.type === 'git.write_handoff' || frame.type === 'git.artifact.write')) {
+          hostWs!.send(JSON.stringify(createWSFrame('git.response',
+            { ok: false, error: 'test write failure' }, { id: frame.id })));
         } else if (frame.type === 'git.write_handoff') {
           const p = frame.payload as WriteHandoffCommand;
           writtenHandoffs.push({ taskId: p.taskId, content: p.content });
@@ -380,6 +385,9 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
     });
     await new Promise((r) => setTimeout(r, 80));
 
+    const [taskBeforeSwitch] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId));
+    const ledgerKey = `${taskBeforeSwitch!.worktreePath}::ledger.md`;
+    diskArtifacts.set(ledgerKey, `${LEDGER_NOTES_START}\nkeep disk decision\n${LEDGER_NOTES_END}`);
     const startsBeforeSwitch = receivedStarts.length;
     const handoffsBeforeSwitch = writtenHandoffs.length;
     const interruptsBeforeSwitch = receivedInterrupts.length;
@@ -406,6 +414,8 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
     });
 
     expect(stageRes.status).toBe(200);
+    expect(diskArtifacts.get(ledgerKey)).toContain('keep disk decision');
+    expect(diskArtifacts.get(ledgerKey)).toContain('## 1.');
     expect(stageRes.data.staged).toBe(true);
     expect(stageRes.data.sessionId).toBe(''); // Clean standby — NO Claude session started yet!
     expect(stageRes.data.wasPausedFromRunning).toBe(true);
@@ -446,6 +456,33 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
 
     const [rowAfterExec] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     expect(rowAfterExec?.stagedSwitchJson).toBeNull();
+  });
+
+  it('reports failed standby writes without publishing default or previously staged paths', async () => {
+    const created = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST', body: {
+        projectId, title: 'Standby receipts', description: 'stay active', mode: 'worktree',
+        harness: 'codex', model: 'gpt-5.3-codex', effort: 'high', autoStart: true,
+      },
+    });
+    expect(created.status).toBe(201);
+    const taskId = created.data.id;
+    rejectStageWrites = true;
+    try {
+      const stage = await apiJson<{ handoffPath: string; handoffTempPath?: string }>(
+        `/api/tasks/${taskId}/switch-executor`, {
+          method: 'POST', body: { targetHarness: 'claude', targetModel: 'opus', executionMode: 'stage' },
+        },
+      );
+      expect(stage.status).toBe(200);
+      expect(stage.data.handoffPath).toBe('');
+      expect(stage.data.handoffTempPath).toBeUndefined();
+      const [stored] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId));
+      expect(stored?.stagedSwitchJson?.handoffPath).toBeUndefined();
+      expect(stored?.stagedSwitchJson?.handoffTempPath).toBeUndefined();
+    } finally {
+      rejectStageWrites = false;
+    }
   });
 
   it('Flow 2 (Timing ①): explicit /handoff interrupts running session, captures LLM-authored markdown, and preserves it verbatim across switch + next task', async () => {

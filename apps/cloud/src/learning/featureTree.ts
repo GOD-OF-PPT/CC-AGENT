@@ -2553,7 +2553,14 @@ export function selectNextFeatureNodeForScan(
   let fellBackToCooldown = false;
   if (pool.length === 0) {
     if (opts?.allowCooldownFallback === false) return null;
-    pool = filtered;
+    pool = filtered.filter(
+      (n) =>
+        n.healthStatus === 'healthy_cooldown' &&
+        !pendingReviewKeys?.has(n.nodeKey) &&
+        !n.consecFailCount &&
+        Date.parse(n.cooldownUntil ?? '') > nowMs,
+    );
+    if (pool.length === 0) return null;
     fellBackToCooldown = true;
   }
 

@@ -472,6 +472,7 @@ export type HandoffDisposalPolicy =
   | 'report_only';
 
 export interface HandoffContractPayload {
+  retryContractId?: string;
   reviewerTaskId?: string | null;
   reviewerHarness?: HarnessKind;
   reviewerModel?: string;
@@ -500,8 +501,17 @@ export interface HandoffContractSummaryItem {
   maxRounds: number;
   currentRound: number;
   autoCreatedReviewer: boolean;
+  deliveryError?: string;
+  disposalScope?: {
+    policy: HandoffDisposalPolicy;
+    onHumanApproval?: HandoffDisposalPolicy;
+    includesDeploy: boolean;
+    hasDeployOverride: boolean;
+  };
   status:
     | 'armed'
+    | 'delivery_failed'
+    | 'dispatching'
     | 'in_review'
     | 'changes_requested'
     | 'approved'
@@ -1623,22 +1633,22 @@ export const tasksApi = {
   getPlan(id: string) {
     return apiFetch<TaskPlanResponse>(`/api/tasks/${encodeURIComponent(id)}/plan`);
   },
-  updatePlan(id: string, steps: PlanStepItem[]) {
-    return apiFetch<{ ok: true; id: string; status: string; steps: PlanStepItem[] }>(
+  updatePlan(id: string, steps: PlanStepItem[], expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; id: string; updatedAt?: string; status: string; steps: PlanStepItem[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan`,
-      { method: 'PUT', body: JSON.stringify({ steps }) },
+      { method: 'PUT', body: JSON.stringify({ steps, expectedUpdatedAt }) },
     );
   },
-  approvePlan(id: string) {
-    return apiFetch<{ ok: true; planId: string; status: string; dispatchedSubtaskIds: string[] }>(
+  approvePlan(id: string, expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; planId: string; status: string; dispatchFailedSteps?: number[]; dispatchedSubtaskIds: string[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/approve`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify({ expectedUpdatedAt }) },
     );
   },
-  rejectPlan(id: string, feedbackNote: string) {
+  rejectPlan(id: string, feedbackNote: string, expectedUpdatedAt: string) {
     return apiFetch<{ ok: true; planId: string; status: string }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/reject`,
-      { method: 'POST', body: JSON.stringify({ feedbackNote }) },
+      { method: 'POST', body: JSON.stringify({ feedbackNote, expectedUpdatedAt }) },
     );
   },
   getTimeline(id: string) {
@@ -3076,7 +3086,8 @@ export interface PlanStepItem {
   dependsOn: number[];
   designArtifactId?: string;
   subtaskId?: string | null;
-  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+  status?: 'pending' | 'dispatching' | 'dispatched' | 'completed' | 'failed';
+  dispatchError?: string;
 }
 
 export interface TaskPlanResponse {

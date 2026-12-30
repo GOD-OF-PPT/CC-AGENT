@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -19,7 +20,12 @@ import {
   repairUnclosedTrailingDelimiters,
   updatePipelineStage,
 } from '../src/learning/multiAgentPipeline.js';
-import { serializeProjectOptimizationRun } from '../src/learning/projectOptimizer.js';
+import {
+  evolverRuleSlug,
+  independentLearningSources,
+  ProjectSelfOptimizationEngine,
+  serializeProjectOptimizationRun,
+} from '../src/learning/projectOptimizer.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookie: string | null, name: string): string | null {
@@ -29,6 +35,68 @@ function extractCookie(setCookie: string | null, name: string): string | null {
 }
 
 describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
+  it('counts mixed registrations once, including ambiguous aliases and distinct remote owners', () => {
+    const remote = { id: 'a', name: 'checkout', githubRepo: 'git@github.com:Acme/cc-agent.git' };
+    const local = { id: 'b', name: 'Windows', repoPath: 'D:\\code\\CC-AGENT.git' };
+    const copy = { id: 'c', repoPath: '/tmp/windows' };
+    const other = { id: 'd', githubRepo: 'https://github.com/Other/cc-agent.git/' };
+    expect(independentLearningSources([local, remote, copy, { id: 'unknown' }]).size).toBe(1);
+    expect(independentLearningSources([copy, local, remote, other]).size).toBe(2);
+    expect(independentLearningSources([remote, other, local, copy]).size).toBe(2);
+    expect(independentLearningSources([local, { id: 'e', repoPath: '/tmp/different' }]).size).toBe(2);
+  });
+
+  it('keeps ASCII rule paths stable across historical approval and long common title prefixes', () => {
+    const title = '六角色审核回归';
+    const oldSlug = 'opt-6role-' + title;
+    expect(evolverRuleSlug(title)).toBe(
+      'opt-6role-' + createHash('sha256').update(oldSlug).digest('hex').slice(0, 20),
+    );
+    for (const sample of [title, '🔬', 'A'.repeat(100), '中文标题'.repeat(25)]) {
+      expect(evolverRuleSlug(sample)).toMatch(/^opt-6role-[a-f0-9]{20}$/);
+      expect(evolverRuleSlug(sample)).toBe(evolverRuleSlug(sample));
+    }
+    const prefix = '细节'.repeat(30);
+    expect(evolverRuleSlug(prefix + '甲')).not.toBe(evolverRuleSlug(prefix + '乙'));
+  });
+
+  it('shares manual, timer and discovery initialization and releases the flight on failure', async () => {
+    let reads = 0;
+    const db = { select() { reads++; return this; }, from() { return this; },
+      where() { return this; }, limit: async () => [] };
+    const engine = new ProjectSelfOptimizationEngine({
+      db, hub: {}, sessionService: {}, bridge: {},
+    } as unknown as ConstructorParameters<typeof ProjectSelfOptimizationEngine>[0]);
+    const opts = { projectId: 'one', actor: 'manual' };
+    const attempts = await Promise.allSettled([
+      engine.startIsolatedOptimizationRun(opts),
+      engine.startIsolatedOptimizationRun({ ...opts, actor: 'system:timer' }),
+      engine.startBroadDiscoveryScan(opts),
+      engine.startBroadDiscoveryScan({ ...opts, projectId: 'two' }),
+    ]);
+    expect(attempts.every((entry) => entry.status === 'rejected')).toBe(true);
+    expect(reads).toBe(2);
+    await expect(engine.startBroadDiscoveryScan(opts)).rejects.toThrow('Target project not found');
+    expect(reads).toBe(3);
+  });
+
+  it('rejects malformed closed verdict blocks before the retry handler can promote them', () => {
+    const reviewer = { scopeOk: true, antiBandAidOk: true, issues: [] };
+    const tester = { executedCommands: [], addedTests: [], issues: [] };
+    for (const verdict of [undefined, null, 'ok', 'PASS | REWORK', ['PASS'], 1]) {
+      expect(parseReviewVerdictFromText(
+        '<REVIEW_VERDICT_JSON>' + JSON.stringify({ ...reviewer, verdict }) + '</REVIEW_VERDICT_JSON>',
+      )).toBeNull();
+      expect(parseTestVerdictFromText(
+        '<TEST_VERDICT_JSON>' + JSON.stringify({ ...tester, verdict }) + '</TEST_VERDICT_JSON>',
+      )).toBeNull();
+    }
+    for (const body of ['{}', '{"summary":"ok"}', '{"verdict":"PASS"}']) {
+      expect(parseReviewVerdictFromText('<REVIEW_VERDICT_JSON>' + body + '</REVIEW_VERDICT_JSON>')).toBeNull();
+      expect(parseTestVerdictFromText('<TEST_VERDICT_JSON>' + body + '</TEST_VERDICT_JSON>')).toBeNull();
+    }
+  });
+
   it('O-1/O-2/O-5/O-6/O-7 unit guards: unclosed brace repair, <=3 concrete/2-layer cap, hot-resume prompt, tester 0-budget guard, declarativeCheck validation, and cumulative stage telemetry', () => {
     // O-1: Droid-style missing single outer `}` before closing XML tag is conservatively repaired
     const droidMissingBrace =
@@ -406,6 +474,8 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
         patch: string;
       }> = [];
 
+      let rejectNextDiff = false;
+      let diffRequests = 0;
       interface ScriptStep {
         status?: 'idle' | 'failed';
         /** When set, mock host rejects `session.start` synchronously with `{ ok: false, error }` */
@@ -444,6 +514,7 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
             JSON.stringify(
               createWSFrame('host.hello', {
                 hostId,
+                lastSeq: 0,
                 name: 'OPTV2-HOST',
                 os: 'darwin',
                 arch: 'arm64',
@@ -490,6 +561,16 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
             return;
           }
           if (frame.type === 'git.worktree.diff') {
+            diffRequests++;
+            if (rejectNextDiff) {
+              rejectNextDiff = false;
+              ws.send(JSON.stringify(createWSFrame(
+                'git.response',
+                { ok: false, error: { code: 'DIFF_UNAVAILABLE', message: 'temporary diff outage' } },
+                { id: frame.id },
+              )));
+              return;
+            }
             const totalAdditions = mockDiffFiles.reduce((s, f) => s + f.additions, 0);
             const totalDeletions = mockDiffFiles.reduce((s, f) => s + f.deletions, 0);
             ws.send(
@@ -622,8 +703,15 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
                         `('hev_delta_${sid}_${seq}', '${hostId}', ${seq}, '${p.taskId}', '${sid}', 'message', '${payloadLiteral}'::jsonb, NOW())`,
                       );
                     }
+                    // The fixture bypasses host.event for bulk deltas. Persist their receipt
+                    // with the rows so the next status frame has a contiguous sequence.
                     await server.dbHandle.executeRaw(
-                      `INSERT INTO host_events (id, host_id, seq, task_id, session_id, event_type, payload_json, created_at) VALUES ${valuesSql.join(',')};`,
+                      `WITH deltas AS (
+                         INSERT INTO host_events (id, host_id, seq, task_id, session_id, event_type, payload_json, created_at)
+                         VALUES ${valuesSql.join(',')} RETURNING seq
+                       )
+                       UPDATE hosts SET last_ack_seq = (SELECT MAX(seq) FROM deltas)
+                       WHERE id = '${hostId}';`,
                     );
                   } else {
                     ws.send(
@@ -869,12 +957,20 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
 
       // O-7: Evolver distilled rule landed strictly as `proposed` WITH validated declarativeCheck
       const learningsRes = await apiJson<{
-        items: Array<{ title: string; status: string; declarativeCheck?: Record<string, unknown> | null }>;
+        items: Array<{
+          title: string;
+          status: string;
+          slug: string;
+          targetPath: string;
+          declarativeCheck?: Record<string, unknown> | null;
+        }>;
       }>(`/api/learnings?projectId=${encodeURIComponent(projectId)}&scope=project`);
       const evolverRule = learningsRes.data.items.find((i) =>
         i.title.includes('流式事件提取严禁使用 500 行硬截断'),
       );
       expect(evolverRule).toBeTruthy();
+      expect(evolverRule?.targetPath).toBe(`.agents/rules/${evolverRuleSlug(evolverRule!.title)}.md`);
+      expect(evolverRule?.slug).toMatch(/^opt-6role-[a-f0-9]{20}$/);
       expect(evolverRule?.status).toBe('proposed');
       expect(evolverRule?.declarativeCheck).toMatchObject({
         pathPrefix: 'apps/cloud/src/learning/',
@@ -1124,6 +1220,7 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
           text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":94,"summary":"同步启动失败自动降级成功收口","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
         },
       ];
+      const discoveryScenario = [...scriptQueue];
       const runDStart = await apiJson<{ run: { id: string } }>(
         `/api/learnings/projects/${projectId}/feature-tree/run`,
         {
@@ -1333,6 +1430,100 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
         required: false,
         passed: true,
       });
+
+      const [scan, , plan, implement, review, test, feedback] = discoveryScenario;
+      const throughImplementation = [scan!, { text: plan!.text }, implement!];
+      const runScript = async (steps: ScriptStep[]) => {
+        mockDiffFiles = [];
+        scriptQueue = [...steps];
+        const launched = await apiJson<{ run: { id: string } }>(
+          `/api/learnings/projects/${projectId}/feature-tree/run`,
+          { method: 'POST', body: { nodeKey: 'hosts.pairing-wss-replay.hub-ackseq-isolation' } },
+        );
+        expect(launched.status).toBe(201);
+        return waitForRun(launched.data.run.id);
+      };
+      const failDiff = () => {
+        rejectNextDiff = true;
+      };
+      for (const [stage, steps] of [
+        ['scanning', [{ text: '<SCAN_REPORT_JSON>{"verdict":"HEALTHY_NOOP","findings":[]}</SCAN_REPORT_JSON>', onStart: failDiff }]],
+        ['planning', [scan!, { text: plan!.text, onStart: failDiff }]],
+        ['reviewing', [...throughImplementation, { text: review!.text, onStart: failDiff }]],
+        ['feedback', [...throughImplementation, review!, test!, { text: feedback!.text, onStart: failDiff }]],
+      ] as const) {
+        const held = await runScript([...steps]);
+        expect(held.status).toBe('review_ready');
+        expect(held.gateReport?.gate1Diff).toMatchObject({ passed: false, infraError: true, stage });
+        if (stage !== 'feedback') expect(held.gateReport?.preTesterProdHashes).toBeUndefined();
+        if (stage === 'reviewing') {
+          expect(held.gateReport?.preReviewerFileHashes).toHaveProperty(['apps/cloud/src/hosts/hub.ts']);
+        }
+        const merge = await apiJson(`/api/learnings/optimization-runs/${held.id}/dispose`, {
+          method: 'POST', body: { action: 'merge' },
+        });
+        expect(merge.status).toBeGreaterThanOrEqual(400);
+        const discard = await apiJson(`/api/learnings/optimization-runs/${held.id}/dispose`, {
+          method: 'POST', body: { action: 'discard' },
+        });
+        expect(discard.status).toBe(200);
+      }
+
+      // The tester restores one production edit to HEAD. Its PASS must trigger Gate 2 rework.
+      const [first] = implement!.setDiff!;
+      const second = { ...first!, path: 'apps/cloud/src/hosts/replay.ts', patch: '+// replay' };
+      const spec = JSON.parse(plan!.text.split('<PLAN_SPEC_JSON>')[1]!.split('</PLAN_SPEC_JSON>')[0]!);
+      const extendedPlan = {
+        text: '<PLAN_SPEC_JSON>' + JSON.stringify({
+          ...spec, allowedFiles: [first!.path, second.path],
+        }) + '</PLAN_SPEC_JSON>',
+      };
+      let repairPrompt = '';
+      let atReview = 0;
+      let atTest = 0;
+      const reverted = await runScript([
+        scan!, extendedPlan,
+        { ...implement!, setDiff: [first!, second] },
+        { ...review!, onStart: () => { atReview = diffRequests; } },
+        { ...test!, setDiff: [second], onStart: () => { atTest = diffRequests; } },
+        {
+          ...implement!,
+          setDiff: [first!, second],
+          onStart: (p) => { repairPrompt = p.initialPrompt ?? ''; },
+        },
+        review!, test!, feedback!,
+      ]);
+      expect(atTest - atReview).toBe(1);
+      expect(reverted.reworkRound).toBe(1);
+      expect(repairPrompt).toContain(first!.path);
+      expect(repairPrompt).toContain('生产源码文件');
+      expect(reverted.status).toBe('review_ready');
+      const discarded = await apiJson(`/api/learnings/optimization-runs/${reverted.id}/dispose`, {
+        method: 'POST', body: { action: 'discard' },
+      });
+      expect(discarded.status).toBe(200);
+
+      for (const role of ['reviewer', 'tester']) {
+        const malformed = role === 'reviewer'
+          ? '<REVIEW_VERDICT_JSON>{}</REVIEW_VERDICT_JSON>'
+          : '<TEST_VERDICT_JSON>{"verdict":"MAYBE","executedCommands":[]}</TEST_VERDICT_JSON>';
+        const prompts: string[] = [];
+        const badStep: ScriptStep = {
+          text: malformed,
+          onStart: (p) => prompts.push(p.initialPrompt ?? ''),
+        };
+        const failed = await runScript([
+          ...throughImplementation,
+          ...(role === 'tester' ? [review!] : []),
+          badStep,
+          badStep,
+        ]);
+        expect(failed.status).toBe('gate_failed');
+        expect(failed.gateReport?.malformedStageVerdict).toBe(role);
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1]).toEqual(prompts[0]);
+        expect(prompts[1]).toContain(role === 'reviewer' ? '</REVIEW_VERDICT_JSON>' : '</TEST_VERDICT_JSON>');
+      }
     } finally {
       hostWs?.close();
       await server.close();

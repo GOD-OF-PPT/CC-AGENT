@@ -67,7 +67,9 @@ import {
 } from './featureTree.js';
 import {
   CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS,
+  changedDiffPaths,
   evaluateGate2Invariants,
+  snapshotDiffHashes,
   isSafeRegexPattern,
   type DeclarativeLearningCheckItem,
 } from './gateInvariants.js';
@@ -1115,6 +1117,14 @@ function formatDiffFilePatch(rec: Record<string, unknown>): string {
   return '';
 }
 
+function readDiffBaseline(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (!Object.values(value).every((hash) => typeof hash === 'string' && /^[a-f0-9]{16}$/.test(hash))) {
+    return null;
+  }
+  return value as Record<string, string>;
+}
+
 function isCcAgentRepo(project: Pick<ProjectRow, 'name' | 'repoPath'>): boolean {
   return (
     project.name.toLowerCase().includes('cc-agent') ||
@@ -1412,8 +1422,23 @@ export class ProjectSelfOptimizationEngine {
   private readonly pushService?: PushService;
   private readonly bridge: ProjectOptimizerHostBridge;
   private readonly activeProjectLocks = new Set<string>();
+  private readonly pendingStarts = new Map<string, Promise<ProjectOptimizationRunView>>();
   private readonly verifyingRunIds = new Set<string>();
   private readonly disposingRunIds = new Set<string>();
+
+  // Publish the promise before the first DB read. Scheduled and manual launches share
+  // this flight through reconciliation, host handshake, insertion and failure cleanup.
+  private startOnce(projectId: string, launch: () => Promise<ProjectOptimizationRunView>) {
+    const pending = this.pendingStarts.get(projectId);
+    if (pending) return pending;
+    const start = Promise.resolve()
+      .then(launch)
+      .finally(() => {
+        this.pendingStarts.delete(projectId);
+      });
+    this.pendingStarts.set(projectId, start);
+    return start;
+  }
 
   constructor(deps: {
     db: AppDb;
@@ -2316,8 +2341,7 @@ export class ProjectSelfOptimizationEngine {
             eq(projectOptimizationRuns.projectId, project.id),
             eq(projectOptimizationRuns.status, 'review_ready'),
           ),
-        )
-        .limit(50),
+        ),
     ]);
     const pendingReviewNodeKeys = new Set(
       pendingReviewRows
@@ -3487,6 +3511,12 @@ export class ProjectSelfOptimizationEngine {
     ip?: string;
     userAgent?: string;
   }): Promise<ProjectOptimizationRunView> {
+    return this.startOnce(opts.projectId, () => this.startBroadDiscoveryScanInner(opts));
+  }
+
+  private async startBroadDiscoveryScanInner(
+    opts: Parameters<ProjectSelfOptimizationEngine['startBroadDiscoveryScan']>[0],
+  ): Promise<ProjectOptimizationRunView> {
     const [project] = await this.db
       .select()
       .from(projects)
@@ -3511,22 +3541,6 @@ export class ProjectSelfOptimizationEngine {
     }
 
     await this.reconcileStaleRuns(project.id).catch(() => {});
-
-    // Single-flight guard shared with sandbox repair runs
-    if (this.activeProjectLocks.has(project.id)) {
-      const [active] = await this.db
-        .select()
-        .from(projectOptimizationRuns)
-        .where(
-          and(
-            eq(projectOptimizationRuns.projectId, project.id),
-            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
-          ),
-        )
-        .orderBy(desc(projectOptimizationRuns.createdAt))
-        .limit(1);
-      if (active) return serializeProjectOptimizationRun(active);
-    }
 
     const [existingActive] = await this.db
       .select()
@@ -4117,6 +4131,12 @@ export class ProjectSelfOptimizationEngine {
     ip?: string;
     userAgent?: string;
   }): Promise<ProjectOptimizationRunView> {
+    return this.startOnce(opts.projectId, () => this.startIsolatedOptimizationRunInner(opts));
+  }
+
+  private async startIsolatedOptimizationRunInner(
+    opts: Parameters<ProjectSelfOptimizationEngine['startIsolatedOptimizationRun']>[0],
+  ): Promise<ProjectOptimizationRunView> {
     const [project] = await this.db
       .select()
       .from(projects)
@@ -4141,22 +4161,6 @@ export class ProjectSelfOptimizationEngine {
     }
 
     await this.reconcileStaleRuns(project.id).catch(() => {});
-
-    // Single-flight guard per project
-    if (this.activeProjectLocks.has(project.id)) {
-      const [active] = await this.db
-        .select()
-        .from(projectOptimizationRuns)
-        .where(
-          and(
-            eq(projectOptimizationRuns.projectId, project.id),
-            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
-          ),
-        )
-        .orderBy(desc(projectOptimizationRuns.createdAt))
-        .limit(1);
-      if (active) return serializeProjectOptimizationRun(active);
-    }
 
     const [existingActive] = await this.db
       .select()
@@ -4200,7 +4204,7 @@ export class ProjectSelfOptimizationEngine {
 
       // Ensure Feature Tree and pick target executable leaf (explicit L3 slice > L2 module auto-routes to best L3 slice > L1 domain > finding > cold-zone weighted auto pick)
       const [featureTree, pendingReviewRows] = await Promise.all([
-        this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(() => null),
+        this.ensureFeatureTree(project.id, { refreshSignals: true }),
         this.db
           .select({ featureNodeKey: projectOptimizationRuns.featureNodeKey })
           .from(projectOptimizationRuns)
@@ -4209,16 +4213,16 @@ export class ProjectSelfOptimizationEngine {
               eq(projectOptimizationRuns.projectId, project.id),
               eq(projectOptimizationRuns.status, 'review_ready'),
             ),
-          )
-          .limit(50)
-          .catch(() => [] as Array<{ featureNodeKey: string | null }>),
+          ),
       ]);
       const pendingReviewNodeKeys = new Set(
         pendingReviewRows
           .map((r) => r.featureNodeKey)
           .filter((k): k is string => typeof k === 'string' && k.trim().length > 0),
       );
-      const allNodes = featureTree ? flattenFeatureTreeNodes(featureTree) : [];
+      const allNodes = flattenFeatureTreeNodes(featureTree);
+      const activePipelineMode: ProjectPipelineMode =
+        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
       let chosenFeatureNode: ProjectFeatureNodeView | null = null;
       let nodeSelectionReason: string | null = null;
 
@@ -4234,10 +4238,9 @@ export class ProjectSelfOptimizationEngine {
             allowCooldownFallback: true,
             pendingReviewNodeKeys,
           });
-          chosenFeatureNode = pickedChild?.node ?? directMatch.children[0] ?? directMatch;
-          nodeSelectionReason = pickedChild
-            ? `模块定向巡检 → 路由至优先 L3 切片（${pickedChild.reason}）`
-            : '模块定向巡检 → 路由至 L3 切片';
+          if (!pickedChild) throw new Error('No available feature slice in this module');
+          chosenFeatureNode = pickedChild.node;
+          nodeSelectionReason = `模块定向巡检 → 路由至优先 L3 切片（${pickedChild.reason}）`;
         } else {
           chosenFeatureNode = directMatch;
           nodeSelectionReason =
@@ -4270,19 +4273,13 @@ export class ProjectSelfOptimizationEngine {
         const rawKey =
           fileMatchedKey || leadFinding?.featureNodeKey || null;
         const matched = rawKey ? (allNodes.find((n) => n.nodeKey === rawKey) ?? null) : null;
-        chosenFeatureNode =
-          matched && matched.children && matched.children.length > 0
-            ? (selectNextFeatureNodeForScan(allNodes, {
-                parentNodeKey: matched.nodeKey,
-                allowCooldownFallback: true,
-                pendingReviewNodeKeys,
-              })?.node ?? matched.children[0] ?? matched)
-            : (matched ??
-              selectNextFeatureNodeForScan(allNodes, {
-                allowCooldownFallback: true,
-                pendingReviewNodeKeys,
-              })?.node ??
-              null);
+        const parentNodeKey = matched?.children?.length ? matched.nodeKey : null;
+        const candidates = matched && !parentNodeKey ? [matched] : allNodes;
+        chosenFeatureNode = selectNextFeatureNodeForScan(candidates, {
+          parentNodeKey,
+          allowCooldownFallback: true,
+          pendingReviewNodeKeys,
+        })?.node ?? null;
         nodeSelectionReason = '围绕待修问题池关联功能节点';
       } else if (allNodes.length > 0) {
         const picked = selectNextFeatureNodeForScan(allNodes, {
@@ -4294,13 +4291,13 @@ export class ProjectSelfOptimizationEngine {
           nodeSelectionReason = picked.reason;
         }
       }
+      if (!chosenFeatureNode && activePipelineMode === 'multi_agent_6role') {
+        throw new Error('No available feature node for this scan');
+      }
       const activeMicroSpecCard: FeatureMicroSpecCard | null = chosenFeatureNode?.microSpec ?? null;
       const siblingMicroSpecs: SiblingMicroSpecSummary[] = chosenFeatureNode
         ? buildSiblingMicroSpecSummaries(allNodes, chosenFeatureNode)
         : [];
-
-      const activePipelineMode: ProjectPipelineMode =
-        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
 
       const dims = this.bridge.getAuditDimensions();
       let explicitDimSlug = opts.auditDimensionSlug ?? null;
@@ -5228,19 +5225,26 @@ export class ProjectSelfOptimizationEngine {
       }
       try {
         const diff = await this.taskService.getDiff(candidateTask);
-        const diffFiles = (Array.isArray(diff.files) ? diff.files : []).map((f) => {
+        if (!Array.isArray(diff.files)) throw new Error('invalid_diff_files');
+        if (!diff.files.length && (diff.totalAdditions || diff.totalDeletions)) {
+          throw new Error('incomplete_diff_files');
+        }
+        const diffFiles = diff.files.map((f) => {
           const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
+          const path = rec.path ?? rec.filePath ?? rec.newPath;
+          if (typeof path !== 'string') throw new Error('invalid_diff_path');
           return {
-            path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '')
-              .trim()
-              .replace(/\\/g, '/'),
+            path: path.trim().replace(/\\/g, '/'),
             status: typeof rec.status === 'string' ? rec.status : undefined,
             patch: formatDiffFilePatch(rec),
             additions: Number(rec.additions ?? 0),
             deletions: Number(rec.deletions ?? 0),
           };
         });
-        const touchedPaths = diffFiles.map((f) => f.path).filter(Boolean);
+        const touchedPaths = diffFiles.map((f) => f.path);
+        if (touchedPaths.includes('') || new Set(touchedPaths).size !== touchedPaths.length) {
+          throw new Error('invalid_diff_paths');
+        }
         return {
           diffFiles,
           touchedPaths,
@@ -5258,6 +5262,22 @@ export class ProjectSelfOptimizationEngine {
             (err instanceof Error ? err.message : String(err)).slice(0, 300) || 'get_diff_failed',
         };
       }
+    };
+
+    const holdForDiffInspection = async (error: string) => {
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'review_ready',
+          pipelineStage: 'settled',
+          summary: `阶段 ${activeStage} 无法核验 Diff（${error.slice(0, 120)}），已保留沙箱和原始基线待检查`,
+          gateReportJson: sanitizePgValue(stripEphemeralGateFields({
+            ...prevGateReport,
+            gate1Diff: { passed: false, infraError: true, error, stage: activeStage },
+          })) as Record<string, unknown>,
+          completedAt: new Date(),
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
     };
 
     const finalizeStage6Disposal = async (
@@ -5296,12 +5316,7 @@ export class ProjectSelfOptimizationEngine {
 
       // Record distilled engineering lesson into `learning_items` (`proposed` project rule) when Evolver surfaced one
       if (evolverFeedback?.lessonTitle && evolverFeedback?.lessonRuleMarkdown) {
-        const slugBase = evolverFeedback.lessonTitle
-          .toLowerCase()
-          .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
-          .replace(/^-|-$/g, '')
-          .slice(0, 48);
-        const slug = `opt-6role-${slugBase || crypto.randomUUID().slice(0, 8)}`;
+        const slug = evolverRuleSlug(evolverFeedback.lessonTitle);
         const validatedDeclCheck =
           evolverFeedback.lessonDeclarativeCheck &&
           isSafeRegexPattern(evolverFeedback.lessonDeclarativeCheck.regex).ok
@@ -5772,6 +5787,27 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationRuns.id, run.id));
     };
 
+    // Failed feedback sessions also reach disposal and must preserve the verified edits.
+    if (activeStage === 'feedback') {
+      const verified = prevGateReport.verifiedDiffMeta as { fileHashes?: unknown } | null;
+      const baseline = readDiffBaseline(verified?.fileHashes);
+      const probe = await fetchNormalizedDiff();
+      if (probe.diffError || !baseline) {
+        await holdForDiffInspection(probe.diffError || 'missing_verified_diff');
+        return true;
+      }
+      const changed = changedDiffPaths(baseline, snapshotDiffHashes(probe.diffFiles));
+      if (changed.length) {
+        await abortPipelineWithStageFailure(
+          'evolver',
+          'EVOLVER_MUTATED_WORKTREE',
+          '反馈阶段修改了已验证文件，已拦截处置并回收沙箱',
+          { readOnlyMutation: { role: 'evolver', files: changed.slice(0, 12) } },
+        );
+        return true;
+      }
+    }
+
     // ==================== Handle Role Failure with 1-Time Fallback Retry ====================
     if (info.status === 'failed') {
       if (activeStage === 'feedback') {
@@ -5814,7 +5850,13 @@ export class ProjectSelfOptimizationEngine {
     if (activeStage === 'scanning') {
       let scanReport = parseScanReportFromText(fullAssistantText);
       const probe = await fetchNormalizedDiff();
-      if (scanReport && probe.touchedPaths.length > 0) {
+      if (probe.diffError) {
+        await holdForDiffInspection(probe.diffError);
+        return true;
+      }
+      if (probe.touchedPaths.length > 0) {
+        // Legacy direct edits without a scan artifact still require the caller's four gates.
+        if (!scanReport) return false;
         await abortPipelineWithStageFailure(
           'scanner',
           'SCANNER_MUTATED_WORKTREE',
@@ -5824,10 +5866,6 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
       if (!scanReport) {
-        if (probe.diffError !== null || probe.touchedPaths.length > 0) {
-          // Legacy single-turn mock harness or direct-edit turn -> delegate seamlessly to 4-Gate verifier
-          return false;
-        }
         if (fullAssistantText.trim().length === 0) {
           if (
             await tryRetryStageOnce(
@@ -6071,6 +6109,10 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 2: ② Architect ====================
     if (activeStage === 'planning') {
       const archProbe = await fetchNormalizedDiff();
+      if (archProbe.diffError) {
+        await holdForDiffInspection(archProbe.diffError);
+        return true;
+      }
       if (archProbe.touchedPaths.length > 0) {
         await abortPipelineWithStageFailure(
           'architect',
@@ -6379,22 +6421,7 @@ export class ProjectSelfOptimizationEngine {
             .where(eq(projectOptimizationRuns.id, run.id));
           return true;
         }
-        const holdReason = `阶段 ③ 获取沙箱 Diff 异常（${diffError.slice(0, 120)}），已保留沙箱待人工检查`;
-        await this.db
-          .update(projectOptimizationRuns)
-          .set({
-            status: 'review_ready',
-            pipelineStage: 'settled',
-            summary: holdReason,
-            gateReportJson: sanitizePgValue(
-              stripEphemeralGateFields({
-                ...prevGateReport,
-                gate1Diff: { passed: false, infraError: true, error: diffError },
-              }),
-            ) as Record<string, unknown>,
-            completedAt: new Date(),
-          })
-          .where(eq(projectOptimizationRuns.id, run.id));
+        await holdForDiffInspection(diffError);
         return true;
       }
 
@@ -6500,15 +6527,7 @@ export class ProjectSelfOptimizationEngine {
             ['CLAUDE.md', 'GEMINI.md', ...coChangeCompanions],
           )
         : [];
-      const preReviewerFileHashes: Record<string, string> = {};
-      for (const df of diffFiles) {
-        if (!df.path) continue;
-        preReviewerFileHashes[df.path] = crypto
-          .createHash('sha256')
-          .update(df.patch)
-          .digest('hex')
-          .slice(0, 16);
-      }
+      const preReviewerFileHashes = snapshotDiffHashes(diffFiles);
 
       const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
         ? (prevGateReport.deferredSameSliceTitles as unknown[])
@@ -6634,21 +6653,8 @@ export class ProjectSelfOptimizationEngine {
           ? (prevGateReport.lastReviewedFileHashes as Record<string, string>)
           : null;
       const prevReworkSource = prevGateReport.lastReworkSource;
-      const computeDeltaFiles = (baselineHashes: Record<string, string>): string[] => {
-        const delta: string[] = [];
-        const currentPathSet = new Set(Object.keys(preReviewerFileHashes));
-        for (const [p, h] of Object.entries(preReviewerFileHashes)) {
-          if (baselineHashes[p] !== h) {
-            delta.push(p);
-          }
-        }
-        for (const prevPath of Object.keys(baselineHashes)) {
-          if (!currentPathSet.has(prevPath)) {
-            delta.push(prevPath);
-          }
-        }
-        return delta;
-      };
+      const computeDeltaFiles = (baselineHashes: Record<string, string>) =>
+        changedDiffPaths(baselineHashes, preReviewerFileHashes);
       const prevReworkIssuesList = Array.isArray(prevGateReport.lastReworkIssues)
         ? (prevGateReport.lastReworkIssues as unknown[])
             .filter((x): x is string => typeof x === 'string')
@@ -6804,37 +6810,24 @@ export class ProjectSelfOptimizationEngine {
       const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
         ? (prevGateReport.outOfScopeFiles as string[])
         : [];
-      const preReviewerHashes =
-        prevGateReport.preReviewerFileHashes &&
-        typeof prevGateReport.preReviewerFileHashes === 'object'
-          ? (prevGateReport.preReviewerFileHashes as Record<string, string>)
-          : null;
+      const preReviewerHashes = readDiffBaseline(prevGateReport.preReviewerFileHashes);
       const postReviewDiff = await fetchNormalizedDiff();
-      if (preReviewerHashes && !postReviewDiff.diffError) {
-        const reviewerMutatedFiles: string[] = [];
-        const currentByPath = new Map<string, string>();
-        for (const df of postReviewDiff.diffFiles) {
-          if (!df.path) continue;
-          const h = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
-          currentByPath.set(df.path, h);
-          if (preReviewerHashes[df.path] !== h) {
-            reviewerMutatedFiles.push(df.path);
-          }
-        }
-        for (const prevPath of Object.keys(preReviewerHashes)) {
-          if (!currentByPath.has(prevPath)) {
-            reviewerMutatedFiles.push(prevPath);
-          }
-        }
-        if (reviewerMutatedFiles.length > 0) {
-          await abortPipelineWithStageFailure(
-            'reviewer',
-            'REVIEWER_MUTATED_WORKTREE',
-            `④ 审核 Agent 越权修改了工作区文件（${reviewerMutatedFiles.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
-            { readOnlyMutation: { role: 'reviewer', files: reviewerMutatedFiles.slice(0, 12) } },
-          );
-          return true;
-        }
+      if (postReviewDiff.diffError || !preReviewerHashes) {
+        await holdForDiffInspection(postReviewDiff.diffError || 'missing_reviewer_baseline');
+        return true;
+      }
+      const reviewerMutatedFiles = changedDiffPaths(
+        preReviewerHashes,
+        snapshotDiffHashes(postReviewDiff.diffFiles),
+      );
+      if (reviewerMutatedFiles.length > 0) {
+        await abortPipelineWithStageFailure(
+          'reviewer',
+          'REVIEWER_MUTATED_WORKTREE',
+          `④ 审核 Agent 越权修改了工作区文件（${reviewerMutatedFiles.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
+          { readOnlyMutation: { role: 'reviewer', files: reviewerMutatedFiles.slice(0, 12) } },
+        );
+        return true;
       }
       const parsedReview = parseReviewVerdictFromText(fullAssistantText);
       if (!parsedReview) {
@@ -7058,7 +7051,7 @@ export class ProjectSelfOptimizationEngine {
             gatePatch: {
               lastReviewVerdict: reviewVerdict,
               lastReviewedRound: reworkRound,
-              lastReviewedFileHashes: preReviewerHashes ?? {},
+              lastReviewedFileHashes: preReviewerHashes,
               lastReworkSource: 'reviewer',
               lastReworkIssues: cappedReworkIssues,
               reviewerReworkRound: nextReviewerRound,
@@ -7163,26 +7156,16 @@ export class ProjectSelfOptimizationEngine {
       }
 
       // Reviewer PASS (native PASS or final-round non-blocker convergence) ->
-      // Bank any secondary deferredFindings into backlog immediately, then snapshot prod hashes & launch ⑤ Tester.
+      // Bank secondary deferred findings before launching the tester.
       const stage4PassDeferredInserted = await ingestReviewerDeferred(
         reviewVerdict.deferredFindings ?? [],
       );
       const totalDiscoveredAfterStage4 = priorDiscoveredStage4 + stage4PassDeferredInserted;
-      const { diffFiles, touchedPaths } = await fetchNormalizedDiff();
-      const preTesterProdHashes: Record<string, string> = {};
-      const approvedAllHashes: Record<string, string> = {};
-      for (const df of diffFiles) {
-        if (!df.path) continue;
-        const hash = crypto
-          .createHash('sha256')
-          .update(df.patch)
-          .digest('hex')
-          .slice(0, 16);
-        approvedAllHashes[df.path] = hash;
-        if (!isTestFilePath(df.path)) {
-          preTesterProdHashes[df.path] = hash;
-        }
-      }
+      // Pass the exact approved snapshot to the tester, even if the host changes mid-handoff.
+      const { touchedPaths } = postReviewDiff;
+      const preTesterProdHashes = Object.fromEntries(
+        Object.entries(preReviewerHashes).filter(([path]) => !isTestFilePath(path)),
+      );
 
       const microSpecTier1Cmds = (activeMicroSpecCard?.tier1VerifyCommands ?? []).filter(
         (c) => !isForbiddenPerSliceSlowE2eCommand(c),
@@ -7252,7 +7235,7 @@ export class ProjectSelfOptimizationEngine {
           reviewVerdict,
           preTesterProdHashes,
           lastApprovedReviewRound: reworkRound,
-          lastApprovedFileHashes: preReviewerHashes ?? approvedAllHashes,
+          lastApprovedFileHashes: preReviewerHashes,
           lastReworkSource: null,
           lastReworkIssues: [],
           ...(promotedFromFinalRoundNonBlocker ? { reviewerFinalRoundPromoted: true } : {}),
@@ -7307,40 +7290,14 @@ export class ProjectSelfOptimizationEngine {
 
       const { diffFiles, touchedPaths, totalAdditions, totalDeletions, diffError } =
         await fetchNormalizedDiff();
-      if (diffError) {
-        const holdReason = `⑤ 测试后获取 Diff 异常（${diffError.slice(0, 120)}），已保留隔离沙箱待人工检查`;
-        await this.db
-          .update(projectOptimizationRuns)
-          .set({
-            status: 'review_ready',
-            pipelineStage: 'settled',
-            summary: holdReason,
-            gateReportJson: sanitizePgValue(
-              stripEphemeralGateFields({
-                ...prevGateReport,
-                testVerdict,
-                gate1Diff: { passed: false, infraError: true, error: diffError },
-              }),
-            ) as Record<string, unknown>,
-            completedAt: new Date(),
-          })
-          .where(eq(projectOptimizationRuns.id, run.id));
+      const before = readDiffBaseline(prevGateReport.preTesterProdHashes);
+      if (diffError || !before) {
+        await holdForDiffInspection(diffError || 'missing_tester_baseline');
         return true;
       }
-
-      // Guard: ⑤ Tester must NOT modify production files beyond what ④ Reviewer approved
-      const preTesterProdHashes =
-        prevGateReport.preTesterProdHashes && typeof prevGateReport.preTesterProdHashes === 'object'
-          ? (prevGateReport.preTesterProdHashes as Record<string, string>)
-          : {};
-      const testerMutatedProdFiles: string[] = [];
-      for (const df of diffFiles) {
-        if (!df.path || isTestFilePath(df.path)) continue;
-        const hash = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
-        if (preTesterProdHashes[df.path] !== hash) {
-          testerMutatedProdFiles.push(df.path);
-        }
-      }
+      const testedHashes = snapshotDiffHashes(diffFiles);
+      const testerMutatedProdFiles = changedDiffPaths(before, testedHashes)
+        .filter((path) => !isTestFilePath(path));
 
       const diffSnapshot = diffFiles
         .filter((f) => Boolean(f.path))
@@ -7540,6 +7497,7 @@ export class ProjectSelfOptimizationEngine {
         testVerdict,
         diffSnapshot,
         verifiedDiffMeta: {
+          fileHashes: testedHashes,
           touchedPaths,
           totalAdditions,
           totalDeletions,
@@ -9204,6 +9162,10 @@ export class ProjectSelfOptimizationEngine {
     const trimmedNote = opts?.note?.trim() || '';
 
     if (action === 'merge') {
+      const report = run.gateReportJson as { gate1Diff?: { infraError?: boolean } } | null;
+      if (report?.gate1Diff?.infraError) {
+        throw new Error('沙箱 Diff 尚未核验，禁止合入');
+      }
       try {
         await this.releaseCandidateSessions(candidateTask, 'optimizer_manual_merge');
         const res = await this.taskService.finishTask(
@@ -9454,7 +9416,7 @@ export class ProjectSelfOptimizationEngine {
     // Group isomorphic learnings across distinct canonical repositories
     interface Cluster {
       members: typeof eligible;
-      repoKeys: Map<string, string>;
+      sources: ProjectRow[];
       tokens: Set<string>;
       slugStem: string;
     }
@@ -9470,8 +9432,7 @@ export class ProjectSelfOptimizationEngine {
       const stem = normalizeStem(item.slug);
       const tokens = extractSemanticTokens(`${item.title} ${item.fixSummary} ${item.problemSummary}`);
       const projRow = projById.get(item.projectId!);
-      const repoKey = projRow ? canonicalProjectRepoKey(projRow) : `proj:${item.projectId!}`;
-      const repoDisplayName = projRow?.name?.trim() || item.projectId!;
+      if (!projRow) continue;
       let matched: Cluster | null = null;
       for (const cl of clusters) {
         if (cl.members[0]?.kind !== item.kind) continue;
@@ -9483,14 +9444,12 @@ export class ProjectSelfOptimizationEngine {
       }
       if (matched) {
         matched.members.push(item);
-        if (!matched.repoKeys.has(repoKey)) {
-          matched.repoKeys.set(repoKey, repoDisplayName);
-        }
+        matched.sources.push(projRow);
         for (const t of tokens) matched.tokens.add(t);
       } else {
         clusters.push({
           members: [item],
-          repoKeys: new Map([[repoKey, repoDisplayName]]),
+          sources: [projRow],
           tokens,
           slugStem: stem,
         });
@@ -9504,7 +9463,8 @@ export class ProjectSelfOptimizationEngine {
         .trim();
 
     for (const cl of clusters) {
-      if (cl.repoKeys.size < 2) continue;
+      const repoKeys = independentLearningSources(cl.sources);
+      if (repoKeys.size < 2) continue;
       const rep = cl.members[0]!;
       const promotedSlug = `promoted-${cl.slugStem}`.slice(0, 72);
       if (existingGlobalSlugs.has(promotedSlug) || existingGlobalSlugs.has(cl.slugStem)) continue;
@@ -9512,7 +9472,7 @@ export class ProjectSelfOptimizationEngine {
         continue;
       }
 
-      const sourceProjectNames = Array.from(cl.repoKeys.values());
+      const sourceProjectNames = Array.from(repoKeys.values());
       const cleanTitle = stripProjectPaths(rep.title);
       const cleanProblem = stripProjectPaths(rep.problemSummary || `在多个项目（${sourceProjectNames.join(' / ')}）中重复出现的同类问题`);
       const cleanRoot = stripProjectPaths(rep.rootCause || '跨项目复现的通用工程/边界模式');
@@ -9521,7 +9481,7 @@ export class ProjectSelfOptimizationEngine {
       const bodyLines = [
         `# ${isSkill ? '跨项目晋升技能' : '跨项目晋升护栏'}：${cleanTitle}`,
         '',
-        `- **来源项目验证**：${sourceProjectNames.join('、')}（共 ${cl.repoKeys.size} 个独立项目实证有效）`,
+        `- **来源项目验证**：${sourceProjectNames.join('、')}（共 ${repoKeys.size} 个独立项目实证有效）`,
         `- **共性现象**：${cleanProblem}`,
         `- **根因**：${cleanRoot}`,
         `- **通用执行约定**：${cleanFix}`,
@@ -9564,43 +9524,84 @@ export class ProjectSelfOptimizationEngine {
   }
 }
 
-/**
- * Collapses multi-host registrations of the same Git repository (e.g. `CC-AGENT` on Mac and
- * `cc-agent` on Windows, or matching `githubRepo`) into one canonical repository identity so
- * cross-project promotion requires genuinely independent repositories.
- */
-export function canonicalProjectRepoKey(project: {
+// Shared with approval of historical opt-6role-<Chinese slug> proposals. Keep
+// the old normalized key when representable, but never hash a truncated prefix.
+export function evolverRuleSlug(title: string): string {
+  const stem = title.toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const seed = stem && stem.length <= 48 ? 'opt-6role-' + stem : title;
+  return 'opt-6role-' + crypto.createHash('sha256').update(seed).digest('hex').slice(0, 20);
+}
+
+interface RepoIdentity {
   id: string;
   name?: string | null;
   repoPath?: string | null;
   githubRepo?: string | null;
-}): string {
-  const gh = (project.githubRepo ?? '')
+}
+
+function githubIdentity(project: RepoIdentity): string | null {
+  const repo = (project.githubRepo ?? '')
     .trim()
-    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
+    .toLowerCase()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//, '')
+    .replace(/^(?:ssh:\/\/)?git@github\.com[:/]/, '')
     .replace(/^\/+|\/+$/g, '')
-    .toLowerCase();
-  if (gh) return `gh:${gh}`;
+    .replace(/\.git$/, '');
+  return /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(repo) ? repo : null;
+}
 
-  const normalizeSlug = (raw: string): string =>
-    raw
-      .trim()
-      .replace(/\.git$/i, '')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
-      .replace(/^-+|-+$/g, '');
+function repoAlias(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.git$/, '')
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
 
-  const nameSlug = normalizeSlug(project.name ?? '');
-  if (nameSlug) return `repo:${nameSlug}`;
+function localRepoAliases(project: RepoIdentity): string[] {
+  const path = (project.repoPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return [repoAlias(project.name ?? ''), repoAlias(path.slice(path.lastIndexOf('/') + 1))].filter(Boolean);
+}
 
-  const cleanPath = (project.repoPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  const base = cleanPath.slice(cleanPath.lastIndexOf('/') + 1);
-  const pathSlug = normalizeSlug(base);
-  if (pathSlug) return `repo:${pathSlug}`;
+// Keep host routing owner-qualified. A local alias is evidence for deduplication only,
+// never authorization to execute on a different owner's checkout.
+export function canonicalProjectRepoKey(project: RepoIdentity): string {
+  const github = githubIdentity(project);
+  if (github) return 'gh:' + github;
+  const [alias] = localRepoAliases(project);
+  return alias ? 'repo:' + alias : 'proj:' + project.id;
+}
 
-  return `proj:${project.id}`;
+export function independentLearningSources(sources: readonly RepoIdentity[]): Map<string, string> {
+  const repos = new Map<string, string>();
+  const knownAliases = new Set<string>();
+  const localGroups: Set<string>[] = [];
+  for (const source of sources) {
+    const remote = githubIdentity(source);
+    const aliases = localRepoAliases(source);
+    if (remote) {
+      repos.set('gh:' + remote, remote);
+      knownAliases.add(repoAlias(remote.split('/')[1]!));
+      for (const alias of aliases) knownAliases.add(alias);
+    } else if (aliases.length) {
+      // A renamed local registration can connect two aliases, in either input order.
+      const group = new Set(aliases);
+      for (let i = localGroups.length - 1; i >= 0; i--) {
+        const existing = localGroups[i]!;
+        if (!aliases.some((alias) => existing.has(alias))) continue;
+        for (const alias of existing) group.add(alias);
+        localGroups.splice(i, 1);
+      }
+      localGroups.push(group);
+    }
+  }
+  for (const group of localGroups) {
+    const aliases = [...group].sort();
+    if (aliases.some((alias) => knownAliases.has(alias))) continue;
+    const alias = aliases[0]!;
+    repos.set('repo:' + alias, alias);
+  }
+  return repos;
 }
 
 function buildPromotedSkillDescription(slug: string, title: string, fixSummary: string): string {

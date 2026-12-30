@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -463,12 +464,17 @@ export const externalSessions = pgTable(
     externalId: text('external_id').notNull(),
     title: text('title').notNull(),
     cwd: text('cwd'),
+    harvestAttemptAt: timestamp('harvest_attempt_at', { withTimezone: true }),
+    harvestedAtExt: timestamp('harvested_at_ext', { withTimezone: true }),
     updatedAtExt: timestamp('updated_at_ext', { withTimezone: true }).notNull(),
     activeWriting: boolean('active_writing').notNull().default(false),
     summaryJson: jsonb('summary_json').$type<Record<string, unknown>>().notNull().default({}),
     syncedAt: timestamp('synced_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    index('idx_external_sessions_harvest_queue')
+      .on(table.hostId, table.harvestAttemptAt.asc().nullsFirst(), table.updatedAtExt, table.id)
+      .where(sql`${table.harvestedAtExt} IS DISTINCT FROM ${table.updatedAtExt}`),
     uniqueIndex('uq_external_sessions_host_harness_ext').on(
       table.hostId,
       table.harness,
@@ -496,7 +502,7 @@ export const workflowRuns = pgTable(
     id: text('id').primaryKey(),
     workflowId: text('workflow_id')
       .notNull()
-      .references(() => workflows.id, { onDelete: 'cascade' }),
+      .references(() => workflows.id, { onDelete: 'restrict' }),
     taskId: text('task_id')
       .notNull()
       .references(() => tasks.id, { onDelete: 'cascade' }),
@@ -930,6 +936,8 @@ export const learningItems = pgTable(
     confidence: integer('confidence').notNull().default(85),
     hitCount: integer('hit_count').notNull().default(1),
     evidenceJson: jsonb('evidence_json').$type<unknown[]>().notNull().default([]),
+    proposalForId: text('proposal_for_id'),
+    proposalBaseRevisionId: text('proposal_base_revision_id'),
     currentRevisionId: text('current_revision_id'),
     injectionTier: text('injection_tier').notNull().default('turn1_core'), // 'turn1_core' | 'domain_triggered' | 'on_demand_skill'
     triggerGlobsJson: jsonb('trigger_globs_json').$type<string[]>().notNull().default([]),
@@ -947,6 +955,15 @@ export const learningItems = pgTable(
     index('idx_learning_items_scope_status').on(table.scope, table.status),
     uniqueIndex('uq_learning_items_scope_kind_slug').on(table.scopeKey, table.kind, table.slug),
   ],
+);
+
+export const learningArcCredits = pgTable(
+  'learning_arc_credits',
+  {
+    arcKey: text('arc_key').notNull(),
+    learningItemId: text('learning_item_id').notNull().references(() => learningItems.id, { onDelete: 'cascade' }),
+  },
+  (table) => [uniqueIndex('uq_learning_arc_credit').on(table.arcKey, table.learningItemId)],
 );
 
 export const learningEpisodes = pgTable(
@@ -1028,11 +1045,17 @@ export const learningRevisions = pgTable(
     fixSummary: text('fix_summary').notNull().default(''),
     contentMarkdown: text('content_markdown').notNull().default(''),
     declarativeCheckJson: jsonb('declarative_check_json').$type<Record<string, unknown> | null>(),
+    snapshotMetaJson: jsonb('snapshot_meta_json').$type<{
+      problemSummary: string;
+      rootCause: string;
+      injectionTier: string;
+      triggerGlobsJson: string[];
+    }>(),
     gateReportJson: jsonb('gate_report_json').$type<Record<string, unknown>>().notNull().default({}),
     createdBy: text('created_by').notNull().default('system'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_learning_revisions_item_ver').on(table.learningItemId, table.versionNo)],
+  (table) => [uniqueIndex('uq_learning_revisions_item_ver').on(table.learningItemId, table.versionNo)],
 );
 
 export const sessionLearningAttributions = pgTable(
@@ -1338,6 +1361,7 @@ export const schema = {
   modelPricingOverrides,
   subscriptionPlanConfigs,
   learningItems,
+  learningArcCredits,
   learningEpisodes,
   selfEvolutionConfig,
   learningRevisions,

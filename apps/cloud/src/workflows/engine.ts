@@ -5,7 +5,7 @@ import {
   type PermissionLevel,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notExists } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import { isDroidCoreModel } from '../channels/factorySubscription.js';
 import type { ModelChannelService } from '../channels/service.js';
@@ -427,7 +427,25 @@ const BUILTIN_WORKFLOW_TEMPLATES = [
   },
 ] as const;
 
+// Engines created for restart scans share transition ownership with the live engine on this DB.
+const transitionsByDb = new WeakMap<AppDb, Set<string>>();
+const launchesByDb = new WeakMap<AppDb, Set<string>>();
+const MAX_AUTOMATIC_ROUNDS = 50;
+
+export function parseWorkflowVerdict(text: string): 'PASS' | 'NEEDS_CHANGES' | 'INVALID_VERDICT' {
+  const lines = text.trim().split(/\r?\n/).map(line => line.trim());
+  const declarations = lines.filter(line => /VERDICT\s*[:：]|审查通过|需要修改|审查未通过|未通过审查/i.test(line));
+  const final = lines.at(-1);
+  if (declarations.length !== 1 || declarations[0] !== final || !final) return 'INVALID_VERDICT';
+  // A quoted declaration, example or unmatched code fence cannot act as a decision.
+  if (lines.slice(0, -1).filter(line => /^(?:```|~~~)/.test(line)).length % 2) return 'INVALID_VERDICT';
+  if (/^(?:VERDICT:\s*PASS|审查通过)$/i.test(final)) return 'PASS';
+  if (/^(?:VERDICT:\s*NEEDS_CHANGES|需要修改|审查未通过)$/i.test(final)) return 'NEEDS_CHANGES';
+  return 'INVALID_VERDICT';
+}
+
 interface ActiveStepTracker {
+  sessionId: string;
   workflowRunId: string;
   stepRunId: string;
   taskId: string;
@@ -447,7 +465,9 @@ export class WorkflowEngine {
   private teamService: TeamService | null = null;
   private channelService: ModelChannelService | null = null;
   private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
-  private readonly reconcilingRunIds = new Set<string>();
+  private readonly reconcilingRunIds: Set<string>;
+  private readonly settlingSteps = new Set<string>();
+  private readonly pendingLaunches: Set<string>;
   private readonly switchingTasks = new Set<string>();
   private readonly handledAutoSwitchSessions = new Set<string>();
 
@@ -460,6 +480,10 @@ export class WorkflowEngine {
     push: PushService,
   ) {
     this.db = db;
+    this.reconcilingRunIds = transitionsByDb.get(db) ?? new Set();
+    transitionsByDb.set(db, this.reconcilingRunIds);
+    this.pendingLaunches = launchesByDb.get(db) ?? new Set();
+    launchesByDb.set(db, this.pendingLaunches);
     this.hub = hub;
     this.taskService = taskService;
     this.sessionService = sessionService;
@@ -469,6 +493,7 @@ export class WorkflowEngine {
     this.hub.onHostOnline?.((hostId, meta) => {
       void this.reconcileRunningWorkflows(hostId, {
         hostProcessRestarted: Boolean(meta?.processRestarted),
+        restartBoundary: new Date(),
       }).catch(() => {});
     });
     this.sessionService.onSoftBudgetExceeded(({ taskId, sessionId }) => {
@@ -476,11 +501,11 @@ export class WorkflowEngine {
         const switched = await this.maybeAutoSwitch(taskId, sessionId);
         if (!switched && sessionId) {
           const tracker = this.activeStepsBySession.get(sessionId);
-          if (tracker) {
+          if (tracker && await this.ownsStep(tracker)) {
             this.activeStepsBySession.delete(sessionId);
             const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
             if (task) {
-              await this.sessionService.interruptTask(task, 'system:quota_pause').catch(() => {});
+              await this.sessionService.interruptTask(task, 'system:quota_pause', tracker.sessionId).catch(() => {});
             }
             await this.pauseWorkflowRunForQuota(
               tracker.workflowRunId,
@@ -518,7 +543,9 @@ export class WorkflowEngine {
     const out: string[] = [];
     for (const r of evRows) {
       const p = (r.payloadJson ?? {}) as Record<string, unknown>;
-      if (p.role !== 'user' && typeof p.text === 'string' && p.text) out.push(p.text);
+      if (p.role !== 'assistant' || typeof p.text !== 'string' || !p.text) continue;
+      if (p.delta && out.length) out[out.length - 1] += p.text;
+      else out.push(p.text);
     }
     return out;
   }
@@ -538,13 +565,14 @@ export class WorkflowEngine {
       .from(workflowRuns)
       .where(and(eq(workflowRuns.id, activeStepRun.workflowRunId), eq(workflowRuns.status, 'running')))
       .limit(1);
-    if (!run) return null;
+    if (!run || run.currentStepIndex !== activeStepRun.stepIndex) return null;
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
     if (!task) return null;
     const steps = await this.loadWorkflowStepsForTask(task, run.workflowId);
     if (steps.length === 0) return null;
     const collectedText = await this.loadPersistedSessionAssistantText(sessionId);
     const tracker: ActiveStepTracker = {
+      sessionId,
       workflowRunId: run.id,
       stepRunId: activeStepRun.id,
       taskId: task.id,
@@ -553,6 +581,9 @@ export class WorkflowEngine {
       steps,
       collectedText,
     };
+    if (!(await this.ownsStep(tracker))) return null;
+    const registered = this.activeStepsBySession.get(sessionId);
+    if (registered) return registered;
     this.activeStepsBySession.set(sessionId, tracker);
     return tracker;
   }
@@ -560,8 +591,9 @@ export class WorkflowEngine {
   /** Self-heals `running` workflow runs across Cloud restarts and Host disconnects. */
   async reconcileRunningWorkflows(
     hostId?: string,
-    opts?: { hostProcessRestarted?: boolean },
+    opts?: { hostProcessRestarted?: boolean; restartBoundary?: Date },
   ): Promise<{ rehydrated: number; pausedInterrupted: number; advancedSettled: number }> {
+    const restartBoundary = opts?.restartBoundary ?? new Date();
     const runningRuns = await this.db.select().from(workflowRuns).where(eq(workflowRuns.status, 'running'));
     if (runningRuns.length === 0) return { rehydrated: 0, pausedInterrupted: 0, advancedSettled: 0 };
 
@@ -570,23 +602,27 @@ export class WorkflowEngine {
     let pausedInterrupted = 0;
     let advancedSettled = 0;
 
-    const pauseInterruptedRun = async (runId: string, taskId: string, stepIndex: number, stepRunId?: string) => {
-      for (const [sid, tracker] of this.activeStepsBySession.entries()) {
-        if (tracker.workflowRunId === runId) this.activeStepsBySession.delete(sid);
-      }
+    const pauseInterruptedRun = async (runId: string, taskId: string, stepIndex: number, stepRunId?: string, sessionId?: string | null) => {
       const now = new Date();
-      if (stepRunId) {
-        await this.db
-          .update(stepRuns)
-          .set({ status: 'paused', verdict: 'INTERRUPTED', endedAt: now })
-          .where(and(eq(stepRuns.id, stepRunId), eq(stepRuns.status, 'running')));
-      }
-      const transitioned = await this.db
-        .update(workflowRuns)
-        .set({ status: 'paused', currentStepIndex: stepIndex })
-        .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'running')))
-        .returning({ id: workflowRuns.id });
-      if (transitioned.length === 0) return;
+      const transitioned = await this.db.transaction(async tx => {
+        const [owner] = await tx.select().from(workflowRuns)
+          .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'running'),
+            eq(workflowRuns.currentStepIndex, stepIndex))).for('update');
+        if (!owner || this.pendingLaunches.has(runId) || this.switchingTasks.has(taskId) ||
+            Array.from(this.settlingSteps).some(key => key.startsWith(`${runId}/`))) return false;
+        const [current] = await tx.select().from(stepRuns).where(and(
+          eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running'),
+        )).limit(1);
+        if (current?.id !== stepRunId || current?.sessionId !== sessionId) return false;
+        if (current) {
+          await tx.update(stepRuns).set({ status: 'paused', verdict: 'INTERRUPTED', endedAt: now })
+            .where(eq(stepRuns.id, current.id));
+        }
+        await tx.update(workflowRuns).set({ status: 'paused' }).where(eq(workflowRuns.id, runId));
+        return true;
+      });
+      if (!transitioned) return;
+      if (sessionId) this.activeStepsBySession.delete(sessionId);
       await this.db.update(tasks).set({ status: 'review', updatedAt: now }).where(eq(tasks.id, taskId));
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
@@ -603,7 +639,8 @@ export class WorkflowEngine {
     };
 
     for (const run of runningRuns) {
-      if (this.reconcilingRunIds.has(run.id)) continue;
+      if (this.reconcilingRunIds.has(run.id) || this.pendingLaunches.has(run.id) || this.switchingTasks.has(run.taskId) ||
+          Array.from(this.settlingSteps).some(step => step.startsWith(`${run.id}/`))) continue;
       this.reconcilingRunIds.add(run.id);
       try {
         const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
@@ -619,11 +656,13 @@ export class WorkflowEngine {
         const [activeStepRun] = await this.db
           .select()
           .from(stepRuns)
-          .where(and(eq(stepRuns.workflowRunId, run.id), eq(stepRuns.status, 'running')))
+          .where(and(eq(stepRuns.workflowRunId, run.id), eq(stepRuns.status, 'running'),
+            eq(stepRuns.stepIndex, run.currentStepIndex)))
           .orderBy(desc(stepRuns.startedAt))
           .limit(1);
+        if (this.switchingTasks.has(run.taskId) || this.pendingLaunches.has(run.id)) continue;
         if (!activeStepRun || !activeStepRun.sessionId) {
-          await pauseInterruptedRun(run.id, task.id, run.currentStepIndex ?? 0, activeStepRun?.id);
+          await pauseInterruptedRun(run.id, task.id, run.currentStepIndex ?? 0, activeStepRun?.id, activeStepRun?.sessionId);
           continue;
         }
 
@@ -631,7 +670,12 @@ export class WorkflowEngine {
         const isLiveSessionStatus =
           Boolean(ses) &&
           (ses!.status === 'starting' || ses!.status === 'running' || ses!.status === 'waiting_approval');
-        if (isLiveSessionStatus && !hostProcessRestarted) {
+        if (this.switchingTasks.has(run.taskId)) continue;
+        if (ses && (ses.taskId !== task.id || ses.hostId !== task.hostId)) {
+          await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id, activeStepRun.sessionId);
+          continue;
+        }
+        if (isLiveSessionStatus && (!hostProcessRestarted || ses!.startedAt >= restartBoundary)) {
           if (!this.activeStepsBySession.has(ses!.id) && (await this.rehydrateStepTrackerForSession(ses!.id))) {
             rehydrated += 1;
           }
@@ -649,6 +693,7 @@ export class WorkflowEngine {
                 ? existingTracker.collectedText
                 : await this.loadPersistedSessionAssistantText(ses.id);
             await this.completeWorkflowStep({
+              sessionId: ses.id,
               workflowRunId: run.id,
               stepRunId: activeStepRun.id,
               taskId: task.id,
@@ -662,7 +707,7 @@ export class WorkflowEngine {
           continue;
         }
 
-        await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id);
+        await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id, activeStepRun.sessionId);
       } finally {
         this.reconcilingRunIds.delete(run.id);
       }
@@ -1345,7 +1390,8 @@ export class WorkflowEngine {
       : ((wf.stepsJson ?? []) as WorkflowStepDef[]).map((s) => ({ ...s }));
     const effectiveSteps =
       input.maxLoops !== undefined
-        ? rawSteps.map((s) => (typeof s.loopBackToStep === 'number' ? { ...s, maxLoops: input.maxLoops } : s))
+        ? rawSteps.map((s) => (typeof s.loopBackToStep === 'number' && s.maxLoops === undefined
+          ? { ...s, maxLoops: input.maxLoops } : s))
         : rawSteps;
     const validationError = validateWorkflowSteps(effectiveSteps);
     if (validationError) {
@@ -1550,7 +1596,9 @@ export class WorkflowEngine {
     }
     if (steps.length === 0) return false;
 
-    await this.db.update(workflowRuns).set({ status: 'running' }).where(eq(workflowRuns.id, run.id));
+    const [claimed] = await this.db.update(workflowRuns).set({ status: 'running' })
+      .where(and(eq(workflowRuns.id, run.id), eq(workflowRuns.status, 'queued'))).returning();
+    if (!claimed) return false;
     await this.launchStep(run.id, task, steps, 0, 1);
     return true;
   }
@@ -1567,6 +1615,15 @@ export class WorkflowEngine {
       return { ok: true, id: runId, status: run.status };
     }
 
+    // Claim the terminal state before any host RPC. Late settlement must lose the same row lock.
+    const [cancelled] = await this.db.update(workflowRuns).set({ status: 'cancelled', endedAt: new Date() })
+      .where(and(eq(workflowRuns.id, runId), inArray(workflowRuns.status, ['running', 'paused', 'queued'])))
+      .returning();
+    if (!cancelled) {
+      const [current] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId));
+      return { ok: true, id: runId, status: current.status };
+    }
+
     // Detach active trackers first so trailing session stop events never advance to the next step
     for (const [sid, tracker] of this.activeStepsBySession.entries()) {
       if (tracker.workflowRunId === runId) {
@@ -1576,7 +1633,13 @@ export class WorkflowEngine {
 
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
     if (task) {
-      await this.sessionService.interruptTask(task, opts.actor).catch(() => {});
+      const latest = await this.sessionService.getLatestSession(task.id);
+      const [attempt] = await this.db.select().from(stepRuns).where(and(
+        eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running'),
+      )).limit(1);
+      if (attempt?.sessionId && attempt.sessionId === latest?.id) {
+        await this.sessionService.interruptTask(task, opts.actor, latest.id).catch(() => {});
+      }
     }
 
     const now = new Date();
@@ -1585,7 +1648,7 @@ export class WorkflowEngine {
       .set({ status: 'cancelled', endedAt: now })
       .where(and(eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running')));
 
-    await this.finishWorkflowRun(runId, run.taskId, 'cancelled');
+    await this.publishTerminalStatus(runId, run.taskId, 'cancelled', now);
 
     await recordAudit(this.db, {
       actor: opts.actor,
@@ -1659,7 +1722,11 @@ export class WorkflowEngine {
       .where(and(eq(stepRuns.workflowRunId, runId), eq(stepRuns.stepIndex, stepIndex)))
       .orderBy(desc(stepRuns.startedAt))
       .limit(1);
-    const iteration = existingStepRuns[0]?.iteration ?? (run.loopCount ?? 0) + 1;
+    const previous = existingStepRuns[0];
+    if (previous?.verdict === 'SAFETY_LIMIT' || previous?.verdict === 'MAX_LOOPS_REACHED') {
+      throw new Error('已达到执行上限，请人工复核放行或终止后调整模板重新运行');
+    }
+    const iteration = previous?.iteration ?? (run.loopCount ?? 0) + 1;
 
     const effectiveAutoSwitch =
       opts.autoSwitchEnabled !== undefined
@@ -1766,14 +1833,16 @@ export class WorkflowEngine {
     }
 
     const now = new Date();
-    await this.db
+    const [resumed] = await this.db
       .update(workflowRuns)
       .set({
         status: 'running',
         endedAt: null,
         autoSwitchEnabled: effectiveAutoSwitch,
       })
-      .where(eq(workflowRuns.id, runId));
+      .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'paused')))
+      .returning();
+    if (!resumed) throw new Error('运行状态已变更，请刷新后重试');
     await this.db
       .update(tasks)
       .set({
@@ -1827,8 +1896,31 @@ export class WorkflowEngine {
     iteration: number,
     overrideExecutor?: { harness: HarnessKind; channelId: string | null; model: string; effort: string },
   ): Promise<void> {
+    const nested = this.reconcilingRunIds.has(workflowRunId);
+    this.pendingLaunches.add(workflowRunId);
+    this.reconcilingRunIds.add(workflowRunId);
+    try {
+      await this.prepareAndLaunchStep(workflowRunId, task, steps, stepIndex, iteration, overrideExecutor);
+    } finally {
+      this.pendingLaunches.delete(workflowRunId);
+      if (!nested) this.reconcilingRunIds.delete(workflowRunId);
+    }
+  }
+
+  private async prepareAndLaunchStep(
+    workflowRunId: string,
+    task: TaskRow,
+    steps: WorkflowStepDef[],
+    stepIndex: number,
+    iteration: number,
+    overrideExecutor?: { harness: HarnessKind; channelId: string | null; model: string; effort: string },
+  ): Promise<void> {
     const step = steps[stepIndex];
     if (!step) return;
+    const [launchOwner] = await this.db.select().from(workflowRuns).where(and(
+      eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'), eq(workflowRuns.taskId, task.id),
+    )).limit(1);
+    if (!launchOwner) return;
     const [proj] = await this.db
       .select()
       .from(projects)
@@ -1850,6 +1942,34 @@ export class WorkflowEngine {
     let chosenHarness: HarnessKind = overrideExecutor?.harness ?? step.harness;
     let chosenChannelId: string | null =
       overrideExecutor !== undefined ? overrideExecutor.channelId : (step.channelId ?? null);
+    const registerQuotaPause = () => this.db.transaction(async tx => {
+      const [owner] = await tx.update(workflowRuns).set({ currentStepIndex: stepIndex })
+        .where(and(eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'),
+          eq(workflowRuns.currentStepIndex, launchOwner.currentStepIndex),
+          eq(workflowRuns.loopCount, launchOwner.loopCount),
+          notExists(tx.select().from(stepRuns).where(and(
+            eq(stepRuns.workflowRunId, workflowRunId), eq(stepRuns.status, 'running'),
+          ))))).returning();
+      if (!owner) return false;
+      const now = new Date();
+      await tx.insert(stepRuns).values({
+        id: stepRunId,
+        workflowRunId,
+        stepIndex,
+        stepName: step.name,
+        sessionId: null,
+        harness: chosenHarness,
+        channelId: chosenChannelId,
+        role: step.role ?? null,
+        model: chosenModel,
+        status: 'paused',
+        verdict: 'QUOTA_EXHAUSTED',
+        iteration,
+        endedAt: now,
+      });
+      return true;
+    });
+
     let chosenModel = overrideExecutor?.model ?? step.model;
     let chosenEffort = overrideExecutor?.effort ?? step.effort;
     let chosenPerm: PermissionLevel = step.permissionLevel;
@@ -1939,26 +2059,7 @@ export class WorkflowEngine {
             chosenModel = fb.model;
             chosenEffort = fb.effort;
           } else {
-            const now = new Date();
-            await this.db.insert(stepRuns).values({
-              id: stepRunId,
-              workflowRunId,
-              stepIndex,
-              stepName: step.name,
-              sessionId: null,
-              harness: chosenHarness,
-              channelId: chosenChannelId,
-              role: step.role ?? null,
-              model: chosenModel,
-              status: 'paused',
-              verdict: 'QUOTA_EXHAUSTED',
-              iteration,
-              endedAt: now,
-            });
-            await this.db
-              .update(workflowRuns)
-              .set({ currentStepIndex: stepIndex })
-              .where(eq(workflowRuns.id, workflowRunId));
+            if (!await registerQuotaPause()) return;
             await this.pauseWorkflowRunForQuota(
               workflowRunId,
               task.id,
@@ -1967,26 +2068,7 @@ export class WorkflowEngine {
             return;
           }
         } else {
-          const now = new Date();
-          await this.db.insert(stepRuns).values({
-            id: stepRunId,
-            workflowRunId,
-            stepIndex,
-            stepName: step.name,
-            sessionId: null,
-            harness: chosenHarness,
-            channelId: chosenChannelId,
-            role: step.role ?? null,
-            model: chosenModel,
-            status: 'paused',
-            verdict: 'QUOTA_EXHAUSTED',
-            iteration,
-            endedAt: now,
-          });
-          await this.db
-            .update(workflowRuns)
-            .set({ currentStepIndex: stepIndex })
-            .where(eq(workflowRuns.id, workflowRunId));
+          if (!await registerQuotaPause()) return;
           await this.pauseWorkflowRunForQuota(
             workflowRunId,
             task.id,
@@ -1998,17 +2080,29 @@ export class WorkflowEngine {
     }
 
     // Sync active task executor metadata so the Workbench header & sidebar reflect the current workflow step
-    await this.db
-      .update(tasks)
-      .set({
-        harness: chosenHarness,
-        channelId: chosenChannelId,
-        model: chosenModel,
-        effort: chosenEffort,
-        role: step.role ?? task.role,
-        updatedAt: new Date(),
-      })
-      .where(eq(tasks.id, task.id));
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const registered = await this.db.transaction(async tx => {
+      const [owner] = await tx.update(workflowRuns)
+        .set({ currentStepIndex: stepIndex })
+        .where(and(eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'),
+          eq(workflowRuns.currentStepIndex, launchOwner.currentStepIndex),
+          eq(workflowRuns.loopCount, launchOwner.loopCount),
+          notExists(tx.select().from(stepRuns).where(and(
+            eq(stepRuns.workflowRunId, workflowRunId), eq(stepRuns.status, 'running'),
+          ))))).returning();
+      if (!owner) return false;
+      await tx.insert(stepRuns).values({
+        id: stepRunId, workflowRunId, stepIndex, stepName: step.name, sessionId,
+        harness: chosenHarness, channelId: chosenChannelId, role: step.role ?? null,
+        model: chosenModel, status: 'running', iteration,
+      });
+      await tx.update(tasks).set({
+        harness: chosenHarness, channelId: chosenChannelId, model: chosenModel,
+        effort: chosenEffort, role: step.role ?? task.role, updatedAt: new Date(),
+      }).where(eq(tasks.id, task.id));
+      return true;
+    });
+    if (!registered) return;
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: task.id,
@@ -2023,28 +2117,9 @@ export class WorkflowEngine {
       }),
     );
 
-    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await this.db.insert(stepRuns).values({
-      id: stepRunId,
-      workflowRunId,
-      stepIndex,
-      stepName: step.name,
-      sessionId,
-      harness: chosenHarness,
-      channelId: chosenChannelId,
-      role: step.role ?? null,
-      model: chosenModel,
-      status: 'running',
-      iteration,
-    });
-
-    await this.db
-      .update(workflowRuns)
-      .set({ currentStepIndex: stepIndex })
-      .where(eq(workflowRuns.id, workflowRunId));
-
     // Register tracker BEFORE dispatching session.start so fast turns never race ahead of registration!
     this.activeStepsBySession.set(sessionId, {
+      sessionId,
       workflowRunId,
       stepRunId,
       taskId: task.id,
@@ -2073,9 +2148,14 @@ export class WorkflowEngine {
       }
     }
 
+    const owner = this.activeStepsBySession.get(sessionId);
+    if (!owner || !(await this.ownsStep(owner))) return;
     try {
       await this.sessionService.startSessionForTask(task, proj, {
         sessionId,
+        assertOwner: async () => {
+          if (!(await this.ownsStep(owner))) throw new Error('工作流步骤已失效');
+        },
         harness: chosenHarness,
         channelId: chosenChannelId,
         role: step.role ?? null,
@@ -2089,7 +2169,10 @@ export class WorkflowEngine {
       });
     } catch (err) {
       this.activeStepsBySession.delete(sessionId);
-      throw err;
+      if (await this.ownsStep(owner)) {
+        await this.pauseAttempt(owner, 'START_FAILED');
+        throw err;
+      }
     }
   }
 
@@ -2112,18 +2195,31 @@ export class WorkflowEngine {
     ) {
       await this.rehydrateStepTrackerForSession(env.sessionId).catch(() => null);
     }
+    const eventTracker = env.sessionId ? this.activeStepsBySession.get(env.sessionId) : undefined;
+    if (eventTracker && ((env.taskId && env.taskId !== eventTracker.taskId) || env.sessionId !== eventTracker.sessionId)) return;
+    if (env.sessionId && !eventTracker && (isQuotaTrigger || env.eventType === 'status')) {
+      const [prior] = await this.db.select({ id: stepRuns.id }).from(stepRuns)
+        .where(eq(stepRuns.sessionId, env.sessionId)).limit(1);
+      if (prior || this.handledAutoSwitchSessions.has(env.sessionId)) return;
+    }
+    if (eventTracker && env.eventType !== 'message') {
+      if (!await this.ownsStep(eventTracker)) return;
+      if (this.handledAutoSwitchSessions.has(eventTracker.sessionId)) return;
+    }
     if (isQuotaTrigger && env.taskId) {
+      if (env.sessionId && (await this.sessionService.getLatestSession(env.taskId))?.id !== env.sessionId) return;
       const [task] = await this.db.select().from(tasks).where(eq(tasks.id, env.taskId)).limit(1);
+      if (task && _hostId && task.hostId !== _hostId) return;
       if (task) {
         await this.markPassiveQuotaExhausted(_hostId || task.hostId, task, env.sessionId, p).catch(() => {});
       }
       const switched = await this.maybeAutoSwitch(env.taskId, env.sessionId);
       if (!switched && env.sessionId) {
         const tracker = this.activeStepsBySession.get(env.sessionId);
-        if (tracker) {
+        if (tracker && await this.ownsStep(tracker)) {
           this.activeStepsBySession.delete(env.sessionId);
           if (task) {
-            await this.sessionService.interruptTask(task, 'system:quota_pause').catch(() => {});
+            await this.sessionService.interruptTask(task, 'system:quota_pause', tracker.sessionId).catch(() => {});
           }
           const detailMsg = String(p.message ?? p.error ?? p.reason ?? '').trim();
           const autoHint = task?.autoSwitchEnabled
@@ -2154,19 +2250,21 @@ export class WorkflowEngine {
       if (tracker) {
         this.activeStepsBySession.delete(env.sessionId);
         const termStatus: 'failed' | 'cancelled' = p.status === 'failed' ? 'failed' : 'cancelled';
-        await this.db
-          .update(stepRuns)
-          .set({ status: termStatus, endedAt: new Date() })
-          .where(eq(stepRuns.id, tracker.stepRunId));
-        await this.finishWorkflowRun(tracker.workflowRunId, tracker.taskId, termStatus);
+        if (await this.settleAttempt(tracker, termStatus, null)) {
+          await this.finishWorkflowRun(tracker.workflowRunId, tracker.taskId, termStatus);
+        }
         return;
       }
     }
 
     // Track workflow step output messages
-    if (env.sessionId && env.eventType === 'message' && p.role !== 'user' && typeof p.text === 'string') {
+    if (env.sessionId && env.eventType === 'message' && p.role === 'assistant' && typeof p.text === 'string') {
       const tracker = this.activeStepsBySession.get(env.sessionId);
       if (tracker) {
+        if (p.delta && tracker.collectedText.length > 0) {
+          tracker.collectedText[tracker.collectedText.length - 1] += p.text;
+          return;
+        }
         tracker.collectedText.push(p.text);
       }
     }
@@ -2314,6 +2412,9 @@ export class WorkflowEngine {
     reason: string,
     stepRunId?: string,
   ): Promise<void> {
+    const [paused] = await this.db.update(workflowRuns).set({ status: 'paused' })
+      .where(and(eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'))).returning();
+    if (!paused) return;
     for (const [sid, tracker] of this.activeStepsBySession.entries()) {
       if (tracker.workflowRunId === workflowRunId) {
         this.activeStepsBySession.delete(sid);
@@ -2328,12 +2429,8 @@ export class WorkflowEngine {
           verdict: 'QUOTA_EXHAUSTED',
           endedAt: now,
         })
-        .where(eq(stepRuns.id, stepRunId));
+        .where(and(eq(stepRuns.id, stepRunId), eq(stepRuns.status, 'running')));
     }
-    await this.db
-      .update(workflowRuns)
-      .set({ status: 'paused' })
-      .where(eq(workflowRuns.id, workflowRunId));
     await this.db
       .update(tasks)
       .set({ status: 'review', updatedAt: now })
@@ -2389,9 +2486,15 @@ export class WorkflowEngine {
         await this.channelService.pollFactorySubscriptionQuotas().catch(() => {});
       }
 
-      const activeTracker =
-        (failedSessionId ? this.activeStepsBySession.get(failedSessionId) : undefined) ??
-        Array.from(this.activeStepsBySession.values()).find((t) => t.taskId === taskId);
+      const activeTracker = failedSessionId
+        ? this.activeStepsBySession.get(failedSessionId)
+        : Array.from(this.activeStepsBySession.values()).find(t => t.taskId === taskId);
+      if (activeTracker && !await this.ownsStep(activeTracker)) return true;
+      if (!activeTracker) {
+        const [workflow] = await this.db.select({ id: workflowRuns.id }).from(workflowRuns)
+          .where(eq(workflowRuns.taskId, taskId)).limit(1);
+        if (workflow) return true;
+      }
       const activeStep = activeTracker?.steps[activeTracker.stepIndex];
 
       const candidates = await this.collectFallbackCandidates(
@@ -2453,34 +2556,51 @@ export class WorkflowEngine {
           .where(eq(tasks.id, task.id));
       }
 
-      const sw = await this.sessionService.switchExecutor(task, this.taskService, {
-        targetHarness: target.harness,
-        targetChannelId: target.channelId,
-        targetModel: target.model,
-        targetEffort: target.effort,
-        executionMode: 'resume_interrupted',
-        ...(chosenBridgeMcps ? { bridgeMcpNames: chosenBridgeMcps } : {}),
-        ...(chosenBridgeSkills ? { bridgeSkillSlugs: chosenBridgeSkills } : {}),
-        reason: `额度自动切换 (${target.via})`,
-        actor: 'system:auto_switch',
-      });
-
-      // Re-attach workflow step tracker to the newly switched session if part of a workflow
-      if (failedSessionId) {
-        const tracker = this.activeStepsBySession.get(failedSessionId);
-        if (tracker) {
-          this.activeStepsBySession.delete(failedSessionId);
-          this.activeStepsBySession.set(sw.sessionId, tracker);
-          await this.db
-            .update(stepRuns)
-            .set({
-              sessionId: sw.sessionId,
-              harness: target.harness,
-              channelId: target.channelId,
-              model: target.model,
-            })
-            .where(eq(stepRuns.id, tracker.stepRunId));
+      if (activeTracker && !await this.ownsStep(activeTracker)) return true;
+      let migrated: ActiveStepTracker | undefined;
+      try {
+        await this.sessionService.switchExecutor(task, this.taskService, {
+          expectedSessionId: failedSessionId,
+          beforeStart: async sessionId => {
+            if (!activeTracker) return;
+            const [claimed] = await this.db.transaction(async tx => {
+              const [owner] = await tx.select().from(workflowRuns).where(this.runFilter(activeTracker)).for('update');
+              if (!owner) return [];
+              return tx.update(stepRuns).set({
+                sessionId, harness: target.harness, channelId: target.channelId, model: target.model,
+              }).where(this.attemptFilter(activeTracker)).returning();
+            });
+            if (!claimed) throw new Error('步骤已失效，取消切换');
+            migrated = { ...activeTracker, sessionId, collectedText: [] };
+            this.activeStepsBySession.delete(activeTracker.sessionId);
+            this.activeStepsBySession.set(sessionId, migrated);
+          },
+          assertOwner: async sessionId => {
+            if (migrated && (migrated.sessionId !== sessionId || !(await this.ownsStep(migrated)))) {
+              throw new Error('切换所属步骤已失效');
+            }
+          },
+          targetHarness: target.harness,
+          targetChannelId: target.channelId,
+          targetModel: target.model,
+          targetEffort: target.effort,
+          executionMode: 'resume_interrupted',
+          ...(chosenBridgeMcps ? { bridgeMcpNames: chosenBridgeMcps } : {}),
+          ...(chosenBridgeSkills ? { bridgeSkillSlugs: chosenBridgeSkills } : {}),
+          reason: `额度自动切换 (${target.via})`,
+          actor: 'system:auto_switch',
+        });
+      } catch (err) {
+        if (migrated) {
+          this.activeStepsBySession.delete(migrated.sessionId);
+          await this.pauseAttempt(migrated, 'SWITCH_FAILED');
+          return true;
         }
+        if (activeTracker) {
+          await this.pauseAttempt(activeTracker, 'SWITCH_FAILED');
+          return true;
+        }
+        throw err;
       }
 
       await this.push.notifyOwner({
@@ -2489,7 +2609,7 @@ export class WorkflowEngine {
         url: `/?task=${encodeURIComponent(task.id)}`,
         tag: `autoswitch-${task.id}`,
         urgent: true,
-      });
+      }).catch(() => {});
       return true;
     } catch (err) {
       if (markedSessionHandled && failedSessionId) {
@@ -2639,7 +2759,16 @@ export class WorkflowEngine {
         return;
       }
 
+      // Check again after quota polling. The workflow owns its active step until its idle event settles.
+      if (settledSessionId && (await this.sessionService.getLatestSession(taskId))?.id !== settledSessionId) return;
+      if (activeRuns.length) {
+        const [priorAttempt] = await this.db.select({ id: stepRuns.id }).from(stepRuns)
+          .where(inArray(stepRuns.workflowRunId, activeRuns.map(run => run.id))).limit(1);
+        if (priorAttempt || activeRuns.some(run => this.pendingLaunches.has(run.id) ||
+            this.reconcilingRunIds.has(run.id))) return;
+      }
       await this.sessionService.switchExecutor(task, this.taskService, {
+        expectedSessionId: settledSessionId,
         targetHarness,
         targetChannelId,
         targetModel,
@@ -2682,105 +2811,185 @@ export class WorkflowEngine {
     }
   }
 
+  private attemptFilter(tracker: ActiveStepTracker) {
+    return and(
+      eq(stepRuns.id, tracker.stepRunId),
+      eq(stepRuns.workflowRunId, tracker.workflowRunId),
+      eq(stepRuns.stepIndex, tracker.stepIndex),
+      eq(stepRuns.iteration, tracker.iteration),
+      eq(stepRuns.sessionId, tracker.sessionId),
+      eq(stepRuns.status, 'running'),
+    );
+  }
+
+  private runFilter(tracker: ActiveStepTracker) {
+    return and(
+      eq(workflowRuns.id, tracker.workflowRunId),
+      eq(workflowRuns.taskId, tracker.taskId),
+      eq(workflowRuns.currentStepIndex, tracker.stepIndex),
+      eq(workflowRuns.status, 'running'),
+    );
+  }
+
+  private async ownsStep(tracker: ActiveStepTracker) {
+    const [row] = await this.db.select({ id: stepRuns.id }).from(stepRuns)
+      .innerJoin(workflowRuns, eq(workflowRuns.id, stepRuns.workflowRunId))
+      .where(and(this.runFilter(tracker), this.attemptFilter(tracker))).limit(1);
+    return Boolean(row);
+  }
+
+  private async settleAttempt(
+    tracker: ActiveStepTracker,
+    status: 'completed' | 'paused' | 'failed' | 'cancelled',
+    verdict: string | null,
+    outputArtifactPath: string | null = null,
+    loopBack = false,
+  ) {
+    return this.db.transaction(async tx => {
+      const [run] = await tx.select().from(workflowRuns).where(this.runFilter(tracker)).for('update');
+      if (!run) return false;
+      const [session] = await tx.select({ id: sessions.id }).from(sessions)
+        .where(and(eq(sessions.id, tracker.sessionId), eq(sessions.taskId, tracker.taskId))).limit(1);
+      if (!session && tracker.sessionId && verdict !== 'SWITCH_FAILED' && verdict !== 'START_FAILED') return false;
+      const [claimed] = await tx.update(stepRuns).set({ status, verdict, outputArtifactPath, endedAt: new Date() })
+        .where(this.attemptFilter(tracker)).returning({ id: stepRuns.id });
+      if (!claimed) return false;
+      if (status === 'paused') {
+        await tx.update(workflowRuns).set({ status: 'paused' }).where(this.runFilter(tracker));
+        await tx.update(tasks).set({ status: 'review', updatedAt: new Date() }).where(eq(tasks.id, tracker.taskId));
+      } else if (loopBack) {
+        await tx.update(workflowRuns).set({ loopCount: run.loopCount + 1 }).where(this.runFilter(tracker));
+      }
+      return true;
+    });
+  }
+
+  private async pauseAttempt(tracker: ActiveStepTracker, verdict: string, path: string | null = null) {
+    if (!await this.settleAttempt(tracker, 'paused', verdict, path)) return;
+    this.activeStepsBySession.delete(tracker.sessionId);
+    this.hub.broadcastToClients(createWSFrame('task.updated', {
+      taskId: tracker.taskId, workflowRunId: tracker.workflowRunId, workflowStatus: 'paused',
+      status: 'review', pauseReason: verdict,
+    }));
+  }
+
+  async approveWorkflowRun(
+    runId: string,
+    stepRunId: string,
+    opts: { actor: string; ip?: string; userAgent?: string },
+  ) {
+    await this.db.transaction(async tx => {
+      const [run] = await tx.select().from(workflowRuns)
+        .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'paused'))).for('update');
+      if (!run) throw new Error('运行已变更，请刷新后重试');
+      const [attempt] = await tx.select().from(stepRuns).where(eq(stepRuns.workflowRunId, run.id))
+        .orderBy(desc(stepRuns.startedAt), desc(stepRuns.endedAt), desc(stepRuns.id)).limit(1);
+      if (attempt?.id !== stepRunId || attempt.status !== 'paused' ||
+          attempt.stepIndex !== run.currentStepIndex ||
+          !['INVALID_VERDICT', 'NEEDS_CHANGES', 'MAX_LOOPS_REACHED', 'SAFETY_LIMIT'].includes(attempt.verdict ?? '')) {
+        throw new Error('该步骤已失效或不支持人工放行');
+      }
+      const now = new Date();
+      await recordAudit(tx, {
+        actor: opts.actor, action: 'workflow.review.approved', targetType: 'workflow_run', targetId: runId,
+        detail: { stepRunId, sessionId: attempt.sessionId, originalVerdict: attempt.verdict, taskId: run.taskId },
+        ip: opts.ip, userAgent: opts.userAgent,
+      });
+      await tx.update(stepRuns).set({ status: 'completed', verdict: 'MANUAL_PASS', endedAt: now })
+        .where(eq(stepRuns.id, stepRunId));
+      await tx.update(workflowRuns).set({ status: 'completed', endedAt: now }).where(eq(workflowRuns.id, runId));
+      await tx.update(tasks).set({ status: 'review', updatedAt: now }).where(eq(tasks.id, run.taskId));
+    });
+    return { ok: true, id: runId, status: 'completed' };
+  }
+
   private async completeWorkflowStep(tracker: ActiveStepTracker): Promise<void> {
-    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, tracker.taskId)).limit(1);
-    if (!task) return;
-
-    const step = tracker.steps[tracker.stepIndex];
-    const outputText = tracker.collectedText.join('\n').trim();
-    let verdict: string | null = null;
-
-    if (step.outputArtifact) {
-      await this.contextService
-        .writeTaskArtifact(task, {
-          relPath: step.outputArtifact,
-          content: outputText || `# ${step.name} output (iteration ${tracker.iteration})\n`,
-          kind: step.outputArtifact.includes('review') ? 'review' : 'plan',
-          title: `${step.name}产物 (${step.outputArtifact} #${tracker.iteration})`,
-        })
-        .catch(() => {});
-    }
-
-    if (step.reviewGate) {
-      const upper = outputText.toUpperCase();
-      const passed = upper.includes('VERDICT: PASS') || outputText.includes('审查通过');
-      verdict = passed ? 'PASS' : 'NEEDS_CHANGES';
-    }
-
-    await this.db
-      .update(stepRuns)
-      .set({
-        status: 'completed',
-        outputArtifactPath: step.outputArtifact ? `.agents/task/${step.outputArtifact}` : null,
-        verdict,
-        endedAt: new Date(),
-      })
-      .where(eq(stepRuns.id, tracker.stepRunId));
-
-    // If review gate passed -> terminate loop cleanly and complete workflow!
-    if (step.reviewGate && verdict === 'PASS') {
-      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
-      return;
-    }
-
-    // If review gate returned NEEDS_CHANGES and the following fix-loop step has already hit its maxLoops cap,
-    // stop cleanly here for human review instead of launching an extra repair round beyond maxLoops.
-    if (step.reviewGate && verdict === 'NEEDS_CHANGES') {
-      const nextStep = tracker.steps[tracker.stepIndex + 1];
-      if (
-        nextStep &&
-        typeof nextStep.loopBackToStep === 'number' &&
-        typeof nextStep.maxLoops === 'number' &&
-        nextStep.maxLoops >= 1
-      ) {
-        const [run] = await this.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.id, tracker.workflowRunId))
-          .limit(1);
-        if ((run?.loopCount ?? 0) >= nextStep.maxLoops) {
-          await this.db
-            .update(stepRuns)
-            .set({ verdict: 'MAX_LOOPS_REACHED' })
-            .where(eq(stepRuns.id, tracker.stepRunId));
-          await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
-          return;
+    const runId = tracker.workflowRunId;
+    const attemptKey = `${runId}/${tracker.stepRunId}`;
+    if (this.settlingSteps.has(attemptKey)) return;
+    const nested = this.reconcilingRunIds.has(runId);
+    this.reconcilingRunIds.add(runId);
+    this.settlingSteps.add(attemptKey);
+    try {
+      if (!await this.ownsStep(tracker)) return;
+      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, tracker.taskId)).limit(1);
+      if (!task) return;
+      const latest = await this.sessionService.getLatestSession(task.id);
+      if (latest?.id !== tracker.sessionId || latest.hostId !== task.hostId ||
+          ['failed', 'cancelled', 'interrupted'].includes(latest.status)) return;
+      const step = tracker.steps[tracker.stepIndex]!;
+      const output = tracker.collectedText.join('\n').trim();
+      if (step.outputArtifact && !output) return this.pauseAttempt(tracker, 'EMPTY_OUTPUT');
+      const parsed = step.reviewGate ? parseWorkflowVerdict(output) : null;
+      if (parsed === 'INVALID_VERDICT') return this.pauseAttempt(tracker, parsed);
+      let path: string | null = null;
+      if (step.outputArtifact) {
+        if (!await this.ownsStep(tracker)) return;
+        try {
+          const saved = await this.contextService.writeTaskArtifact(task, {
+            relPath: step.outputArtifact, content: output, sessionId: tracker.sessionId,
+            kind: step.outputArtifact.includes('review') ? 'review' : 'plan',
+            title: `${step.name}产物 (${step.outputArtifact} #${tracker.iteration})`,
+          });
+          if (!saved?.path?.trim()) throw new Error('缺少宿主机写入回执');
+          path = `.agents/task/${step.outputArtifact}`;
+        } catch {
+          return this.pauseAttempt(tracker, 'ARTIFACT_WRITE_FAILED');
         }
       }
-    }
 
-    // If step loops back (e.g., Fix -> Review)
-    if (typeof step.loopBackToStep === 'number' && step.loopBackToStep >= 0 && step.loopBackToStep < tracker.steps.length) {
-      const [run] = await this.db
-        .select()
-        .from(workflowRuns)
-        .where(eq(workflowRuns.id, tracker.workflowRunId))
-        .limit(1);
-      const nextLoops = (run?.loopCount ?? 0) + 1;
-      await this.db
-        .update(workflowRuns)
-        .set({ loopCount: nextLoops })
-        .where(eq(workflowRuns.id, tracker.workflowRunId));
-
-      const targetHasGate = Boolean(tracker.steps[step.loopBackToStep]?.reviewGate);
-      const withinCap =
-        step.maxLoops === null ||
-        step.maxLoops === undefined ||
-        (targetHasGate ? nextLoops <= step.maxLoops : nextLoops < step.maxLoops);
-
-      if (withinCap) {
-        await this.launchStep(tracker.workflowRunId, task, tracker.steps, step.loopBackToStep, nextLoops + 1);
-        return;
+      const verdict = parsed;
+      const next = tracker.steps[tracker.stepIndex + 1];
+      const loopIndex = verdict === 'NEEDS_CHANGES' ? tracker.stepIndex + 1 : tracker.stepIndex;
+      const loop = tracker.steps[loopIndex];
+      const back = loop?.loopBackToStep;
+      if (verdict === 'NEEDS_CHANGES' && (!next || back !== tracker.stepIndex)) {
+        return this.pauseAttempt(tracker, verdict, path);
       }
-      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
-      return;
-    }
 
-    const nextIdx = tracker.stepIndex + 1;
-    if (nextIdx < tracker.steps.length) {
-      await this.launchStep(tracker.workflowRunId, task, tracker.steps, nextIdx, tracker.iteration);
-    } else {
-      await this.finishWorkflowRun(tracker.workflowRunId, task.id, 'completed');
+      let nextIndex = tracker.stepIndex + 1;
+      let iteration = tracker.iteration;
+      let loopBack = false;
+      if (verdict === 'PASS') {
+        nextIndex = tracker.steps.length;
+      } else if (loop && typeof back === 'number') {
+        // Only successful executions of this particular loop edge consume its budget.
+        const attempts = await this.db.select({ id: stepRuns.id }).from(stepRuns).where(and(
+          eq(stepRuns.workflowRunId, runId), eq(stepRuns.stepIndex, loopIndex), eq(stepRuns.status, 'completed'),
+        ));
+        const limit = loop.maxLoops === undefined ? 3 : loop.maxLoops;
+        if (attempts.length >= MAX_AUTOMATIC_ROUNDS) return this.pauseAttempt(tracker, 'SAFETY_LIMIT', path);
+        if (verdict === 'NEEDS_CHANGES') {
+          if (limit !== null && attempts.length >= limit) return this.pauseAttempt(tracker, 'MAX_LOOPS_REACHED', path);
+        } else {
+          const count = attempts.length + 1;
+          if (limit === null && count >= MAX_AUTOMATIC_ROUNDS && !tracker.steps[back]?.reviewGate) {
+            return this.pauseAttempt(tracker, 'SAFETY_LIMIT', path);
+          }
+          loopBack = limit === null || (tracker.steps[back]?.reviewGate ? count <= limit : count < limit);
+          if (loopBack) {
+            nextIndex = back;
+            iteration = count + 1;
+          }
+        }
+      }
+      if (!await this.settleAttempt(tracker, 'completed', verdict, path, loopBack)) return;
+      if (nextIndex >= tracker.steps.length) {
+        await this.finishWorkflowRun(runId, task.id, 'completed');
+      } else {
+        try {
+          await this.launchStep(runId, task, tracker.steps, nextIndex, iteration);
+        } catch {
+          // Preflight errors occur before a step/session exists. Reconciliation can then resume at the intended step.
+          await this.db.update(workflowRuns).set({ currentStepIndex: nextIndex })
+            .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'running'),
+              eq(workflowRuns.currentStepIndex, tracker.stepIndex)));
+          await this.reconcileRunningWorkflows(task.hostId);
+        }
+      }
+    } finally {
+      this.settlingSteps.delete(attemptKey);
+      if (!nested) this.reconcilingRunIds.delete(runId);
     }
   }
 
@@ -2790,10 +2999,17 @@ export class WorkflowEngine {
     status: 'completed' | 'failed' | 'cancelled',
   ): Promise<void> {
     const now = new Date();
-    await this.db
+    const [finished] = await this.db
       .update(workflowRuns)
       .set({ status, endedAt: now })
-      .where(eq(workflowRuns.id, workflowRunId));
+      .where(and(eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'))).returning();
+    if (!finished) return;
+    await this.publishTerminalStatus(workflowRunId, taskId, status, now);
+  }
+
+  private async publishTerminalStatus(
+    workflowRunId: string, taskId: string, status: 'completed' | 'failed' | 'cancelled', now: Date,
+  ) {
     const nextTaskStatus = status === 'failed' ? 'failed' : 'review';
     await this.db
       .update(tasks)
