@@ -46,7 +46,7 @@ import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
 // Must stay in sync with HostVersion in host/cmd/cc-host/main.go (enforced by INV-6).
-const LATEST_HOST_VERSION = '0.4.39';
+const LATEST_HOST_VERSION = '0.4.40';
 
 type PairingStatus = 'ready' | 'already_used' | 'expired' | 'pairing_retryable';
 
