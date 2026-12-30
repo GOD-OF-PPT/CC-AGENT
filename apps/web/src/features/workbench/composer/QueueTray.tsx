@@ -1,3 +1,4 @@
+import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -228,6 +229,7 @@ export interface QueueTrayProps {
   isRunning?: boolean;
   isWaitingApproval?: boolean;
   supportsNativeSteer?: boolean;
+  hostOffline?: boolean;
   editingItemId: string | null;
   onEditInComposer: (item: ThreadQueueItem) => void;
   onCancelEdit?: () => void;
@@ -247,6 +249,7 @@ export function QueueTray({
   isRunning = true,
   isWaitingApproval = false,
   supportsNativeSteer = true,
+  hostOffline = false,
   editingItemId,
   onEditInComposer,
   onReorderIds,
@@ -258,6 +261,9 @@ export function QueueTray({
   undoCount = 0,
   onUndoRemove,
 }: QueueTrayProps) {
+  const interruptSendConfirm = useConfirmArm();
+  const [interruptItemId, setInterruptItemId] = useState<string | null>(null);
+  const actionLockRef = useRef(false);
   const [expanded, setExpanded] = useState(false);
   const isTouch = useIsMobileTouch(860);
   const [trayCollapsed, setTrayCollapsed] = useState(() => isTouch);
@@ -272,9 +278,11 @@ export function QueueTray({
   const pausedSystemItems = items.filter(
     (item) => isSystemQueueItem(item) && item.status === 'paused',
   );
-  const hasUnconfirmed = userItems.some((item) => item.id.startsWith('opt_q_'));
+  const confirmedCount = userItems.filter((item) => !item.id.startsWith('opt_q_')).length;
+  const hasUnconfirmed = confirmedCount !== userItems.length;
+  const queueHint = isWaitingApproval ? '等待审批' : hostOffline ? '等待宿主机' : '按顺序发送';
   const localBusy = actionBusyKey !== null || hasUnconfirmed;
-  const dispatchBusy = busy || localBusy;
+  const dispatchBusy = busy || localBusy || hostOffline;
   const hasPausedQueue =
     userItems.some((item) => item.status === 'paused') || pausedSystemItems.length > 0;
   const hasUndo = undoCount > 0 && Boolean(onUndoRemove);
@@ -310,7 +318,8 @@ export function QueueTray({
     fallbackErr: string,
     opts?: { requiresSessionIdle?: boolean },
   ) {
-    if (localBusy || (opts?.requiresSessionIdle && busy)) return;
+    if (actionLockRef.current || localBusy || (opts?.requiresSessionIdle && dispatchBusy)) return;
+    actionLockRef.current = true;
     setActionBusyKey(key);
     setTrayError(null);
     try {
@@ -318,6 +327,7 @@ export function QueueTray({
     } catch (err) {
       setTrayError(formatUiError(err, fallbackErr));
     } finally {
+      actionLockRef.current = false;
       setActionBusyKey(null);
     }
   }
@@ -474,7 +484,6 @@ export function QueueTray({
   const visibleItems = hiddenCount > 0 ? userItems.slice(0, effectiveThreshold) : userItems;
 
   if (isCollapsedBar) {
-    const firstPreview = userItems[0]?.prompt.trim() ?? '';
     return (
       <div className="v3-queue-tray is-collapsed-bar" aria-label="后续指令排队队列">
         <button
@@ -487,10 +496,10 @@ export function QueueTray({
           }}
         >
           <span className="v3-queue-collapse-badge mono">
-            队列 {userItems.length}{hasUnconfirmed && ' · 待确认'}
+            排队 {confirmedCount}{hasUnconfirmed && ' · 待确认'}
           </span>
           <span className="v3-queue-collapse-preview">
-            {firstPreview || `共 ${userItems.length} 条待发指令`}
+            {queueHint}
           </span>
           <span className="v3-queue-collapse-cue">
             <span>管理</span>
@@ -523,8 +532,8 @@ export function QueueTray({
             onClick={() => setTrayCollapsed(true)}
           >
             <span className="v3-queue-dot" aria-hidden="true" />
-            <span className="v3-queue-title-main">待发队列 · {userItems.length} 条</span>
-            {!isTouch && <span className="v3-queue-sub">回合结束后按序发送</span>}
+            <span className="v3-queue-title-main">排队 {confirmedCount}</span>
+            <span className="v3-queue-sub">{hasUnconfirmed ? "排队确认中…" : queueHint}</span>
             <ChevronDownIcon size={11} className="v3-queue-head-chev" />
           </button>
         ) : (
@@ -542,7 +551,7 @@ export function QueueTray({
             ) : (
               <>
                 <span className="v3-queue-dot" aria-hidden="true" />
-                <span className="v3-queue-title-main">待发队列 · {userItems.length} 条</span>
+                <span className="v3-queue-title-main">排队 {confirmedCount}</span>
               </>
             )}
           </span>
@@ -931,18 +940,23 @@ export function QueueTray({
                           ? '当前会话正在下发指令中，请稍候'
                           : `当前引擎不支持回合内无损插队，点击将中断当前回合并立即发送${headShortcutHint}`
                       }
-                      onClick={() =>
-                        void runQueueAction(
+                      onClick={() => {
+                        if (interruptItemId !== item.id) {
+                          setInterruptItemId(item.id);
+                          interruptSendConfirm.arm();
+                          return;
+                        }
+                        interruptSendConfirm.trigger(() => runQueueAction(
                           `promote:${item.id}`,
                           () => onPromote(item.id),
                           '中断并发送失败',
                           { requiresSessionIdle: true },
-                        )
-                      }
+                        ));
+                      }}
                     >
                       <StopSquareIcon size={10} />
                       <span>
-                        {actionBusyKey === `promote:${item.id}` ? '发送中…' : '中断发送'}
+                        {actionBusyKey === `promote:${item.id}` ? '发送中…' : interruptItemId === item.id && interruptSendConfirm.armed ? '确认中断' : '中断发送'}
                       </span>
                     </button>
                   )}

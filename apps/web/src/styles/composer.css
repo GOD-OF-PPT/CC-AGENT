@@ -959,3 +959,27 @@
 .cc-composer-parameters.is-touch .cc-model-effort-indicator {
   padding-inline: 8px 3px;
 }
+
+.cc-ide-composer .v3-queue-tray {
+  margin: 0 0 8px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--raised);
+}
+.cc-ide-composer .v3-queue-list {
+  max-height: min(240px, 27dvh);
+  overflow: auto;
+}
+@media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
+  .cc-ide-composer .v3-queue-tray :is(button, .v3-queue-collapse-summary) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .cc-ide-composer .cc-composer-bar.is-touch:is(.is-running-draft-bar, .is-editing-queue-bar) .cc-composer-right {
+    justify-content: flex-end;
+  }
+  .cc-ide-composer .cc-composer-bar.is-touch.is-running-draft-bar .v3-ctx-ring-btn {
+    margin-inline-end: auto;
+  }
+}

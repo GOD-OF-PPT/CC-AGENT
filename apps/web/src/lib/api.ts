@@ -1188,8 +1188,10 @@ export const tasksApi = {
   ) {
     return apiFetch<{
       sessionId?: string;
+      queued?: boolean;
       item?: ThreadQueueItem;
       items?: ThreadQueueItem[];
+      queueRevision?: number;
       steered?: boolean;
       mode?: string;
       switched?: boolean;

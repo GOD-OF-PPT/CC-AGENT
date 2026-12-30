@@ -732,7 +732,7 @@ describe('S-1.2.1 Composer DOM: live textareaRef sync, atomic stash swap under q
     expect(h.onSubmit).toHaveBeenCalledTimes(1);
 
     // Loading state: send CTA is locked (`aria-busy="true"`, `disabled`) and duplicate Enter is ignored while RPC is in-flight
-    const busySendBtn = h.container.querySelector<HTMLButtonElement>('.v5-composer-icon-cta.primary.round')!;
+    const busySendBtn = h.container.querySelector<HTMLButtonElement>('button[aria-busy="true"].v5-composer-icon-cta.primary')!;
     expect(busySendBtn.disabled).toBe(true);
     expect(busySendBtn.getAttribute('aria-busy')).toBe('true');
     await act(async () => {

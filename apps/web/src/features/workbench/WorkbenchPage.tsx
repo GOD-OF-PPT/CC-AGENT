@@ -2248,7 +2248,6 @@ export function WorkbenchPage({
           createdAt: new Date().toISOString(),
         };
         adjustInFlightQueueMutations(submitTaskId, 1);
-        clearSubmittedDraft();
         applyOptimisticQueueItems(submitTaskId, [...prevSnapshot, optimisticQueueItem]);
       } else if (useOptimistic) {
         setOptimisticTurn({
@@ -2346,11 +2345,14 @@ export function WorkbenchPage({
             );
           }
         }
-        if (!useOptimistic && !useOptimisticQueue) {
+        if (!useOptimistic) {
           clearSubmittedDraft();
         }
+        if (res.queued && isStillOnSubmitThread()) {
+          showTransientNotice(activeHost?.online === false ? '已排队，等待宿主机上线' : '已加入排队');
+        }
         const wasQueuedOnly =
-          opts.dispatchMode === 'queue' || Boolean((res as { queued?: boolean }).queued);
+          opts.dispatchMode === 'queue' || Boolean(res.queued);
         if (!useOptimisticQueue) {
           setSubmitBusyLabel(null);
           setBusy(false);
@@ -2378,7 +2380,6 @@ export function WorkbenchPage({
             submitTaskId,
             queueItemsRef.current.filter((it) => it.id !== optimisticQueueId),
           );
-          restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         } else if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
           restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);

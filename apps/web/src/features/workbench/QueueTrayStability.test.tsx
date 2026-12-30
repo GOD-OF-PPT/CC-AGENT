@@ -576,7 +576,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
         />,
       );
     });
-    expect(container.querySelector('.v3-queue-title')?.textContent).toContain('待发队列 · 1 条');
+    expect(container.querySelector('.v3-queue-title')?.textContent).toContain('排队 1');
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
     expect(container.textContent).toContain(qUser.prompt);
     expect(container.textContent).not.toContain('[SUBTASK_EVENT]');
@@ -629,7 +629,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     act(() => root.unmount());
   });
 
-  it('docks QueueTray inside .cc-composer-pod, keeps metadata operable while busy=true, pulls edits into main Composer preserving prior draft, and supports drag reorder', async () => {
+  it('shows QueueTray immediately above .cc-composer-pod, keeps metadata operable while busy=true, pulls edits into main Composer preserving prior draft, and supports drag reorder', async () => {
     mockViewport(1280, false);
 
     const q1 = makeUserQueueItem({ id: 'q_1', position: 1, prompt: '第一条排队任务' });
@@ -705,8 +705,8 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
 
     renderComposer(true);
 
-    // 1. QueueTray is docked directly inside .cc-composer-pod
-    const dockedTray = container.querySelector('.cc-composer-pod > .v3-queue-tray');
+    // 1. QueueTray is a separate card immediately above the composer
+    const dockedTray = container.querySelector('.v3-queue-tray:has(+ .cc-composer-pod)');
     expect(dockedTray).not.toBeNull();
 
     // 2. While busy=true: clear, edit, delete remain operable; steer is disabled with clear tooltip
@@ -1009,10 +1009,10 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     };
 
     renderTray([q1, q2]);
-    // Mobile defaults to a single-line collapsed summary with first-item preview and zero rows
+    // Mobile defaults to a single-line collapsed summary with queue policy and zero rows
     expect(container.querySelector('.v3-queue-tray.is-collapsed-bar')).not.toBeNull();
-    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('队列 2');
-    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('移动端第一条');
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('排队 2');
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('按顺序发送');
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
 
     // Tap summary expands all rows and exposes touch reorder controls

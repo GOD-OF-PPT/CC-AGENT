@@ -821,6 +821,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   );
   const isMobileTouch = useIsMobileTouch(860);
   const interruptConfirm = useConfirmArm(3500);
+  const interruptSendConfirm = useConfirmArm(3500);
+  const interruptHeadIdRef = useRef<string | null>(null);
   const clearDraftConfirm = useConfirmArm(3500);
   const clearStashConfirm = useConfirmArm(3500);
   const [overflowDesktopPos, setOverflowDesktopPos] = useState<{
@@ -965,6 +967,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     dragDepthRef.current = 0;
     setDragOver(false);
     interruptConfirm.disarm();
+    interruptSendConfirm.disarm();
+    interruptHeadIdRef.current = null;
     clearDraftConfirm.disarm();
     clearStashConfirm.disarm();
     stashDeleteConfirm.disarm();
@@ -2844,12 +2848,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         pendingCrossHarness,
         runningEnterMode,
       });
-    const dispatchMode =
-      isRunning &&
-      rawDispatchMode === 'steer' &&
-      isNonSteerableSlashPrompt(effectivePromptForSubmit)
+    const dispatchMode = isWaitingApproval ||
+      (isRunning && rawDispatchMode === 'steer' && isNonSteerableSlashPrompt(effectivePromptForSubmit))
         ? 'queue'
         : rawDispatchMode;
+    if (dispatchMode === 'steer' && isHostOffline) {
+      onNotice('宿主机离线，可以先加入队列');
+      return;
+    }
+    if (dispatchMode === 'steer' && isRunning && !supportsNativeSteer) {
+      if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== null) {
+        interruptHeadIdRef.current = null;
+        interruptSendConfirm.arm();
+        onNotice('再次选择中断发送，确认结束当前回合并发送');
+        return;
+      }
+      interruptSendConfirm.disarm();
+    }
 
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
@@ -3084,7 +3099,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (head) {
           e.preventDefault();
           e.stopPropagation();
-          void onPromoteQueueItem(head.id);
+          if (isHostOffline) return;
+          if (isRunning && !supportsNativeSteer) {
+            if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== head.id) {
+              interruptHeadIdRef.current = head.id;
+              interruptSendConfirm.arm();
+              onNotice('再次按下快捷键，确认中断并发送队首');
+              return;
+            }
+            interruptSendConfirm.disarm();
+          }
+          void onPromoteQueueItem(head.id).catch((err) => onError(formatUiError(err, '发送队首失败')));
           return;
         }
       }
@@ -3270,7 +3295,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
   const showRunningActions =
-    isRunning && !editingQueueId && !pendingCrossHarness && !shellMode && (hasDraftContent || isComposing);
+    (isRunning || isWaitingApproval) && !editingQueueId && !pendingCrossHarness && !shellMode && (hasDraftContent || isComposing);
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
   const showShortcutStrip = !isMobileTouch && !isNarrowBar;
@@ -4254,14 +4279,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
       </div>
 
-      {/* Unified Seamless Floating Composer Pod (with flush top-docked Queue Drawer) */}
-      <div
-        className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${
-          hidePodForMobileQuestion ? 'is-question-collapsed' : ''
-        } ${showDockedQueueTray ? 'has-queue-drawer' : ''} ${
-          editingQueueId ? 'is-editing-queue' : ''
-        }`}
-      >
       {showDockedQueueTray && (
         <QueueTray
           key={threadKey}
@@ -4270,6 +4287,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           isRunning={isRunning}
           isWaitingApproval={isWaitingApproval}
           supportsNativeSteer={supportsNativeSteer}
+          hostOffline={isHostOffline}
           editingItemId={editingQueueId}
           onEditInComposer={beginEditQueueItem}
           onCancelEdit={cancelEditQueueItem}
@@ -4306,6 +4324,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onUndoRemove={onUndoQueueRemove}
         />
       )}
+      <div
+        className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${
+          hidePodForMobileQuestion ? 'is-question-collapsed' : ''
+        } ${
+          editingQueueId ? 'is-editing-queue' : ''
+        }`}
+      >
       <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
           <div className="cc-composer-exec-group">
             <ModelPicker
@@ -5017,7 +5042,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             onClick={() => selectRunningEnterMode('queue')}
                           >
                             <QueueAddIcon size={12} />
-                            <span>排队</span>
+                            <span>{queueSubmitting ? '排队确认中…' : '排队'}</span>
                           </button>
                           <button
                             type="button"
@@ -5026,7 +5051,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             onClick={() => selectRunningEnterMode('steer')}
                           >
                             {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                            <span>{steerVerb}</span>
+                            <span>{!supportsNativeSteer && interruptSendConfirm.armed && !interruptHeadIdRef.current ? '确认中断' : steerVerb}</span>
                           </button>
                         </div>
                       </div>
@@ -5084,7 +5109,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
           {(() => {
             const showStopOnly =
-              isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
+              (isRunning || isWaitingApproval) && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
             if (editingQueueId) {
               const canSaveQueue = Boolean(prompt.trim() || chips.length > 0);
@@ -5147,22 +5172,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             }
 
             if (composerMode === 'task' && (isRunning || isWaitingApproval) && !pendingCrossHarness && !shellMode) {
-              const showLabeledPills = !isNarrowBar || (isMobileTouch && hasDraftContent);
               const showRunKbds = !isMobileTouch && barWidth >= 600;
               const queueSubmitting = localSubmittingMode === 'queue';
               const steerSubmitting = localSubmittingMode === 'steer';
               return (
                 <>
-                  {isMobileTouch && isRunning && !showStopOnly && !isWaitingApproval && hasDraftContent && (
-                    <span className="cc-run-label">运行中</span>
-                  )}
-                  {isRunning && !showStopOnly && (() => {
+                  {!showStopOnly && (() => {
                     const slashBlocksSteer = isNonSteerableSlashPrompt(prompt);
                     return (
                     <>
+                      {!isWaitingApproval && !isHostOffline && !slashBlocksSteer && (
                       <button
                         type="button"
-                        className={`v5-composer-icon-cta ${showLabeledPills ? 'v5-composer-labeled-cta' : ''} ${runningEnterMode === 'queue' || slashBlocksSteer ? 'primary' : 'soft'} ${queueSubmitting ? 'is-busy' : ''}`}
+                        className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'queue' || slashBlocksSteer || isWaitingApproval || isHostOffline ? 'primary' : 'soft'} ${queueSubmitting ? 'is-busy' : ''}`}
                         disabled={effectiveBusy || (!hasDraftContent && !isComposing)}
                         aria-busy={queueSubmitting ? 'true' : undefined}
                         onPointerDown={handleSubmitCtaPointerDown}
@@ -5176,7 +5198,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         ) : (
                           <ArchiveIcon size={14} />
                         )}
-                        {showLabeledPills && (
+                        {(
                           <>
                             <span>排队</span>
                             {showRunKbds && (
@@ -5187,9 +5209,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           </>
                         )}
                       </button>
+                      )}
                       <button
                         type="button"
-                        className={`v5-composer-icon-cta ${showLabeledPills ? 'v5-composer-labeled-cta' : ''} ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
+                        className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
                         disabled={effectiveBusy || slashBlocksSteer || (!hasDraftContent && !isComposing)}
                         aria-busy={steerSubmitting ? 'true' : undefined}
                         onPointerDown={handleSubmitCtaPointerDown}
@@ -5211,7 +5234,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         ) : (
                           <StopSquareIcon size={11} />
                         )}
-                        {showLabeledPills && (
+                        {(
                           <>
                             <span>{steerVerb}</span>
                             {showRunKbds && !slashBlocksSteer && (
