@@ -487,8 +487,11 @@ function unconfirmedSteer(): QueueDispatchError {
 }
 
 export function requiresQueuedSteer(prompt: string, chips?: ComposerChipPayload[]): boolean {
-  return extractHandoffSkillInvocation(prompt, chips).invoked ||
-    /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(prompt.trimStart());
+  const goal = extractGoalSlashCommand(prompt);
+  return [prompt, goal.objective].some((text) =>
+    extractHandoffSkillInvocation(text, chips).invoked ||
+    /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(text.trimStart()),
+  );
 }
 
 function explicitRpcError(error: unknown): QueueDispatchError {
@@ -4366,7 +4369,7 @@ export class SessionService {
     return claimed.map((r) => ({ id: r.id, prompt: r.prompt }));
   }
 
-  private async checkExplicitSteer(task: TaskRow, intent: SteerIntent, sessionId?: string) {
+  async checkExplicitSteer(task: TaskRow, intent: SteerIntent, sessionId?: string) {
     const [[current], latest] = await Promise.all([
       this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1),
       this.getLatestSession(task.id),
@@ -4410,8 +4413,9 @@ export class SessionService {
     userAgent?: string,
     collaborationMode?: 'plan' | 'default',
     intent?: SteerIntent,
+    expectedSessionId?: string,
   ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume'; recordingIncomplete?: boolean }> {
-    const explicitSession = intent ? await this.checkExplicitSteer(task, intent) : null;
+    const explicitSession = intent ? await this.checkExplicitSteer(task, intent, expectedSessionId) : null;
     const [project] = await this.db
       .select()
       .from(projects)
@@ -4459,7 +4463,7 @@ export class SessionService {
     const steerLearnInv = !steerHandoffInv.invoked
       ? extractLearnSkillInvocation(composedPrompt, chips)
       : { invoked: false, focusArgs: '', displayPrompt: composedPrompt };
-    if (intent && (steerHandoffInv.invoked || requiresQueuedSteer(prompt, chips))) {
+    if (intent && (requiresQueuedSteer(prompt, chips) || requiresQueuedSteer(composedPrompt, chips))) {
       throw new QueueDispatchError('dispatch_rejected', '该命令需要排队或等当前回合结束后发送');
     }
     if (!intent && !steerHandoffInv.invoked) {

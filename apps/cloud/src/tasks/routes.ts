@@ -1706,9 +1706,18 @@ export function createTaskRoutes(
       if (steerIntent && (parsed.data.dispatchMode !== 'steer' || wirePromptOverride ||
           (parsed.data.targetHarness !== undefined && parsed.data.targetHarness !== task.harness) ||
           (parsed.data.targetChannelId !== undefined && parsed.data.targetChannelId !== (task.channelId ?? null)) ||
-          requiresQueuedSteer(strippedPrompt, parsed.data.chips))) {
+          requiresQueuedSteer(strippedPrompt, parsed.data.chips) ||
+          requiresQueuedSteer(formatPromptWithChips(strippedPrompt, parsed.data.chips, task.harness as HarnessKind), parsed.data.chips))) {
         throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
       }
+
+      const wantsMsgGoal = Boolean(
+        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
+      );
+      // Reject stale steering before registering a goal or review contract, then pin the same session for delivery.
+      const steerSessionId = steerIntent && ((wantsMsgGoal && goalEngine) || (parsed.data.handoffContract && mcpService))
+        ? (await sessionService.checkExplicitSteer(task, steerIntent)).id
+        : undefined;
 
       let contractPromptSuffix = '';
       if (parsed.data.handoffContract && mcpService) {
@@ -1738,9 +1747,6 @@ export function createTaskRoutes(
       }
 
       let activeTask = task;
-      const wantsMsgGoal = Boolean(
-        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
-      );
       if (wantsMsgGoal && goalEngine) {
         const objectiveText =
           parsed.data.goal?.objective?.trim() ||
@@ -1783,6 +1789,7 @@ export function createTaskRoutes(
           c.req.header('user-agent'),
           parsed.data.collaborationMode,
           steerIntent,
+          steerSessionId,
         ));
       }
 

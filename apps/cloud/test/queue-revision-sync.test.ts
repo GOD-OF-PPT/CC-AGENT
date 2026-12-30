@@ -7,6 +7,7 @@ import { createDb } from '../src/db/index.js';
 import { hostEvents, hosts, projects, sessions, tasks, threadQueueItems } from '../src/db/schema.js';
 import type { GoalEngine } from '../src/goals/engine.js';
 import { HostHub, HostRpcError } from '../src/hosts/hub.js';
+import type { McpOrchestrationService } from '../src/mcp/server.js';
 import { SessionService } from '../src/sessions/service.js';
 import { createTaskRoutes } from '../src/tasks/routes.js';
 import { TaskService } from '../src/tasks/service.js';
@@ -30,7 +31,11 @@ function snapshotSignature(items: ThreadQueueItemPayload[]): string {
   );
 }
 
-async function createQueueTestHarness(suffix: string, goalEngine?: GoalEngine) {
+async function createQueueTestHarness(
+  suffix: string,
+  goalEngine?: GoalEngine,
+  mcpService?: McpOrchestrationService,
+) {
   const dbHandle = await createDb('memory://');
   await dbHandle.ensureSchema();
   const hub = new HostHub(dbHandle.db);
@@ -93,7 +98,7 @@ async function createQueueTestHarness(suffix: string, goalEngine?: GoalEngine) {
     await next();
   });
   app.route('/api/tasks', createTaskRoutes(dbHandle.db, taskService, sessionService,
-    undefined, undefined, undefined, undefined, undefined, undefined, undefined, goalEngine));
+    undefined, undefined, undefined, mcpService, undefined, undefined, undefined, goalEngine));
 
   async function reqJson<T>(path: string, init?: RequestInit): Promise<{ status: number; data: T }> {
     const res = await app.request(`http://localhost${path}`, {
@@ -399,29 +404,76 @@ describe('Cloud monotonic queueRevision synchronization', () => {
 
   it('validates normalized commands before dispatching an explicit steer or arming a goal', async () => {
     const configureGoal = vi.fn();
-    const ctx = await createQueueTestHarness('normalized-steer', { configureGoal } as unknown as GoalEngine);
+    const requestTaskAcceptance = vi.fn(async () => ({ reviewerTask: null, contract: null }));
+    const ctx = await createQueueTestHarness(
+      'normalized-steer',
+      { configureGoal } as unknown as GoalEngine,
+      { requestTaskAcceptance } as unknown as McpOrchestrationService,
+    );
     try {
+      const sid = 'ses_normalized_steer';
+      const db = ctx.dbHandle.db;
+      await db.insert(sessions).values({
+        id: sid, taskId: ctx.taskId, hostId: ctx.hostId, harness: 'codex', status: 'running',
+      });
+      vi.spyOn(ctx.hub, 'hasHostCapability').mockReturnValue(true);
       const native = vi.spyOn(ctx.sessionService, 'steerMessage').mockResolvedValue({
         sessionId: 'native-receipt', mode: 'native', steered: true,
       });
       const interrupt = vi.spyOn(ctx.sessionService, 'interruptTask').mockRejectedValue(new Error('unexpected interrupt'));
       const ordinary = vi.spyOn(ctx.sessionService, 'sendMessage').mockRejectedValue(new Error('unexpected send'));
-      const send = (prompt: string) => ctx.reqJson<{ code?: string }>(`/api/tasks/${ctx.taskId}/messages`, {
-        method: 'POST', body: JSON.stringify({ prompt, dispatchMode: 'steer', steerIntent: 'native_only' }),
+      const send = (prompt: string, withContract = false) => ctx.reqJson<{ code?: string }>(`/api/tasks/${ctx.taskId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt, dispatchMode: 'steer', steerIntent: 'native_only',
+          ...(withContract ? { handoffContract: { summary: 'Review after the turn' } } : {}),
+        }),
       });
-      expect((await send('/goal /handoff')).status).toBe(409);
+      expect((await send('/goal /handoff', true)).status).toBe(409);
       expect((await send('/goal /compact')).data.code).toBe('dispatch_rejected');
+      expect((await send('/goal /goal /handoff', true)).status).toBe(409);
+      for (const status of ['idle', 'waiting_approval']) {
+        await db.update(sessions).set({ status }).where(eq(sessions.id, sid));
+        expect(await send('/goal verify the fix', true)).toMatchObject({
+          status: 409, data: { code: 'dispatch_rejected' },
+        });
+      }
+      await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, sid));
+      const pendingApproval = vi.spyOn(ctx.sessionService, 'hasPendingBlockingApproval').mockResolvedValue(true);
+      expect(await send('/goal verify the fix', true)).toMatchObject({
+        status: 409, data: { code: 'dispatch_rejected' },
+      });
+      pendingApproval.mockRestore();
       expect(configureGoal).not.toHaveBeenCalled();
+      expect(requestTaskAcceptance).not.toHaveBeenCalled();
       expect(interrupt).not.toHaveBeenCalled();
       expect(ordinary).not.toHaveBeenCalled();
       expect(native).not.toHaveBeenCalled();
-      expect((await send('/goal verify the fix')).status).toBe(200);
+      expect((await send('/goal verify the fix', true)).status).toBe(200);
       expect(configureGoal).toHaveBeenCalledTimes(1);
       expect(native).toHaveBeenCalledTimes(1);
       expect(native.mock.calls[0]?.[1]).toBe('verify the fix');
-      expect(native.mock.calls[0]?.at(-1)).toBe('native_only');
+      expect(native.mock.calls[0]?.[8]).toBe('native_only');
+      expect(native.mock.calls[0]?.[9]).toBe(sid);
+      expect(requestTaskAcceptance).toHaveBeenCalledTimes(1);
       expect(interrupt).not.toHaveBeenCalled();
       expect(ordinary).not.toHaveBeenCalled();
+
+      native.mockRestore();
+      const rpc = vi.spyOn(ctx.hub, 'requestHost');
+      configureGoal.mockImplementationOnce(async () => {
+        await db.update(sessions).set({ status: 'idle' }).where(eq(sessions.id, sid));
+        await db.insert(sessions).values({
+          id: 'new_turn_session',
+          taskId: ctx.taskId,
+          hostId: ctx.hostId,
+          harness: 'codex',
+          status: 'running',
+          startedAt: new Date(Date.now() + 1000),
+        });
+      });
+      expect((await send('/goal verify the next patch')).status).toBe(409);
+      expect(rpc).not.toHaveBeenCalled();
     } finally {
       await ctx.close();
     }
