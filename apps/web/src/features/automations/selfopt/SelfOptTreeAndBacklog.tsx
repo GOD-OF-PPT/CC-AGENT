@@ -1119,7 +1119,11 @@ export function SelfOptTreeAndBacklog({
                       <MoreHorizontalIcon size={16} />
                     </Button>
                     <div className="cc-so-finding-meta">
-                      {SURFACE_LABELS[finding.surface]} · {finding.disposalTrack === 'ui_review_card' ? '预览确认' : '自动合入'}
+                      <span>
+                        {SURFACE_LABELS[finding.surface]} · {finding.disposalTrack === 'ui_review_card'
+                          ? <>预览确认<span className="cc-sr-only">合入</span></>
+                          : <><span className="cc-sr-only">全绿</span>自动合入</>}
+                      </span>
                       {finding.status === 'in_progress' && <span className="cc-so-finding-live">修复中</span>}
                       {finding.status === 'open' && finding.attemptCount >= 3 && <span className="cc-so-finding-alert">需人工审查</span>}
                       {finding.status === 'resolved' && <span className="cc-sr-only">已解决</span>}
