@@ -6,6 +6,7 @@ const productionScenarios: SelfOptimizeScenario[] = [
   ...scenarios,
   { id: 'filters-open', title: '展开 · 筛选、并发与批量操作', view: 'explore', startWith: 'filters' },
   { id: 'tree-open', title: '展开 · 功能树与问题池联动', view: 'explore', startWith: 'tree' },
+  { id: 'dense-panel', title: '受限容器 · 长状态与清池等待', view: 'explore', paused: true, denseRun: true, startWith: 'tree' },
 ];
 
 const interactions: FixtureInteraction[] = [
@@ -26,6 +27,7 @@ export const fixture: FixtureModule = {
   states: productionScenarios.map((scenario) => ({
     id: 'b-' + scenario.id,
     title: scenario.title,
+    frameStyle: scenario.id === 'dense-panel' ? { maxWidth: 744, marginInline: 'auto' } : undefined,
     render: () => <SelfOptimizeFixture key={scenario.id} scenario={scenario} />,
   })),
   interactions,

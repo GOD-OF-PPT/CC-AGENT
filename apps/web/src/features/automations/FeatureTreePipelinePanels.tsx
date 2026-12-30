@@ -1127,7 +1127,7 @@ export function FeatureTreePanel({
           gap: 8,
         }}
       >
-        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
+        <div className="cc-so-tree-overview">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <h3 className="cc-so-tree-heading">功能树</h3>
             <span className="cc-sr-only">

@@ -535,7 +535,7 @@ export function SelfOptTreeAndBacklog({
 
       {(optimizationFindings.length > 0 || openTotal > 0) && (
         <>
-          <div className="cc-so-backlog-toolbar">
+          <div className="cc-so-backlog-toolbar" data-visual-overflow-boundary="">
             <SearchIcon size={16} className="cc-so-search-glyph" aria-hidden="true" />
             <input
               ref={searchRef}
@@ -719,6 +719,7 @@ export function SelfOptTreeAndBacklog({
                 : ''
             }`}
             data-testid="findings-drain-banner"
+            data-visual-overflow-boundary=""
           >
             <div className="cc-so-delegate-row">
               <div className="cc-so-flex-wrap">
@@ -1226,7 +1227,14 @@ export function SelfOptTreeAndBacklog({
     >
       {backlogBlock}
       {featureTreeBlock && (
-        <aside ref={treeRef} id={treeId} className="cc-so-tree-rail" data-so-disclosure="tree" aria-label="功能树与问题分拣">
+        <aside
+          ref={treeRef}
+          id={treeId}
+          className="cc-so-tree-rail"
+          data-so-disclosure="tree"
+          data-visual-overflow-boundary=""
+          aria-label="功能树与问题分拣"
+        >
           {featureTreeBlock}
           {priorityRail}
         </aside>

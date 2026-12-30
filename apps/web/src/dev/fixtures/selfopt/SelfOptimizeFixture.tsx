@@ -26,6 +26,7 @@ export interface SelfOptimizeScenario {
   dirty?: boolean;
   draining?: boolean;
   paused?: boolean;
+  denseRun?: boolean;
   noTree?: boolean;
   gateFailed?: boolean;
   diff?: 'loading' | 'ready' | 'failed';
@@ -52,6 +53,7 @@ export const scenarios: SelfOptimizeScenario[] = [
   { id: 'live', title: '实时 · 六角色与并行分片', active: true },
   { id: 'draining', title: '实时 · 清池并发与暂停', view: 'explore', draining: true },
   { id: 'drain-paused', title: '阻塞 · 待确认满三项', view: 'explore', paused: true },
+  { id: 'dense-run', title: '拥挤数据 · 功能树分叉与清池等待', view: 'explore', paused: true, denseRun: true },
   { id: 'diff', title: '详情 · 变更与分片', diff: 'ready' },
   { id: 'reject', title: '详情 · 退回说明', reject: 'inbox' },
   { id: 'history-reject', title: '详情 · 历史退回', reject: 'history' },
@@ -77,6 +79,23 @@ const diffFiles = [
   { slice: 'S-2', name: 'self-optimize.css', removed: 'min-height: var(--hit-sm);', added: 'min-height: var(--hit-touch);' },
 ];
 
+const denseTree = statusSeed.featureTree && {
+  ...statusSeed.featureTree,
+  summary: {
+    ...statusSeed.featureTree.summary,
+    totalNodes: 48,
+    coveredNodes: 30,
+    coveragePercent: 63,
+    totalMicroSpecs: 48,
+    verifiedMicroSpecs: 19,
+    unscannedNodes: 18,
+    healthyCooldownNodes: 2,
+    needsAttentionNodes: 28,
+    recommendedNextNodeTitle: 'Worktree 远端基线五态无损对齐与 Windows NTFS Junction 安全解绑',
+    recommendedReason: '真实报错与纠偏信号 2 条，待修问题 6 项，节点待优化',
+  },
+};
+
 export function SelfOptimizeFixture({
   scenario,
   children = (props) => <SelfOptimizeWorkspace {...props} />,
@@ -89,10 +108,24 @@ export function SelfOptimizeFixture({
   const [selectedProject, setSelectedProject] = useState(projectId);
   const [work, setWork] = useState<ProjectOptimizationFindingItem[]>(scenario.empty ? [] : findings);
   const [runHistory, setRunHistory] = useState(scenario.empty ? [] : history);
-  const [reviews, setReviews] = useState(scenario.empty || scenario.gateFailed ? [] : scenario.paused ? [review, secondReview, { ...secondReview, id: 'review-model', summary: '六角色表单标签对齐' }] : [review, secondReview]);
+  const layoutReview = scenario.denseRun
+    ? { ...review, baselineSync: { status: 'diverged' as const, localAhead: 30, remoteAhead: 48 } }
+    : review;
+  const [reviews, setReviews] = useState(scenario.empty || scenario.gateFailed ? [] : scenario.paused ? [layoutReview, secondReview, { ...secondReview, id: 'review-model', summary: '六角色表单标签对齐' }] : [layoutReview, secondReview]);
   const [currentRun, setCurrentRun] = useState(scenario.approving ? approval : scenario.active ? live : null);
   const [rules, setRules] = useState<LearningItem[]>(scenario.empty ? [] : learnings);
-  const [drainState, setDrainState] = useState<BacklogDrainStateItem | null>(scenario.draining ? drain : scenario.paused ? { ...drain, active: false, reviewReadyCount: 3, pausedReason: 'review_backlog_cap' as const } : null);
+  const [drainState, setDrainState] = useState<BacklogDrainStateItem | null>(scenario.denseRun ? {
+    ...drain,
+    active: true,
+    pausedReason: 'review_backlog_cap',
+    pausedNote: '已有 3 个待确认合入提案等待审查，请先合入或驳回任一提案，管家将自动继续清池。',
+    currentBatchIndex: 24,
+    totalPlannedBatches: 30,
+    batchSize: 50,
+    processedRunsCount: 24,
+    resolvedCount: 8,
+    reviewReadyCount: 22,
+  } : scenario.draining ? drain : scenario.paused ? { ...drain, active: false, reviewReadyCount: 3, pausedReason: 'review_backlog_cap' as const } : null);
   const [config, setConfig] = useState<NonNullable<typeof statusSeed.projectConfig>>({
     ...statusSeed.projectConfig!,
     enabled: !scenario.cold,
@@ -101,7 +134,7 @@ export function SelfOptimizeFixture({
     },
   });
   const [initialized, setInitialized] = useState(!scenario.cold);
-  const [tree, setTree] = useState(scenario.cold || scenario.noTree ? null : statusSeed.featureTree);
+  const [tree, setTree] = useState(scenario.cold || scenario.noTree ? null : scenario.denseRun ? denseTree : statusSeed.featureTree);
   const [degraded, setDegraded] = useState(Boolean(scenario.degraded));
   const [findingStatus, setFindingStatus] = useState<Props['findingStatusFilter']>(scenario.findingStatus ?? 'open');
   const [surface, setSurface] = useState<Props['findingSurfaceFilter']>('all');
@@ -192,10 +225,10 @@ export function SelfOptimizeFixture({
       optimizationRuns: runList,
       optimizationFindings: projectFindings,
       findingsSummary: {
-        total: projectFindings.length,
-        open: open.length,
-        resolved: projectFindings.filter((finding) => finding.status === 'resolved').length,
-        inProgress: projectFindings.filter((finding) => finding.status === 'in_progress').length,
+        total: scenario.denseRun ? 238 : projectFindings.length,
+        open: scenario.denseRun ? 44 : open.length,
+        resolved: scenario.denseRun ? 44 : projectFindings.filter((finding) => finding.status === 'resolved').length,
+        inProgress: scenario.denseRun ? 150 : projectFindings.filter((finding) => finding.status === 'in_progress').length,
         dismissed: projectFindings.filter((finding) => finding.status === 'dismissed').length,
         openBySurface: {
           ui_ux: open.filter((finding) => finding.surface === 'ui_ux').length,
