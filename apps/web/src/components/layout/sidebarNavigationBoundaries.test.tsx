@@ -688,7 +688,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
           (el) => el.getAttribute('data-kbd') ?? '',
         );
         expect(expandedKbds).toContain('Ctrl+B');
-        expect(expandedKbds).toContain('Ctrl+J');
+        expect(expandedKbds).toContain('Ctrl+K');
         expect(expandedKbds).toContain('Ctrl+,');
         expect(expandedKbds).toContain('Ctrl+/');
         for (const kbd of expandedKbds) {
@@ -697,8 +697,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
 
         const settingsKbd = container.querySelector('.cc-rail-settings-btn .v3-kbd');
         expect(settingsKbd?.textContent).toBe('Ctrl+,');
-        const searchJumpBtn = container.querySelector('.v4-search-jump-kbd');
-        expect(searchJumpBtn?.textContent).toBe('Ctrl+J');
+        const searchJumpBtn = container.querySelector('button[aria-label="全局搜索"]');
+        expect(searchJumpBtn?.getAttribute('data-kbd')).toBe('Ctrl+K');
 
         act(() => container.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
         const settleBtn = container.querySelector<HTMLButtonElement>(
@@ -719,7 +719,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         const miniRailKbds = Array.from(
           container.querySelectorAll<HTMLElement>('.v5-desktop-mini-rail [data-kbd]'),
         ).map((el) => el.getAttribute('data-kbd') ?? '');
-        expect(miniRailKbds).toEqual(expect.arrayContaining(['Ctrl+B', 'Ctrl+J', 'Ctrl+,', 'Ctrl+/']));
+        expect(miniRailKbds).toEqual(expect.arrayContaining(['Ctrl+B', 'Ctrl+K', 'Ctrl+,', 'Ctrl+/']));
         for (const kbd of miniRailKbds) {
           expect(kbd).not.toContain('⌘');
         }
@@ -837,12 +837,14 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(list.querySelector('[role="alert"]')).toBeNull();
     });
 
-    it('filters sessions across host, search and engine without rendering pending inbox triage controls', () => {
+    it('keeps host/engine filters local and folds only after intentional list scroll', () => {
       const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
       const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
       const onChangeHostFilter = vi.fn();
+      const onOpenJumpPalette = vi.fn();
       const { container } = renderSidebar({
         onChangeHostFilter,
+        onOpenJumpPalette,
         hosts: [makeHost(), makeHost({ id: 'h2' })],
         hostFilterId: 'h1',
         unifiedSessions: [
@@ -855,34 +857,62 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         ],
       });
       const click = (selector: string) => act(() => container.querySelector<HTMLButtonElement>(selector)!.click());
-      const search = (text: string) => {
-        const input = container.querySelector<HTMLInputElement>('.v3-search-box input')!;
-        act(() => {
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-        });
-      };
+      const scroll = container.querySelector<HTMLDivElement>('.v3-sidebar-scroll')!;
+      Object.defineProperties(scroll, { scrollHeight: { value: 800 }, clientHeight: { value: 260 } });
+      const panel = container.querySelector<HTMLDivElement>('.session-filters')!;
+      const scrollTo = (top: number) => act(() => {
+        scroll.scrollTop = top;
+        scroll.dispatchEvent(new Event('scroll', { bubbles: false }));
+      });
+      const wheel = () => act(() => scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: 32, bubbles: true })));
       const visibleRowCount = () => container.querySelectorAll('.v3-thread-row').length;
+      expect(container.querySelector('.v3-search-box input')).toBeNull();
+      click('[aria-label="全局搜索"]');
+      expect(onOpenJumpPalette).toHaveBeenCalledOnce();
       expect(container.querySelector('.cc-sidebar-inbox-badge')).toBeNull();
-      click('.cc-desktop-filter-toggle');
+      click('.cc-sidebar-filter-toggle');
       expect(container.querySelector('.v3-inbox-triage-bar')).toBeNull();
-      expect(container.querySelector('.v3-inbox-triage-pill')).toBeNull();
-      expect(container.querySelector('.v3-inbox-next-btn')).toBeNull();
-      click('.v5-h-icon-chip.h-codex, .v5-h-icon-chip.h-co');
-      search('合并');
-      expect(visibleRowCount()).toBe(2);
-      search('发布');
-      expect(visibleRowCount()).toBe(1);
-      search('没有匹配');
-      expect(visibleRowCount()).toBe(0);
-      expect(container.querySelector('.session-load')?.textContent).toContain('当前筛选条件下暂无匹配会话');
-      click('.v4-search-clear-btn');
+      const [host, engine] = panel.querySelectorAll('select');
+      expect(host?.value).toBe('h1');
+      act(() => {
+        engine!.value = 'codex';
+        engine!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
       expect(visibleRowCount()).toBe(3);
-      click('.cc-desktop-filter-toggle');
-      expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
+      expect(container.querySelector('.cc-sidebar-filter-badge')?.textContent).toBe('2');
+      scrollTo(112);
+      expect(panel.hidden).toBe(false);
+      wheel();
+      scrollTo(150);
+      expect(panel.hidden).toBe(false);
+      wheel();
+      scrollTo(160);
+      expect(panel.hidden).toBe(true);
+      expect(scroll.scrollTop).toBe(160);
+      expect(container.querySelector('.cc-sidebar-filter-badge')?.textContent).toBe('2');
+      expect(visibleRowCount()).toBe(3);
+      click('.cc-sidebar-filter-toggle');
+      expect(panel.querySelectorAll('select')[1]?.value).toBe('codex');
       click('.cc-sidebar-filter-reset');
       expect(visibleRowCount()).toBe(4);
       expect(onChangeHostFilter).toHaveBeenCalledWith(null);
+    });
+
+    it('folds the filter panel after a touch scroll through the drawer touch guard', () => {
+      mockViewport(320, 640, true);
+      const { container } = renderSidebar();
+      const toggle = container.querySelector<HTMLButtonElement>('.cc-sidebar-filter-toggle')!;
+      const scroller = container.querySelector<HTMLDivElement>('.v3-sidebar-scroll')!;
+      Object.defineProperties(scroller, { scrollHeight: { value: 800 }, clientHeight: { value: 260 } });
+      act(() => toggle.click());
+      act(() => {
+        scroller.dispatchEvent(makeTouchEvent('touchstart', 100, 230));
+        scroller.dispatchEvent(makeTouchEvent('touchmove', 100, 170));
+        scroller.scrollTop = 60;
+        scroller.dispatchEvent(new Event('scroll'));
+      });
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(scroller.scrollTop).toBe(60);
     });
 
     it('distinguishes the five execution states, unread attention and settlement independently', () => {
@@ -1283,7 +1313,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(addProjLabel?.textContent).toBe('新建项目');
 
       // Mobile Sync button inside filter fold wraps offline state in <DisabledHint>
-      const filterBtn = container.querySelector<HTMLButtonElement>('.v5-filter-toggle-btn')!;
+      const filterBtn = container.querySelector<HTMLButtonElement>('.cc-sidebar-filter-toggle')!;
       act(() => {
         filterBtn.click();
       });
@@ -1335,8 +1365,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       });
       expect(document.body.querySelector('.v3-thread-action-sheet')).toBeNull();
 
-      // Left-swipe starting on <input> inside mobile drawer is IGNORED
-      const searchInput = aside.querySelector<HTMLInputElement>('.v3-search-box input')!;
+      // A selector gesture is isolated from the drawer swipe
+      const searchInput = aside.querySelector<HTMLSelectElement>('.cc-sidebar-filter-fields select')!;
       expect(searchInput).toBeTruthy();
       act(() => {
         searchInput.dispatchEvent(makeTouchEvent('touchstart', 240, 120));

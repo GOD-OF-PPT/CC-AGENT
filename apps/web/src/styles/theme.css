@@ -4456,6 +4456,31 @@ a.cc-md-file-chip {
 }
 
 /* Jump Palette */
+html:not([data-kb-open='1']) .v3-modal-backdrop.v3-jump-backdrop {
+  align-items: center !important;
+  padding-block: max(12px, env(safe-area-inset-top, 0px), env(safe-area-inset-bottom, 0px)) !important;
+}
+.v3-jump-session {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.v3-jump-session-title {
+  color: var(--ink);
+  font-weight: 580;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v3-jump-session-meta {
+  color: var(--text-2, var(--dim));
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
+  .v3-jump-input-wrap > button { min-width: 44px; min-height: 44px; }
+}
 .v3-jump-input-wrap {
   display: flex;
   align-items: center;

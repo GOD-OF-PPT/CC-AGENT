@@ -21,7 +21,6 @@ import {
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
-  CommandIcon,
   CopyIcon,
   EditPenIcon,
   FolderIcon,
@@ -31,6 +30,8 @@ import {
   PinIcon,
   PlusIcon,
   RefreshIcon,
+  SearchIcon,
+  SlidersIcon,
   ReplyIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
@@ -44,7 +45,7 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
-import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatShortcutForOs, isApplePlatform } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 import {
@@ -57,7 +58,6 @@ import { formatTpsNumber, type ModelTpsSnapshot } from '../../lib/modelTps';
 import {
   countSessionsByHarness,
   formatFullTimestamp,
-  formatSessionCountBadge,
   formatShortTime,
   INDEFINITE_SNOOZE,
   nestChildSessions,
@@ -102,7 +102,7 @@ export interface ThreadSidebarProps {
   onOpenNewTask?: (projectId?: string | null) => void;
   onOpenJumpPalette?: () => void;
   onCloseMobileDrawer?: () => void;
-  headerSlot?: ReactNode;
+  headerSlot?: (actions: ReactNode) => ReactNode;
   toolsSlot?: ReactNode;
   footerSlot?: ReactNode;
 }
@@ -186,6 +186,8 @@ const DEFAULT_COLLAPSED_SECTIONS: Readonly<Record<string, boolean>> = {
   snoozed: true,
 };
 const THREAD_DRAG_MIME = 'application/x-cc-thread-key';
+const FILTER_FOLD_SCROLL_PX = 48;
+const FILTER_SCROLL_INTENT_MS = 550;
 
 export const RESIDENT_LIFECYCLE_REASON = '常驻自进化会话需持续接收反馈，不能归档或取消置顶。';
 
@@ -361,7 +363,6 @@ export function ThreadSidebar({
       // ignore
     }
   };
-  const [query, setQuery] = useState('');
   const [harnessFilter, setHarnessFilter] = useState<HarnessKind | null>(null);
   const [menuPosition, setCtxMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const menuItem = menuPosition && unifiedSessions.find((s) => s.key === menuPosition.key);
@@ -379,18 +380,53 @@ export function ThreadSidebar({
   const [showFilterRows, setShowFilterRows] = useState(false);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
   const controlsId = useId();
+  const filterPanelRef = useRef<HTMLDivElement>(null);
+  const filterScrollRef = useRef<{ top: number; distance: number; expiresAt: number } | null>(null);
+  const resetFilterScrollIntent = () => {
+    filterScrollRef.current = null;
+  };
+
+  function trackFilterScrollIntent(scroller: HTMLElement) {
+    if (!showFilterRows || collapsed) return;
+    const limit = scroller.scrollHeight - scroller.clientHeight;
+    if (limit <= 0) return;
+    const now = performance.now();
+    const prior = filterScrollRef.current;
+    filterScrollRef.current = prior && prior.expiresAt >= now
+      ? { ...prior, expiresAt: now + FILTER_SCROLL_INTENT_MS }
+      : { top: Math.max(0, Math.min(scroller.scrollTop, limit)), distance: 0, expiresAt: now + FILTER_SCROLL_INTENT_MS };
+  }
+
+  function foldFiltersOnListScroll(scroller: HTMLElement) {
+    const intent = filterScrollRef.current;
+    if (!showFilterRows || !intent || intent.expiresAt < performance.now()) return;
+    const top = Math.max(0, Math.min(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight));
+    const delta = top - intent.top;
+    intent.top = top;
+    if (delta < 0) intent.distance = 0;
+    if (delta <= 0) return;
+    intent.distance += delta;
+    if (intent.distance < FILTER_FOLD_SCROLL_PX || draggingThreadKey) return;
+    const focused = document.activeElement;
+    const filterHasFocus = focused instanceof HTMLElement && filterPanelRef.current?.contains(focused);
+    closeFilters(Boolean(filterHasFocus));
+  }
   function switchGrouping(next: 'project' | 'lifecycle') {
     setMode(next);
     closeFilters();
   }
 
-  function closeFilters() {
+  function closeFilters(restoreFocus = true) {
+    filterScrollRef.current = null;
     setShowFilterRows(false);
-    filterTriggerRef.current?.focus({ preventScroll: true });
+    if (restoreFocus) filterTriggerRef.current?.focus({ preventScroll: true });
   }
-  useBackDismiss(showFilterRows && !collapsed, closeFilters, 'session-filters');
+  useBackDismiss(showFilterRows && !collapsed, () => closeFilters(), 'session-filters');
   useEffect(() => {
-    if (collapsed) setShowFilterRows(false);
+    if (collapsed) {
+      filterScrollRef.current = null;
+      setShowFilterRows(false);
+    }
   }, [collapsed]);
   const drawerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>(
@@ -613,11 +649,6 @@ export function ThreadSidebar({
         drawerSwipeRef.current = null;
         return;
       }
-      const hostStrip = target?.closest<HTMLElement>('.v3-sidebar-host-filter');
-      if (hostStrip && hostStrip.scrollWidth > hostStrip.clientWidth + 1) {
-        drawerSwipeRef.current = null;
-        return;
-      }
       const t = e.touches[0];
       if (!t) return;
       drawerSwipeRef.current = { x: t.clientX, y: t.clientY, active: true };
@@ -670,8 +701,7 @@ export function ThreadSidebar({
     el.addEventListener('touchcancel', onTouchEnd, { passive: true });
 
     const detachTouchGuard = attachTouchScrollGuard(el, {
-      verticalScrollSelectors: ['.v3-sidebar-scroll', '.v3-header-popover-list', '.v4-rail-popover'],
-      horizontalScrollSelectors: ['.v3-sidebar-host-filter'],
+      verticalScrollSelectors: ['.v3-sidebar-scroll', '.session-filters', '.session-controls', '.v3-header-popover-list', '.v4-rail-popover'],
       allowSelfVerticalScroll: true,
     });
 
@@ -781,24 +811,19 @@ export function ThreadSidebar({
   }, [projects, unifiedSessions]);
   const hostNames = useMemo(() => new Map(hosts.map((host) => [host.id, host.name])), [hosts]);
 
-  const baseFiltered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return unifiedSessions.filter((item) => {
-      if (hostFilterId && item.hostId !== hostFilterId) return false;
-      if (!q) return true;
-      const hay = `${item.title} ${item.task?.branchName ?? ''} ${item.projectLabel} ${item.subtitle} ${item.harness} ${item.external?.cwd ?? ''}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }, [unifiedSessions, hostFilterId, query]);
-
-  const activeBaseFiltered = useMemo(
-    () => baseFiltered.filter((item) => item.lifecycleState !== 'settled'),
-    [baseFiltered],
+  const baseFiltered = useMemo(
+    () => hostFilterId ? unifiedSessions.filter((item) => item.hostId === hostFilterId) : unifiedSessions,
+    [unifiedSessions, hostFilterId],
   );
 
-  const harnessCounts = useMemo(
-    () => countSessionsByHarness(activeBaseFiltered),
-    [activeBaseFiltered],
+  const harnessCounts = useMemo(() => countSessionsByHarness(baseFiltered), [baseFiltered]);
+  const installedHarnesses = useMemo(
+    () => new Set(activeHosts.flatMap((host) => (host.clis ?? []).filter((cli) => cli.installed).map((cli) => cli.kind))),
+    [activeHosts],
+  );
+  const harnessOptions = SIDEBAR_HARNESS_OPTIONS.filter(({ harness, alwaysShow }) =>
+    harnessFilter === harness || harnessCounts.byHarness[harness] > 0 ||
+    (installedHarnesses.size > 0 ? installedHarnesses.has(harness) : alwaysShow),
   );
 
   const filtered = useMemo(
@@ -855,7 +880,6 @@ export function ThreadSidebar({
       string,
       { groupId: string; projectId: string | null; hostId: string; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
     >();
-    const q = query.trim().toLowerCase();
 
     for (const p of projects) {
       if (hostFilterId && p.hostId !== hostFilterId) continue;
@@ -888,12 +912,9 @@ export function ThreadSidebar({
       grp.rows.push(item);
     }
 
-    const list = Array.from(map.values()).filter((g) => {
-      if (!g.projectId && g.rows.length === 0) return false;
-      if (harnessFilter && g.rows.length === 0) return false;
-      if (!q) return true;
-      return g.rows.length > 0 || g.name.toLowerCase().includes(q);
-    });
+    const list = Array.from(map.values()).filter((group) =>
+      group.rows.length > 0 || (group.projectId && !harnessFilter),
+    );
     for (const grp of list) {
       grp.rows.sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -932,7 +953,7 @@ export function ThreadSidebar({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [projects, filtered, hostFilterId, query, harnessFilter]);
+  }, [projects, filtered, hostFilterId, harnessFilter]);
 
   // Host resource pressure check (>= 88% RAM or < 10 GiB free disk)
   const hostPressure = useMemo(() => {
@@ -1627,12 +1648,18 @@ export function ThreadSidebar({
     : [];
   const batchKey = JSON.stringify(completedInActive.map((item) => item.key).sort());
   const batchArmed = batchSettleConfirm.armedKey === batchKey;
-  const hasHostOrHarnessFilter = harnessFilter !== null || Boolean(hostFilterId);
-  const hasClearableFilter =
-    hasHostOrHarnessFilter || query.trim().length > 0;
+  const filterLabels = [
+    hostFilterId ? hostNames.get(hostFilterId) : null,
+    harnessOptions.find((option) => option.harness === harnessFilter)?.label,
+  ].filter((label): label is string => Boolean(label));
+  const filterCount = Number(Boolean(hostFilterId)) + Number(Boolean(harnessFilter));
+  const hasClearableFilter = filterCount > 0;
+  const modeLabel = mode === 'lifecycle' ? '按状态' : '按项目';
+  const filterSummary = [modeLabel, ...filterLabels].join(' · ');
+
   function resetFilters() {
+    filterScrollRef.current = null;
     setHarnessFilter(null);
-    setQuery('');
     onChangeHostFilter?.(null);
   }
   const awaitingWorkspace = !sessionsReady && unifiedSessions.length === 0;
@@ -1650,33 +1677,42 @@ export function ThreadSidebar({
   }
 
   const hasRefreshErrorWithRows = !awaitingWorkspace && Boolean(sessionsError);
-  const viewCount = hasClearableFilter ? (
-    <button type="button" className="cc-sidebar-filter-reset" onClick={resetFilters}>
-      重置筛选
-    </button>
-  ) : hasRefreshErrorWithRows ? (
-    onRetrySessions ? (
+  const headerActions = (
+    <div className="cc-sidebar-header-actions">
+      {onOpenJumpPalette && (
+        <button
+          type="button"
+          className="cc-sidebar-head-icon"
+          data-tip="全局搜索"
+          data-kbd={isApplePlatform() ? '⌘J' : 'Ctrl+K'}
+          aria-label="全局搜索"
+          aria-haspopup="dialog"
+          onClick={(event) => {
+            event.currentTarget.focus({ preventScroll: true });
+            onOpenJumpPalette();
+          }}
+        >
+          <SearchIcon size={17} />
+        </button>
+      )}
       <button
+        ref={filterTriggerRef}
         type="button"
-        className="cc-sidebar-refresh-error-btn"
-        data-tip={sessionsError ?? '会话同步失败'}
-        aria-label="会话刷新失败，点击重试"
-        disabled={retrying}
-        onClick={() => void retrySessions()}
+        className="cc-sidebar-head-icon cc-sidebar-filter-toggle"
+        aria-expanded={showFilterRows}
+        aria-controls={controlsId}
+        data-tip="筛选与分组"
+        aria-label={filterCount ? `筛选与分组，${filterCount} 项生效` : '筛选与分组'}
+        onClick={() => {
+          filterScrollRef.current = null;
+          setShowFilterRows((open) => !open);
+        }}
       >
-        {retrying ? '重试中…' : '刷新失败 · 重试'}
+        <SlidersIcon size={17} />
+        {filterCount > 0 && <span className="cc-sidebar-filter-badge" aria-hidden="true">{filterCount}</span>}
       </button>
-    ) : (
-      <span className="cc-sidebar-refresh-error-text" role="status">
-        刷新失败
-      </span>
-    )
-  ) : (
-    <span className="cc-sidebar-view-count" aria-live="polite">
-      {awaitingWorkspace ? (loadingSessions ? '加载中…' : '加载失败') : `${filtered.length} 个会话`}
-    </span>
+    </div>
   );
-
   return (
     <aside
       ref={sidebarAsideRef}
@@ -1686,20 +1722,22 @@ export function ThreadSidebar({
       aria-label="会话列表"
       aria-hidden={collapsed || undefined}
       inert={collapsed || undefined}
+      data-escape-trap={showFilterRows || undefined}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape' && showFilterRows && !event.defaultPrevented && !hasActiveConfirmArm()) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFilters();
+        }
+      }}
     >
-      {headerSlot && <div className="session-cap">{headerSlot}</div>}
-      <div
-        className="v3-sidebar-controls session-controls"
-        data-escape-trap={showFilterRows || undefined}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === 'Escape' && showFilterRows && !event.defaultPrevented) {
-            event.preventDefault();
-            event.stopPropagation();
-            closeFilters();
-          }
-        }}
-      >
+      <div className="session-cap">
+        {headerSlot ? headerSlot(headerActions) : (
+          <div className="cc-sidebar-standalone-heading"><strong>会话</strong>{headerActions}</div>
+        )}
+      </div>
+      <div className="v3-sidebar-controls session-controls">
         <div className="cc-sidebar-cta-row">
           {onOpenNewTask && (
             <button
@@ -1724,64 +1762,28 @@ export function ThreadSidebar({
           </button>
         </div>
 
-        <div className="v5-sidebar-search-row">
-          <div className="v3-search-box" style={{ flex: 1 }}>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Escape' && query) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setQuery('');
-                }
-              }}
-              placeholder="搜索会话、项目或分支"
-              aria-label="筛选会话、项目或分支"
-            />
-            {query.trim().length > 0 && (
-              <button
-                type="button"
-                className="v4-search-clear-btn"
-                data-tip="清空搜索"
-                aria-label="清空搜索"
-                onClick={(event) => {
-                  event.currentTarget.parentElement?.querySelector('input')?.focus();
-                  setQuery('');
-                }}
-              >
-                <CloseIcon size={11} />
-              </button>
-            )}
-            {onOpenJumpPalette && (
-              <button
-                type="button"
-                className="v4-search-jump-kbd"
-                onClick={onOpenJumpPalette}
-                data-tip="全局快速跳转"
-                data-kbd={formatShortcutForOs('⌘J')}
-                aria-label="快速跳转会话、文件或命令"
-              >
-                {isMobileTouch ? <CommandIcon size={13} /> : formatShortcutForOs('⌘J')}
-              </button>
-            )}
-          </div>
-        </div>
         <div className="session-modes">
-          <button
-            ref={filterTriggerRef}
-            type="button"
-            className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
-            aria-expanded={showFilterRows}
-            aria-controls={controlsId}
-            aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
-            onClick={() => setShowFilterRows((open) => !open)}
-          >
-            {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
-          </button>
-          {viewCount}
+          <strong className="cc-sidebar-scope" title={filterSummary}>{filterSummary}</strong>
+          <span className="cc-sidebar-view-count" aria-live="polite">
+            {awaitingWorkspace ? (loadingSessions ? '加载中…' : '加载失败') : `${filtered.length.toLocaleString()} 个会话`}
+          </span>
         </div>
+        {hasRefreshErrorWithRows && (
+          <div className="cc-sidebar-refresh-receipt">
+            {onRetrySessions ? (
+              <button
+                type="button"
+                className="cc-sidebar-refresh-error-btn"
+                data-tip={sessionsError ?? '会话同步失败'}
+                aria-label="会话刷新失败，点击重试"
+                disabled={retrying}
+                onClick={() => void retrySessions()}
+              >
+                {retrying ? '重试中…' : '刷新失败 · 重试'}
+              </button>
+            ) : <span className="cc-sidebar-refresh-error-text" role="status">刷新失败</span>}
+          </div>
+        )}
         {showAddProj && (
           <form
             onSubmit={handleQuickAddProject}
@@ -1840,7 +1842,23 @@ export function ThreadSidebar({
           </form>
         )}
 
-        <div id={controlsId} className="session-filters" hidden={!showFilterRows} aria-label="筛选、分组与工作台工具" role="region">
+        <div
+          ref={filterPanelRef}
+          onFocusCapture={resetFilterScrollIntent}
+          onKeyDownCapture={resetFilterScrollIntent}
+          onPointerDownCapture={resetFilterScrollIntent}
+          id={controlsId}
+          className="session-filters"
+          hidden={!showFilterRows}
+          aria-label="筛选、分组与工作台工具"
+          role="region"
+        >
+          <div className="cc-sidebar-filter-heading">
+            <strong>筛选与分组</strong>
+            <button type="button" className="cc-sidebar-filter-reset" disabled={!hasClearableFilter} onClick={resetFilters}>
+              重置筛选
+            </button>
+          </div>
           <div className={`v3-seg-row ${isMobileTouch ? 'v5-mobile-filter-fold' : ''}`}>
             <div className="v3-segmented cc-sidebar-mode-seg" role="group" aria-label="分组视图">
               <button
@@ -1882,80 +1900,43 @@ export function ThreadSidebar({
             )}
           </div>
 
-          {showFilterRows && activeHosts.length > 1 && onChangeHostFilter && (
-            <div className="v3-sidebar-host-filter" role="group" aria-label="按宿主机筛选">
-              <span className="cc-filter-strip-label">主机</span>
-              <button
-                type="button"
-                className={`v3-host-filter-chip ${!hostFilterId ? 'active' : ''}`}
-                aria-pressed={!hostFilterId}
-                onClick={() => onChangeHostFilter(null)}
-              >
-                全部
-              </button>
-              {activeHosts.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  className={`v3-host-filter-chip ${hostFilterId === h.id ? 'active' : ''}`}
-                  aria-pressed={hostFilterId === h.id}
-                  data-tip={`${h.name} (${h.online ? '在线' : '离线'})`}
-                  onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
-                >
-                  <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} style={{ flexShrink: 0 }} />
-                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {h.name}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
           {showFilterRows && (
-            <div
-              className="v4-harness-filter v5-harness-icon-grid"
-              role="group"
-              aria-label="按 Harness 筛选会话"
-            >
-              <button
-                type="button"
-                className={`v4-harness-chip v5-h-icon-chip ${harnessFilter === null ? 'active' : ''}`}
-                aria-pressed={harnessFilter === null}
-                data-tip={`全部会话（${harnessCounts.total}）`}
-                aria-label={`全部会话（${harnessCounts.total}）`}
-                onClick={() => setHarnessFilter(null)}
-              >
-                <LayersIcon size={12} />
-                <span className="v4-harness-count mono">
-                  {formatSessionCountBadge(harnessCounts.total)}
-                </span>
-              </button>
-              {SIDEBAR_HARNESS_OPTIONS.filter((opt) => {
-                const count = harnessCounts.byHarness[opt.harness] ?? 0;
-                if (count > 0 || harnessFilter === opt.harness) return true;
-                const installedSet = new Set(
-                  activeHosts.flatMap((h) => (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind)),
-                );
-                if (installedSet.size > 0) return installedSet.has(opt.harness);
-                return opt.alwaysShow;
-              }).map((opt) => {
-                const rawCount = harnessCounts.byHarness[opt.harness] ?? 0;
-                const isActive = harnessFilter === opt.harness;
-                return (
-                  <button
-                    key={opt.harness}
-                    type="button"
-                    className={`v4-harness-chip v5-h-icon-chip h-${opt.cls} ${isActive ? 'active' : ''} ${rawCount === 0 && !isActive ? 'is-zero' : ''}`}
-                    aria-pressed={isActive}
-                    data-tip={`${opt.label}（${rawCount}）`}
-                    aria-label={`${opt.label}（${rawCount}）`}
-                    onClick={() => setHarnessFilter((cur) => (cur === opt.harness ? null : opt.harness))}
+            <div className="cc-sidebar-filter-fields">
+              {onChangeHostFilter && (
+                <label>
+                  <span>主机</span>
+                  <select
+                    aria-label="主机"
+                    value={hostFilterId ?? ''}
+                    onChange={(event) => {
+                      filterScrollRef.current = null;
+                      onChangeHostFilter(event.target.value || null);
+                    }}
                   >
-                    <HarnessGlyph harness={opt.harness} size={12} />
-                    <span className="v4-harness-count mono">{formatSessionCountBadge(rawCount)}</span>
-                  </button>
-                );
-              })}
+                    <option value="">全部主机</option>
+                    {activeHosts.map((host) => (
+                      <option key={host.id} value={host.id}>{host.name}{host.online ? '' : ' · 离线'}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label>
+                <span>执行器</span>
+                <select
+                  aria-label="执行器"
+                  value={harnessFilter ?? ''}
+                  onChange={(event) => {
+                    filterScrollRef.current = null;
+                    const option = harnessOptions.find(({ harness }) => harness === event.target.value);
+                    setHarnessFilter(option?.harness ?? null);
+                  }}
+                >
+                  <option value="">全部执行器 · {harnessCounts.total}</option>
+                  {harnessOptions.map(({ harness, label }) => (
+                    <option key={harness} value={harness}>{label} · {harnessCounts.byHarness[harness] ?? 0}</option>
+                  ))}
+                </select>
+              </label>
             </div>
           )}
 
@@ -1995,7 +1976,31 @@ export function ThreadSidebar({
 
       <div
         className="v3-sidebar-scroll"
-        onScroll={() => {
+        tabIndex={0}
+        aria-label="会话结果"
+        onWheel={(event) => {
+          if (!event.ctrlKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+            trackFilterScrollIntent(event.currentTarget);
+          }
+        }}
+        onTouchMoveCapture={(event) => {
+          // The drawer guard stops touch bubbling before React's delegated listener.
+          if (event.touches.length === 1) trackFilterScrollIntent(event.currentTarget);
+        }}
+        onKeyDown={(event) => {
+          if (!event.defaultPrevented && event.target instanceof Element &&
+            !event.target.closest('input, textarea, select, [contenteditable]') &&
+            ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) {
+            trackFilterScrollIntent(event.currentTarget);
+          }
+        }}
+        onPointerDown={(event) => {
+          if (event.pointerType === 'mouse' && event.target === event.currentTarget) {
+            trackFilterScrollIntent(event.currentTarget);
+          }
+        }}
+        onScroll={(event) => {
+          foldFiltersOnListScroll(event.currentTarget);
           cancelRowLongPress();
           if (snoozeMenuKey) {
             setSnoozeMenuKey(null);
@@ -2185,7 +2190,8 @@ export function ThreadSidebar({
               );
             })
           )
-        ) : projectGroups.length === 0 && settledInProjectMode.length === 0 ? (
+        ) : (hasClearableFilter && filtered.length === 0) ||
+          (projectGroups.length === 0 && settledInProjectMode.length === 0) ? (
           <div className="session-load" role="status">
             <span>
               {hasClearableFilter

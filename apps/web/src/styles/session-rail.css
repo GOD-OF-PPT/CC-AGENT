@@ -31,8 +31,57 @@
   box-shadow: none;
 }
 .session-rail .session-cap { position: relative; z-index: 45; flex: none; display: block; }
-.session-rail .v4-brand-row { padding: 16px 14px 10px; }
-.session-rail .v4-brand-actions { justify-content: space-between; }
+.session-rail .v4-brand-row { padding: 10px 12px 7px 14px; }
+.session-rail .v4-brand-actions { justify-content: space-between; gap: 2px; }
+.session-rail .v4-brand-actions .v5-host-inline-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+}
+.session-rail .v4-brand-actions .v5-host-chip { white-space: nowrap; }
+.session-rail .cc-sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+.session-rail .cc-sidebar-standalone-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px 7px 14px;
+}
+.session-rail .cc-sidebar-head-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--project-head-hit);
+  min-width: var(--project-head-hit);
+  min-height: var(--project-head-hit);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control, 7px);
+  background: transparent;
+  color: var(--text-2, var(--ink));
+}
+.session-rail .cc-sidebar-head-icon[aria-expanded=true],
+.session-rail .cc-sidebar-head-icon:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+.session-rail .cc-sidebar-filter-badge {
+  position: absolute;
+  inset: 0 0 auto auto;
+  min-width: 16px;
+  padding: 0 3px;
+  border-radius: 9px;
+  background: var(--ink);
+  color: var(--bg);
+  font: 650 10px/16px var(--font-sans);
+}
+@container rail (max-width: 255px) {
+  .session-rail .v4-brand-actions .v5-host-chip small { display: none; }
+}
 .session-rail .session-header .v4-rail-popover {
   inset-inline: 8px;
   width: auto;
@@ -61,9 +110,6 @@
   background: transparent;
   box-shadow: none;
   font: 13px/1 var(--font-sans);
-}
-@media (hover: hover) and (pointer: fine) and (min-width: 861px) {
-  .session-rail .v4-brand-row:not(:hover,:focus-within) .session-collapse { opacity: 0; }
 }
 
 /* Search and creation are fixed. All auxiliary filters share one disclosure. */
@@ -106,79 +152,46 @@
   color: var(--bg);
   font-weight: 620;
 }
-.session-rail .v5-sidebar-search-row { margin: 0 14px; padding: 0; }
-.session-rail .v5-sidebar-search-row .v3-search-box {
-  display: flex;
-  align-items: center;
-  height: 36px;
-  min-height: 0;
-  padding: 0 !important;
-  gap: 0;
-  border: 1px solid var(--line);
-  background: var(--raised);
-  border-radius: var(--radius-control, 7px);
-  box-shadow: none;
-}
-.session-rail .v3-search-box input {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  padding: 0 11px;
-  color: var(--ink);
-  font: 16px/normal var(--font-sans);
-}
-.session-rail .v3-search-box input::placeholder { color: var(--dim); opacity: 1; }
-.session-rail .v3-search-box:focus-within { outline: 2px solid var(--accent); }
-.session-rail .v3-search-box:not(:focus-within,:hover) .v4-search-jump-kbd {
-  width: 0;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  overflow: hidden;
-}
 .session-rail .session-modes {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin: 0;
-  padding: 4px 14px;
+  padding: 3px 14px 9px;
   border-bottom: 1px solid var(--line);
   color: var(--text-3, var(--dim));
-  font: var(--fs-meta, 12px)/normal var(--font-sans);
+  font: var(--fs-meta, 12px)/1.45 var(--font-sans);
 }
-.session-rail .session-modes button:is(.cc-desktop-filter-toggle,.v5-filter-toggle-btn,.cc-sidebar-filter-reset) {
-  display: block;
-  width: auto !important;
-  height: auto;
-  min-width: 44px;
+.session-rail .cc-sidebar-scope {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  box-shadow: none;
-  background: transparent !important;
-  border: 0 !important;
   color: var(--ink);
-  padding: 0;
-  border-radius: 4px;
-  min-height: var(--session-hit) !important;
-  font: 600 13px/normal var(--font-sans);
+  font-weight: 600;
 }
-.session-rail .session-modes .cc-sidebar-refresh-error-btn {
-  display: inline-flex;
-  align-items: center;
+.session-rail .cc-sidebar-view-count {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.session-rail .cc-sidebar-refresh-receipt {
+  padding: 0 14px;
+  color: var(--signal-alert, var(--red));
+  font-size: var(--fs-meta, 12px);
+}
+.session-rail :is(.cc-sidebar-filter-reset, .cc-sidebar-refresh-error-btn) {
   min-height: var(--session-hit);
   padding: 0 4px;
-  border-radius: 4px;
+  border-radius: var(--radius-control, 7px);
   border: 0;
   background: transparent;
-  color: var(--signal-alert, var(--red));
-  font: 500 var(--fs-meta, 12px)/normal var(--font-sans);
+  font: 550 var(--fs-meta, 12px)/1.4 var(--font-sans);
+  color: inherit;
   white-space: nowrap;
 }
-.session-rail .session-modes .cc-sidebar-refresh-error-text {
-  color: var(--signal-alert, var(--red));
-  font: 500 var(--fs-meta, 12px)/normal var(--font-sans);
-  white-space: nowrap;
-}
+.session-rail .cc-sidebar-filter-reset:disabled { opacity: .65; }
 .session-rail .cc-rail-add-form {
   display: grid;
   gap: 6px;
@@ -198,8 +211,6 @@
   font-size: var(--fs-meta, 12px);
   color: var(--signal-alert, var(--red));
 }
-.session-rail .session-modes button[aria-expanded=true] span { display: inline-block; transform: rotate(180deg); }
-.session-rail .session-modes .cc-sidebar-view-count { color: inherit; font: inherit; }
 .session-rail .session-filters:not([hidden]) {
   display: grid;
   /* A short drawer scrolls whole rows; collapsed grid tracks overlap touch targets. */
@@ -209,10 +220,66 @@
   padding: 8px 14px;
   background: var(--raised);
   border-bottom: 1px solid var(--line);
-  overflow-y: auto;
+  overflow: auto;
   overscroll-behavior: contain;
 }
 .session-rail .session-filters > * { min-width: 0; }
+.session-rail .cc-sidebar-filter-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink);
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-meta, 12px);
+}
+.session-rail .cc-sidebar-filter-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.session-rail .cc-sidebar-filter-fields label {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-2, var(--ink));
+  font: 580 var(--fs-meta, 12px)/1.3 var(--font-sans);
+}
+.session-rail .cc-sidebar-filter-fields label::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  inset-inline-end: 10px;
+  bottom: calc(max(34px, var(--session-hit)) / 2 - 2px);
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.session-rail .cc-sidebar-filter-fields select {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  min-height: max(34px, var(--session-hit));
+  padding: 0 24px 0 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control, 7px);
+  color: var(--ink);
+  background: var(--raised);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 var(--fs-meta, 12px)/1.4 var(--font-sans);
+}
+.session-rail .cc-sidebar-filter-fields select:focus-visible,
+.session-rail .cc-sidebar-head-icon:focus-visible,
+.session-rail .cc-sidebar-filter-reset:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .session-rail .session-filters .v3-rail-batch-btn {
   width: 100%;
   justify-content: center;
@@ -225,7 +292,20 @@
   background: var(--redwash);
   color: var(--red);
 }
-.session-rail .session-filters .v3-seg-row { display: flex; align-items: center; justify-content: space-between; }
+.session-rail .session-filters .v3-seg-row { display: flex; align-items: center; gap: 4px; }
+.session-rail .session-filters .cc-sidebar-mode-seg {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.session-rail .session-filters .cc-sidebar-mode-seg button {
+  justify-content: center;
+  min-width: 0;
+  padding-inline: 4px;
+  gap: 4px;
+  white-space: nowrap;
+}
 .session-rail .session-tools {
   display: grid;
   gap: 6px;
@@ -740,12 +820,35 @@
 }
 .session-rail .v5-host-chip small { font-size: 12px; color: var(--red); }
 .session-rail .session-filters[hidden] { display: none; }
-.session-rail .session-tools :is(.cc-rail-sub-board-btn,.cc-rail-view-btn) {
+.session-rail .session-tool-links {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 6px;
+}
+.session-rail .session-tool-links .cc-rail-sub-board-btn {
+  display: grid;
+  justify-items: start;
+  align-content: center;
+  grid-template-columns: minmax(0, 1fr);
+  height: auto;
+  min-height: max(38px, var(--session-hit));
+  padding: 4px 8px;
+  gap: 2px;
+}
+.session-rail .session-tool-links :is(.cc-rail-sub-board-left, .cc-rail-sub-board-pill) {
+  min-width: 0;
+  max-width: 100%;
+}
+.session-rail .session-tool-links :is(.cc-rail-sub-board-left > span, .cc-rail-sub-board-pill) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-rail .session-tools .cc-rail-view-btn {
   display: flex;
   width: 100%;
   min-width: 0;
 }
-.session-rail .session-filters :is(.v3-sidebar-host-filter,.v5-harness-icon-grid) { overflow-x: auto; }
 @media (hover: hover) and (pointer: fine) {
   :root[data-theme] .session-rail .v3-rail-section .v3-thread-row:hover:not(.selected),
   .session-rail .session-dock button:hover,
@@ -779,11 +882,9 @@
   .session-rail .v4-brand-actions .v5-host-chip { justify-content: flex-start; }
   .session-rail .v4-brand-actions .session-collapse { width: 44px; }
   .session-rail .cc-sidebar-cta-row { margin-block: 0 6px; }
-  .session-rail .cc-sidebar-cta-row > button,
-  .session-rail .v5-sidebar-search-row .v3-search-box { height: 44px; min-height: 44px !important; }
-  .session-rail .session-modes { padding-block: 0; }
-  .session-rail .v5-sidebar-search-row .v3-search-box input { min-height: 0 !important; }
-  .session-rail .v3-search-box:not(:focus-within) .v4-search-jump-kbd { display: none; }
+  .session-rail .cc-sidebar-cta-row > button { height: 44px; min-height: 44px !important; }
+  .session-rail .session-modes { padding-block: 4px 8px; }
+  .session-rail .cc-sidebar-filter-fields select { font-size: 16px; }
 
   :root[data-theme] .session-rail .v3-rail-section .v3-thread-row {
     min-height: 48px;

@@ -246,11 +246,14 @@ describe('W6 sidebar project ordering, keyboard rows & six-theme CSS craft', () 
     expect(css).toMatch(
       /\.cc-sidebar-secondary-cta\s*\{[^}]*width:\s*auto !important;[^}]*min-width:\s*44px !important;[^}]*height:\s*44px !important;/s,
     );
-    expect(css).toMatch(
-      /\.v3-sidebar \.v3-search-box \.v4-search-jump-kbd\s*\{[^}]*width:\s*44px !important;[^}]*min-width:\s*44px !important;[^}]*height:\s*44px !important;[^}]*min-height:\s*44px !important;/s,
+    const railCss = fs.readFileSync(path.resolve(__dirname, '../../styles/session-rail.css'), 'utf8');
+    expect(railCss).toMatch(/--session-hit:\s*var\(--hit-touch,\s*44px\)/);
+    expect(railCss).toMatch(/--project-head-hit:\s*max\([^;]*var\(--session-hit\)\)/);
+    expect(railCss).toMatch(
+      /\.cc-sidebar-head-icon\s*\{[^}]*min-width:\s*var\(--project-head-hit\);[^}]*min-height:\s*var\(--project-head-hit\);/,
     );
-    expect(css).toMatch(
-      /\.v3-sidebar \.v3-search-box\s*\{[^}]*min-height:\s*46px !important;\s*height:\s*46px !important;/s,
+    expect(railCss).toMatch(
+      /\.cc-sidebar-filter-fields select\s*\{[^}]*min-height:\s*max\(34px, var\(--session-hit\)\);/,
     );
     expect(css).toMatch(/\.v5-host-chip\s*\{\s*min-height:\s*44px !important;\s*height:\s*44px !important;/);
     expect(css).not.toMatch(/\.v5-host-chip\s*\{\s*min-height:\s*34px !important;\s*height:\s*34px !important;/);

@@ -1003,20 +1003,20 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     const sidebar = container.querySelector('aside.v3-sidebar') as HTMLElement;
     expect(sidebar.className).not.toContain('collapsed');
 
-    // IME composing Escape inside sidebar search input must NOT close mobile drawer
-    const searchInput = container.querySelector<HTMLInputElement>('.v3-search-box input');
-    expect(searchInput).toBeTruthy();
+    // IME composing Escape on the sidebar search trigger must NOT close mobile drawer
+    const searchTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="全局搜索"]');
+    expect(searchTrigger).toBeTruthy();
     act(() => {
-      searchInput!.focus();
+      searchTrigger!.focus();
       const imeEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
       Object.defineProperty(imeEsc, 'isComposing', { value: true });
-      searchInput!.dispatchEvent(imeEsc);
+      searchTrigger!.dispatchEvent(imeEsc);
     });
     expect(sidebar.className).not.toContain('collapsed');
 
     act(() => {
       const ime229 = new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true, cancelable: true });
-      searchInput!.dispatchEvent(ime229);
+      searchTrigger!.dispatchEvent(ime229);
     });
     expect(sidebar.className).not.toContain('collapsed');
 

@@ -257,14 +257,14 @@ describe('iPhone Safari & mobile responsive layout', () => {
       );
     });
 
-    // Standalone duplicate jump bar is gone; embedded ⌘J button lives inside search box
+    // The title bar has a single icon for global search.
     expect(container.querySelector('.v4-rail-jump')).toBeNull();
-    const jumpKbdBtn = container.querySelector('.v3-search-box .v4-search-jump-kbd') as HTMLButtonElement;
+    const jumpKbdBtn = container.querySelector<HTMLButtonElement>('.session-cap button[aria-label="全局搜索"]')!;
     expect(jumpKbdBtn).toBeTruthy();
     act(() => {
       jumpKbdBtn.click();
     });
-    expect(onOpenJumpPalette).toHaveBeenCalledTimes(1);
+    expect(onOpenJumpPalette).toHaveBeenCalledExactlyOnceWith('sidebar');
 
     const rows = Array.from(container.querySelectorAll('.v3-thread-row'));
     expect(rows).toHaveLength(2);

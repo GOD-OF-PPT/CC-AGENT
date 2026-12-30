@@ -1246,6 +1246,42 @@ describe('Round 5 Global Modals & Primitives Boundaries', () => {
       act(() => root.unmount());
     });
 
+    it('searches branch and host identities and selects the correct same-title session', () => {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+      const onSelectSession = vi.fn();
+      act(() => root.render(
+        <JumpPaletteModal
+          open
+          hosts={[{ id: 'host_1', name: 'MAC-DEV' }, { id: 'host_2', name: 'DESKTOP-LONG-NAME' }]}
+          unifiedSessions={[
+            makeSession({ title: '合并前检查', subtitle: 'feature/main' }),
+            makeSession({ id: 't_2', key: 'task:t_2', hostId: 'host_2', title: '合并前检查', subtitle: 'fix/sidebar-filter' }),
+          ]}
+          onClose={vi.fn()}
+          onSelectSession={onSelectSession}
+          onOpenNewTask={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onOpenSecondaryView={vi.fn()}
+          onToggleTheme={vi.fn()}
+        />,
+      ));
+      const input = container.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+      for (const term of ['fix/sidebar-filter', 'DESKTOP-LONG-NAME']) {
+        act(() => setInputValue(input, term));
+        const matches = [...container.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+          .filter((option) => option.textContent?.includes('合并前检查'));
+        expect(matches).toHaveLength(1);
+        expect(matches[0]?.textContent).toContain('DESKTOP-LONG-NAME');
+      }
+      act(() => {
+        [...container.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+          .find((option) => option.textContent?.includes('合并前检查'))!.click();
+      });
+      expect(onSelectSession).toHaveBeenCalledExactlyOnceWith({ kind: 'task', id: 't_2' });
+    });
+
     it('restores focus to opener inside underlying topmost remaining dialog on cancel, and never steals focus when launching a new modal (Settings / ShortcutsHelp)', async () => {
       vi.useFakeTimers();
 

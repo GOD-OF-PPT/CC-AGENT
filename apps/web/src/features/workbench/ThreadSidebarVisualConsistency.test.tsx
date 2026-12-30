@@ -189,7 +189,7 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     });
 
     // Open filter disclosure
-    const filterToggle = container.querySelector('.cc-desktop-filter-toggle') as HTMLButtonElement;
+    const filterToggle = container.querySelector('.cc-sidebar-filter-toggle') as HTMLButtonElement;
     act(() => {
       filterToggle.click();
     });
@@ -308,7 +308,7 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     expect(onRetrySessions).toHaveBeenCalledTimes(1);
 
     // Filter disclosure toggle expands the filter panel without rendering pending inbox triage controls
-    const filterToggle = container.querySelector('.cc-desktop-filter-toggle') as HTMLButtonElement;
+    const filterToggle = container.querySelector('.cc-sidebar-filter-toggle') as HTMLButtonElement;
     act(() => {
       filterToggle.click();
     });

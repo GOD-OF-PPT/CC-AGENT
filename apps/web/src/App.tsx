@@ -581,6 +581,7 @@ export function App() {
   const closeSettingsModal = useCallback(() => setSettingsOpen(false), []);
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpMode, setJumpMode] = useState<JumpPaletteMode>('all');
+  const jumpFromSidebarRef = useRef(false);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const [workspaceCommandReq, setWorkspaceCommandReq] = useState<WorkspaceCommandRequest | null>(
     null,
@@ -1278,16 +1279,19 @@ export function App() {
         if (key === 'j' && e.ctrlKey && !e.metaKey) return;
         if (hasSecurityDialog) return;
         e.preventDefault();
+        jumpFromSidebarRef.current = false;
         setJumpMode('all');
         setJumpOpen((v) => !v);
       } else if (mod && e.shiftKey && !e.altKey && key === 'p') {
         if (hasSecurityDialog) return;
         e.preventDefault();
+        jumpFromSidebarRef.current = false;
         setJumpMode('commands');
         setJumpOpen(true);
       } else if (mod && !e.shiftKey && !e.altKey && key === 'p') {
         if (hasSecurityDialog) return;
         e.preventDefault();
+        jumpFromSidebarRef.current = false;
         setJumpMode('files');
         setJumpOpen(true);
       } else if (
@@ -3425,7 +3429,8 @@ export function App() {
         onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
         onOpenNewTask={(pid) => openNewTaskModal(pid !== undefined ? pid : inheritedProjectId)}
         onOpenSettings={openSettingsModal}
-        onOpenJumpPalette={() => {
+        onOpenJumpPalette={(source) => {
+          jumpFromSidebarRef.current = source === 'sidebar';
           setJumpMode('all');
           setJumpOpen(true);
         }}
@@ -3559,6 +3564,7 @@ export function App() {
           onOpenNewTask={(pid) => openNewTaskModal(pid)}
           onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
           onOpenJumpPalette={() => {
+            jumpFromSidebarRef.current = false;
             setJumpMode('all');
             setJumpOpen(true);
           }}
@@ -3969,10 +3975,15 @@ export function App() {
       <JumpPaletteModal
         open={jumpOpen}
         initialMode={jumpMode}
+        focusOnTouch={jumpFromSidebarRef.current}
         unifiedSessions={unifiedSessions}
+        hosts={hosts}
         activeTaskId={selectedTaskId}
         activeProjectId={activePaletteProjectId}
         onClose={() => setJumpOpen(false)}
+        onTransferFocus={() => {
+          if (checkMobileDrawerMode()) setSidebarCollapsed(true);
+        }}
         onSelectSession={handleSelectSession}
         onOpenWorkspaceFile={(path, line) => {
           setWorkspaceCommandReq({ kind: 'open_file', path, line, seq: Date.now() });

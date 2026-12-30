@@ -748,7 +748,7 @@ describe('Send button feedback & Archive session regressions', () => {
     expect(container.querySelector('.sec-active [aria-label^="置顶会话"]:enabled')).toBeTruthy();
     // Mixed active section: only the non-resident completed session counts toward cleanup
     await render({ ...RESIDENT, pinnedAt: null, pinOrder: null, status: 'completed' }, TASK_B);
-    await clickButton('.cc-desktop-filter-toggle');
+    await clickButton('.cc-sidebar-filter-toggle');
     const batchBtn = container.querySelector<HTMLButtonElement>('.v3-rail-batch-btn')!;
     expect(batchBtn.title).toContain('将 1 条已完成会话一键结案');
     await act(async () => batchBtn.click());
@@ -983,7 +983,7 @@ describe('Send button feedback & Archive session regressions', () => {
     const { root, updateLifecycleSpy } = await mountWorkspace();
     let rejectFirst!: (reason: Error) => void;
     updateLifecycleSpy.mockReturnValueOnce(new Promise((_, reject) => { rejectFirst = reject; }));
-    await clickButton('.cc-desktop-filter-toggle');
+    await clickButton('.cc-sidebar-filter-toggle');
     expect(container.querySelector('.v3-rail-batch-btn')?.textContent).toContain('(2)');
     await clickButton('.v3-rail-batch-btn');
     await clickButton('.v3-rail-batch-btn');

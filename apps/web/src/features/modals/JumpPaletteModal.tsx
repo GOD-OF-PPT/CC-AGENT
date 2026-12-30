@@ -6,7 +6,7 @@ import {
   PlusIcon,
   SearchIcon,
 } from '../../components/ui/icons';
-import { projectsApi, tasksApi, type FileSearchMatch } from '../../lib/api';
+import { projectsApi, tasksApi, type FileSearchMatch, type HostItem } from '../../lib/api';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -34,9 +34,12 @@ export interface JumpPaletteModalProps {
   open: boolean;
   initialMode?: JumpPaletteMode;
   unifiedSessions: UnifiedSessionItem[];
+  hosts?: readonly Pick<HostItem, 'id' | 'name'>[];
+  focusOnTouch?: boolean;
   activeTaskId?: string | null;
   activeProjectId?: string | null;
   onClose: () => void;
+  onTransferFocus?: () => void;
   onSelectSession: (next: WorkbenchSelection) => void;
   onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   onStartSessionWithPrompt?: (initialPrompt: string) => void;
@@ -111,9 +114,12 @@ export function JumpPaletteModal({
   open,
   initialMode = 'all',
   unifiedSessions,
+  hosts,
+  focusOnTouch = false,
   activeTaskId = null,
   activeProjectId = null,
   onClose,
+  onTransferFocus,
   onSelectSession,
   onOpenWorkspaceFile,
   onStartSessionWithPrompt,
@@ -145,6 +151,9 @@ export function JumpPaletteModal({
   const [filesLoading, setFilesLoading] = useState(false);
   const [fileSearchError, setFileSearchError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const hostNames = useMemo(() => new Map(hosts?.map((host) => [host.id, host.name])), [hosts]);
+  const focusOnTouchRef = useRef(focusOnTouch);
+  focusOnTouchRef.current = focusOnTouch;
   const listRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -170,8 +179,8 @@ export function JumpPaletteModal({
     setFileHits([]);
     setFileSearchError(null);
     setSelectedIdx(0);
-    // Avoid surprising Android soft-keyboard popups / detached iOS focus on touch devices
-    if (isFinePointerDevice()) {
+    // Only the explicit sidebar search action requests text focus on touch.
+    if (isFinePointerDevice() || focusOnTouchRef.current) {
       if (focusTimerRef.current !== null) {
         window.clearTimeout(focusTimerRef.current);
       }
@@ -271,7 +280,10 @@ export function JumpPaletteModal({
         ? frozenThreads
             .filter((t) => {
               if (!q) return true;
-              return `${t.title} ${t.projectLabel} ${t.subtitle} ${t.harness}`.toLowerCase().includes(q);
+              return [
+                t.title, t.projectLabel, t.task?.branchName, t.subtitle, t.harness,
+                hostNames.get(t.hostId), t.external?.cwd,
+              ].join(' ').toLowerCase().includes(q);
             })
             .slice(0, q ? 12 : 7)
             .map((item) => ({ kind: 'thread', key: item.key, item }))
@@ -405,6 +417,7 @@ export function JumpPaletteModal({
     cleanQuery,
     query,
     frozenThreads,
+    hostNames,
     fileHits,
     parsedFileQuery.line,
     onOpenNewTask,
@@ -440,8 +453,11 @@ export function JumpPaletteModal({
 
   function executeEntry(entry: JumpEntry | undefined) {
     if (!entry) return;
-    if (entry.kind === 'thread') {
+    if (entry.kind !== 'action' || entry.transfersFocus) {
       skipRestoreFocusRef.current = true;
+      onTransferFocus?.();
+    }
+    if (entry.kind === 'thread') {
       onSelectSession(
         entry.item.kind === 'task'
           ? { kind: 'task', id: entry.item.id }
@@ -449,17 +465,9 @@ export function JumpPaletteModal({
       );
       onClose();
     } else if (entry.kind === 'file') {
-      skipRestoreFocusRef.current = true;
       onClose();
       onOpenWorkspaceFile?.(entry.path, entry.line);
-    } else if (entry.kind === 'create') {
-      skipRestoreFocusRef.current = true;
-      onClose();
-      entry.run();
     } else {
-      if (entry.transfersFocus) {
-        skipRestoreFocusRef.current = true;
-      }
       onClose();
       entry.run();
     }
@@ -579,7 +587,7 @@ export function JumpPaletteModal({
                 ? '搜索工作区文件（支持 path:行号）…'
                 : effectiveMode === 'commands'
                   ? '搜索工作台命令与视图操作…'
-                  : '搜索会话、@ 文件或 > 命令…'
+                  : '搜索会话、项目或分支…'
             }
           />
           {filesLoading && (
@@ -686,7 +694,7 @@ export function JumpPaletteModal({
                 entry.kind !== prevKind;
               const sectionLabel =
                 entry.kind === 'thread'
-                  ? '最近会话'
+                  ? cleanQuery.trim() ? '匹配会话' : '最近会话'
                   : entry.kind === 'file'
                     ? '工作区文件'
                     : '常用命令';
@@ -695,6 +703,7 @@ export function JumpPaletteModal({
               let rowNode: ReactNode;
               if (entry.kind === 'thread') {
                 const t = entry.item;
+                const identity = [t.projectLabel, t.task?.branchName, hostNames.get(t.hostId)].filter(Boolean).join(' · ');
                 rowNode = (
                   <button
                     id={`cc-jump-opt-${idx}`}
@@ -722,30 +731,9 @@ export function JumpPaletteModal({
                     >
                       {t.harness === 'antigravity' ? 'AGY' : t.harness.toUpperCase()}
                     </span>
-                    <span
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {t.title}
-                    </span>
-                    <span
-                      className="mono"
-                      style={{
-                        fontSize: 11,
-                        color: 'var(--quiet)',
-                        maxWidth: '34%',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        flexShrink: 1,
-                      }}
-                    >
-                      {t.projectLabel}
+                    <span className="v3-jump-session">
+                      <span className="v3-jump-session-title">{t.title}</span>
+                      <span className="v3-jump-session-meta">{identity}</span>
                     </span>
                     <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)', flexShrink: 0 }}>
                       {formatShortTime(t.updatedAt)}

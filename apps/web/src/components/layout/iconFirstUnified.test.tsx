@@ -143,7 +143,7 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
     localStorage.clear();
   });
 
-  it('renders Desktop Icon-First rail (inline host chip, 5-harness icon grid, 1-row icon footer) and 52px vertical mini-rail when collapsed', () => {
+  it('renders Desktop Icon-First rail (inline host chip, scoped engine selector, 1-row icon footer) and 52px vertical mini-rail when collapsed', () => {
     mockViewport(1440, false);
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -160,12 +160,12 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
 
     expect(container.querySelector('.v5-host-chip')).toBeTruthy();
     // Desktop harness/host filter rows are collapsed by default to maximize list height; funnel reveals them
-    const filterToggle = container.querySelector<HTMLButtonElement>('.cc-desktop-filter-toggle');
+    const filterToggle = container.querySelector<HTMLButtonElement>('.cc-sidebar-filter-toggle');
     expect(filterToggle).toBeTruthy();
     act(() => {
       filterToggle!.click();
     });
-    expect(container.querySelector('.v5-harness-icon-grid')).toBeTruthy();
+    expect(container.querySelector('.cc-sidebar-filter-fields select')).toBeTruthy();
     expectVectorDock(container.querySelector('.v5-desktop-rail-footer')!);
     expect(container.querySelector('.v5-mobile-icon-dock')).toBeNull();
     // Thread row uses vector HarnessBadge instead of verbose CODEX / 本地续聊 text pills
@@ -222,15 +222,15 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
     });
     expectVectorDock(container.querySelector('.v5-mobile-icon-dock')!);
     expect(container.querySelectorAll('.v5-mobile-icon-dock > *')).toHaveLength(5);
-    expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
+    expect(container.querySelector('.cc-sidebar-filter-fields select')).toBeNull();
 
     // Clicking funnel button expands filter rows on demand
-    const filterBtn = container.querySelector('.v5-filter-toggle-btn') as HTMLButtonElement;
+    const filterBtn = container.querySelector('.cc-sidebar-filter-toggle') as HTMLButtonElement;
     expect(filterBtn).toBeTruthy();
     act(() => {
       filterBtn.click();
     });
-    expect(container.querySelector('.v5-harness-icon-grid')).toBeTruthy();
+    expect(container.querySelector('.cc-sidebar-filter-fields select')).toBeTruthy();
     expect(container.querySelector('.v5-mobile-filter-fold')).toBeTruthy();
 
     act(() => root.unmount());

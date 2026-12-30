@@ -29,7 +29,7 @@ import {
   useBackDismiss,
   VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
-import { formatShortcutForOs } from '../../lib/shortcuts';
+import { formatShortcutForOs, isApplePlatform } from '../../lib/shortcuts';
 import { hasVisibleChildPopover, isTopmostModalContainer } from '../../lib/useModalFocus';
 import { ConfirmModal, hasActiveConfirmArm } from '../ui/ConfirmArm';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
@@ -111,7 +111,7 @@ interface AppShellProps {
   onOpenAddProject?: (hostId?: string | null) => void;
   onOpenNewTask: (projectId?: string | null) => void;
   onOpenSettings: (tab?: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance') => void;
-  onOpenJumpPalette: () => void;
+  onOpenJumpPalette: (source?: 'sidebar') => void;
   onOpenShortcutsHelp?: () => void;
   onOpenSecondaryView: (view: 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
   onProbeWs?: () => void;
@@ -935,7 +935,7 @@ export function AppShell({
   const userInitial = (user.displayName || user.username || 'U').slice(0, 1).toUpperCase();
   const themePresetDef = getThemePresetDefinition(themePreset);
 
-  const sidebarHeaderSlot = (
+  const sidebarHeaderSlot = (actions: ReactNode) => (
     <div className="session-header">
       <div className="v4-brand-row">
         <div className="v4-brand-actions">
@@ -1131,6 +1131,7 @@ export function AppShell({
               </div>
             )}
           </div>
+          {actions}
           <button
             ref={closeDrawerBtnRef}
             type="button"
@@ -1140,7 +1141,7 @@ export function AppShell({
             data-kbd={isMobileViewport ? undefined : formatShortcutForOs('⌘B')}
             aria-label="收起左侧会话轨"
           >
-            {isMobileViewport ? '收起' : <SidebarIcon size={14} />}
+            <SidebarIcon size={16} />
           </button>
         </div>
       </div>
@@ -1260,33 +1261,35 @@ export function AppShell({
 
   const sidebarToolsSlot = (
     <div className="session-tools" role="group" aria-label="工作台工具">
-      <button
-        type="button"
-        className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
-        onClick={() => onOpenSecondaryView('subscriptions')}
-        data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
-        aria-label="订阅额度看板"
-      >
-        <span className="cc-rail-sub-board-left">
-          <ZapIcon size={12} />
-          <span>订阅额度看板</span>
-        </span>
-        <span className="cc-rail-sub-board-pill mono">
-          {topQuotas[0] && topQuotas[0].effectiveRemainingPct !== null
-            ? `${topQuotas[0].overviewLabel} 余 ${topQuotas[0].effectiveRemainingPct}%`
-            : '5h · 周 · TPS'}
-        </span>
-      </button>
-      <button
-        type="button"
-        className="cc-rail-view-btn"
-        onClick={() => onOpenSecondaryView('usage')}
-        data-tip="Token 多维用量统计"
-        aria-label="Token 用量统计"
-      >
-        <ActivityIcon size={13} />
-        <span>用量</span>
-      </button>
+      <div className="session-tool-links">
+        <button
+          type="button"
+          className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
+          onClick={() => onOpenSecondaryView('subscriptions')}
+          data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
+          aria-label="订阅额度看板"
+        >
+          <span className="cc-rail-sub-board-left">
+            <ZapIcon size={12} />
+            <span>订阅额度看板</span>
+          </span>
+          <span className="cc-rail-sub-board-pill mono">
+            {topQuotas[0] && topQuotas[0].effectiveRemainingPct !== null
+              ? `${topQuotas[0].overviewLabel} 余 ${topQuotas[0].effectiveRemainingPct}%`
+              : '5h · 周 · TPS'}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="cc-rail-view-btn"
+          onClick={() => onOpenSecondaryView('usage')}
+          data-tip="Token 多维用量统计"
+          aria-label="Token 用量统计"
+        >
+          <ActivityIcon size={13} />
+          <span>用量</span>
+        </button>
+      </div>
       <div className="v5-rail-foot-group">
         {onOpenShortcutsHelp && (
           <button
@@ -1480,9 +1483,9 @@ export function AppShell({
                 type="button"
                 className="v4-rail-icon-btn v4-rail-jump-quick"
                 data-tip="快速跳转会话、文件或命令"
-                data-kbd={formatShortcutForOs('⌘J')}
+                data-kbd={isApplePlatform() ? '⌘J' : 'Ctrl+K'}
                 aria-label="快速跳转"
-                onClick={onOpenJumpPalette}
+                onClick={() => onOpenJumpPalette()}
               >
                 <SearchIcon size={15} />
               </button>
@@ -1680,10 +1683,7 @@ export function AppShell({
             closeMobileSidebarIfOpen();
             onOpenNewTask(pid);
           }}
-          onOpenJumpPalette={() => {
-            closeMobileSidebarIfOpen();
-            onOpenJumpPalette();
-          }}
+          onOpenJumpPalette={() => onOpenJumpPalette('sidebar')}
           onCloseMobileDrawer={closeMobileSidebarIfOpen}
         />
 

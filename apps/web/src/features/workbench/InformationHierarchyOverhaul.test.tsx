@@ -297,14 +297,14 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     // Tier 2 view switch & count / reset
     const panel = container.querySelector<HTMLElement>('.session-filters')!;
     expect(panel.hidden).toBe(true);
-    expect(container.querySelector('.session-modes button')?.textContent).toContain('生命周期');
+    expect(container.querySelector('.cc-sidebar-scope')?.textContent).toContain('按状态');
     expect(container.querySelector('.cc-sidebar-mode-seg')?.textContent).toContain('按状态');
     expect(container.querySelector('.cc-sidebar-mode-seg')?.textContent).toContain('按项目');
     expect(container.querySelector('.cc-sidebar-view-count')?.textContent).toContain('2 个会话');
 
     // Desktop filter rows stay collapsed by default to maximize task list height; funnel button opens them
-    expect(container.querySelector('.v5-h-icon-chip')).toBeNull();
-    const filterToggleBtn = container.querySelector('.cc-desktop-filter-toggle') as HTMLButtonElement;
+    expect(container.querySelector('.cc-sidebar-filter-fields')).toBeNull();
+    const filterToggleBtn = container.querySelector('.cc-sidebar-filter-toggle') as HTMLButtonElement;
     expect(filterToggleBtn).toBeTruthy();
     act(() => {
       filterToggleBtn.click();
@@ -320,18 +320,17 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(document.activeElement).toBe(filterToggleBtn);
     act(() => filterToggleBtn.click());
 
-    // Applying a harness filter surfaces one-click 重置筛选 button
-    const claudeChip = container.querySelector('.v5-h-icon-chip.h-claude, .v5-h-icon-chip.h-cl') as HTMLButtonElement;
-    expect(claudeChip).toBeTruthy();
+    const harnessSelect = panel.querySelectorAll<HTMLSelectElement>('select')[1]!;
     act(() => {
-      claudeChip.click();
+      harnessSelect.value = 'claude';
+      harnessSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    const resetBtn = container.querySelector('.cc-sidebar-filter-reset') as HTMLButtonElement;
-    expect(resetBtn?.textContent).toContain('重置筛选');
-    act(() => {
-      resetBtn.click();
-    });
-    expect(container.querySelector('.cc-sidebar-filter-reset')).toBeNull();
+    expect(container.querySelector('.cc-sidebar-filter-badge')?.textContent).toBe('1');
+    expect(container.querySelector('.cc-sidebar-scope')?.textContent).toContain('Claude');
+    const resetBtn = panel.querySelector<HTMLButtonElement>('.cc-sidebar-filter-reset')!;
+    act(() => resetBtn.click());
+    expect(resetBtn.disabled).toBe(true);
+    expect(container.querySelector('.cc-sidebar-filter-badge')).toBeNull();
 
     // five-slot desktop footer
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).not.toContain('看板');
