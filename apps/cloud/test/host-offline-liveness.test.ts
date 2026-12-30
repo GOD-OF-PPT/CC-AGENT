@@ -833,38 +833,78 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
     const macHost = await pairHost('MAC-BOUND-HOST');
     const winHost = await pairHost('WIN-OTHER-HOST');
 
-    const projRes = await apiJson<{ id: string; hostId: string }>('/api/projects', {
-      method: 'POST',
-      body: {
-        hostId: macHost.hostId,
-        name: 'CC-AGENT',
-        repoPath: '/Users/gordon/githome/CC-AGENT',
-      },
+    const macWs = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { authorization: `Bearer ${macHost.deviceToken}` },
     });
-    expect(projRes.status).toBe(201);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        macWs.once('open', () => {
+          macWs.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                name: 'MAC-BOUND-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.38',
+                lastSeq: 0,
+                capabilities: ['git.worktree.verify'],
+                clis: [],
+              }),
+            ),
+          );
+        });
+        macWs.on('message', (raw) => {
+          const frame = JSON.parse(String(raw)) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            macWs.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+          }
+        });
+        macWs.once('error', reject);
+      });
 
-    const mismatchRes = await apiJson<{ error: string }>('/api/tasks', {
-      method: 'POST',
-      body: {
-        projectId: projRes.data.id,
-        hostId: winHost.hostId,
-        title: '跨机器冲突会话',
-        description: '不应静默忽略 hostId',
-      },
-    });
-    expect(mismatchRes.status).toBe(400);
-    expect(mismatchRes.data.error).toContain('不能落盘到宿主机');
+      const projRes = await apiJson<{ id: string; hostId: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId: macHost.hostId,
+          name: 'CC-AGENT',
+          repoPath: '/Users/gordon/githome/CC-AGENT',
+        },
+      });
+      expect(projRes.status).toBe(201);
 
-    const matchRes = await apiJson<{ id: string; hostId: string; projectId: string }>('/api/tasks', {
-      method: 'POST',
-      body: {
-        projectId: projRes.data.id,
-        hostId: macHost.hostId,
-        title: '同机器正常会话',
-      },
-    });
-    expect(matchRes.status).toBe(201);
-    expect(matchRes.data.hostId).toBe(macHost.hostId);
-    expect(matchRes.data.projectId).toBe(projRes.data.id);
+      // Disconnect macHost before creating the offline-queued matchRes task below.
+      macWs.close();
+      await waitFor(async () => (!server.hub.isHostOnline(macHost.hostId) ? true : null));
+
+      const mismatchRes = await apiJson<{ error: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId: projRes.data.id,
+          hostId: winHost.hostId,
+          title: '跨机器冲突会话',
+          description: '不应静默忽略 hostId',
+        },
+      });
+      expect(mismatchRes.status).toBe(400);
+      expect(mismatchRes.data.error).toContain('不能落盘到宿主机');
+
+      const matchRes = await apiJson<{ id: string; hostId: string; projectId: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId: projRes.data.id,
+          hostId: macHost.hostId,
+          title: '同机器正常会话',
+        },
+      });
+      expect(matchRes.status).toBe(201);
+      expect(matchRes.data.hostId).toBe(macHost.hostId);
+      expect(matchRes.data.projectId).toBe(projRes.data.id);
+    } finally {
+      macWs.close();
+    }
   });
 });

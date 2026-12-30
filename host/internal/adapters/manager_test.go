@@ -341,7 +341,7 @@ func (a *fakeACPAdapter) ListModels(_ context.Context, _ string) ([]ModelInfo, e
 }
 
 func TestManagerApprovalHasOneWinner(t *testing.T) {
-	dir, err := os.Getwd()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -288,6 +288,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             resolve();
             return;
           }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+            return;
+          }
           if (frame.type === 'session.start' || frame.type === 'session.send') {
             const p = (frame.payload ?? {}) as {
               sessionId?: string;
@@ -1040,6 +1044,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             resolve();
             return;
           }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+            return;
+          }
           if (frame.type === 'git.worktree.create') {
             const p = (frame.payload ?? {}) as { taskId?: string; syncRemote?: boolean };
             syncRemoteFlags.push(Boolean(p.syncRemote));
@@ -1310,7 +1318,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         method: 'POST',
         body: { labelHint: 'BATCH-HOST' },
       });
-      const exchanged = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
         method: 'POST',
         body: {
           code: pair.data.code,
@@ -1322,15 +1330,69 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         },
       });
       const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
 
-      const projARes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'RepoA', repoPath: '/repos/repo-a', defaultBranch: 'main' },
-      });
-      const projBRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'RepoB', repoPath: '/repos/repo-b', defaultBranch: 'main' },
-      });
+      // Connect a minimal online mock host just to register RepoA & RepoB via POST /api/projects,
+      // then disconnect so subsequent learning batch-action tests offlinePendingCount honestly.
+      let projARes: { status: number; data: { id: string } };
+      let projBRes: { status: number; data: { id: string } };
+      {
+        let setupWs: WebSocket | null = null;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+              headers: { authorization: `Bearer ${deviceToken}` },
+            });
+            setupWs = ws;
+            ws.on('open', () => {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('host.hello', {
+                    hostId,
+                    name: 'BATCH-HOST',
+                    os: 'darwin',
+                    arch: 'arm64',
+                    version: '0.4.35',
+                    capabilities: [],
+                    clis: [],
+                  }),
+                ),
+              );
+            });
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const frame = JSON.parse(raw.toString()) as WSFrame;
+              if (frame.type === 'cloud.welcome') {
+                resolve();
+                return;
+              }
+              if (frame.type === 'git.worktree.files') {
+                ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+                return;
+              }
+            });
+          });
+          projARes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: { hostId, name: 'RepoA', repoPath: '/repos/repo-a', defaultBranch: 'main' },
+          });
+          projBRes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: { hostId, name: 'RepoB', repoPath: '/repos/repo-b', defaultBranch: 'main' },
+          });
+        } finally {
+          if (setupWs && setupWs.readyState === WebSocket.OPEN) {
+            setupWs.close();
+          }
+        }
+        for (let i = 0; i < 40; i++) {
+          const h = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+          if (!h.data.items.find((x) => x.id === hostId)?.online) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      expect(projARes.status).toBe(201);
+      expect(projBRes.status).toBe(201);
       const projA = projARes.data.id;
       const projB = projBRes.data.id;
 
@@ -1594,15 +1656,65 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       const hostId = exchanged.data.hostId;
       const deviceToken = exchanged.data.deviceToken;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: {
-          hostId,
-          name: 'DrainRepo',
-          repoPath: '/repos/drain-repo',
-          defaultBranch: 'main',
-        },
-      });
+      // Register DrainRepo with an online mock host, then disconnect before testing offline delegation
+      let projRes: { status: number; data: { id: string } };
+      {
+        let setupWs: WebSocket | null = null;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+              headers: { authorization: `Bearer ${deviceToken}` },
+            });
+            setupWs = ws;
+            ws.on('open', () => {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('host.hello', {
+                    hostId,
+                    name: 'DRAIN-HOST',
+                    os: 'darwin',
+                    arch: 'arm64',
+                    version: '0.4.36',
+                    capabilities: ['git.worktree.verify'],
+                    clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+                  }),
+                ),
+              );
+            });
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const frame = JSON.parse(raw.toString()) as WSFrame;
+              if (frame.type === 'cloud.welcome') {
+                resolve();
+                return;
+              }
+              if (frame.type === 'git.worktree.files') {
+                ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+                return;
+              }
+            });
+          });
+          projRes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: {
+              hostId,
+              name: 'DrainRepo',
+              repoPath: '/repos/drain-repo',
+              defaultBranch: 'main',
+            },
+          });
+        } finally {
+          if (setupWs && setupWs.readyState === WebSocket.OPEN) {
+            setupWs.close();
+          }
+        }
+        for (let i = 0; i < 40; i++) {
+          const h = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+          if (!h.data.items.find((x) => x.id === hostId)?.online) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      expect(projRes.status).toBe(201);
       const projectId = projRes.data.id;
 
       // Configure legacy_single_agent + auto_merge_low_risk for fast deterministic settlement
@@ -1707,6 +1819,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame<Record<string, unknown>>;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'session.start' || frame.type === 'session.send') {
@@ -2034,43 +2150,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       const hostId = exchanged.data.hostId;
       const deviceToken = exchanged.data.deviceToken;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' },
-      });
-      const projectId = projRes.data.id;
-
-      // Create daily 00:30 parallel backlog drain schedule
-      const created = await apiJson<{ id: string; mode: string; cronExpr: string; prompt: string }>(
-        '/api/automations',
-        {
-          method: 'POST',
-          body: {
-            projectId,
-            mode: 'backlog_drain',
-            name: '每日凌晨并发修复功能树与问题池全部待修',
-            cronExpr: '30 0 * * *',
-            timezone: 'Asia/Shanghai',
-            drainMode: 'parallel',
-            maxConcurrency: 2,
-            offlinePolicy: 'queue',
-          },
-        },
-      );
-      expect(created.status).toBe(201);
-      expect(created.data.mode).toBe('backlog_drain');
-      expect(created.data.cronExpr).toBe('30 0 * * *');
-      expect(created.data.prompt).toContain('[drain:parallel:2]');
-
-      // GET /api/automations enriches drainMode & maxConcurrency
-      const listRes = await apiJson<{
-        items: Array<{ id: string; mode: string; drainMode?: string; maxConcurrency?: number }>;
-      }>('/api/automations');
-      const listed = listRes.data.items.find((a) => a.id === created.data.id);
-      expect(listed?.drainMode).toBe('parallel');
-      expect(listed?.maxConcurrency).toBe(2);
-
-      // Connect online mock host
+      // Connect online mock host before POST /api/projects
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
           headers: { authorization: `Bearer ${deviceToken}` },
@@ -2096,6 +2176,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'git.worktree.create') {
@@ -2141,6 +2225,43 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           }
         });
       });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+
+      // Create daily 00:30 parallel backlog drain schedule
+      const created = await apiJson<{ id: string; mode: string; cronExpr: string; prompt: string }>(
+        '/api/automations',
+        {
+          method: 'POST',
+          body: {
+            projectId,
+            mode: 'backlog_drain',
+            name: '每日凌晨并发修复功能树与问题池全部待修',
+            cronExpr: '30 0 * * *',
+            timezone: 'Asia/Shanghai',
+            drainMode: 'parallel',
+            maxConcurrency: 2,
+            offlinePolicy: 'queue',
+          },
+        },
+      );
+      expect(created.status).toBe(201);
+      expect(created.data.mode).toBe('backlog_drain');
+      expect(created.data.cronExpr).toBe('30 0 * * *');
+      expect(created.data.prompt).toContain('[drain:parallel:2]');
+
+      // GET /api/automations enriches drainMode & maxConcurrency
+      const listRes = await apiJson<{
+        items: Array<{ id: string; mode: string; drainMode?: string; maxConcurrency?: number }>;
+      }>('/api/automations');
+      const listed = listRes.data.items.find((a) => a.id === created.data.id);
+      expect(listed?.drainMode).toBe('parallel');
+      expect(listed?.maxConcurrency).toBe(2);
 
       // 1. Trigger when backlog is empty -> graceful skipped_empty (NOT failed)
       const emptyTrig = await apiJson<{ status: string }>(

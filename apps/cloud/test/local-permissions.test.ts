@@ -275,11 +275,14 @@ describe('Local Permissions: Cascade Inheritance, Transcript Detection & Waiting
                   'git.response',
                   {
                     ok: true,
-                    data: {
-                      worktreePath: p.repoPath ?? '/tmp/perm-repo',
-                      branchName: 'main',
-                      files: [],
-                    },
+                    data:
+                      frame.type === 'git.worktree.files'
+                        ? []
+                        : {
+                            worktreePath: p.repoPath ?? '/tmp/perm-repo',
+                            branchName: 'main',
+                            files: [],
+                          },
                   },
                   { id: frame.id },
                 ),

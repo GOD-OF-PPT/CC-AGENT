@@ -639,7 +639,12 @@ export class TaskService {
         source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
-          ...(input.mode === 'worktree' ? { requireWorktree: true } : {}),
+          ...(input.mode === 'worktree' &&
+          (Boolean(input.parentTaskId) ||
+            input.source === 'self_optimize' ||
+            input.sourceRefJson?.requireWorktree === true)
+            ? { requireWorktree: true }
+            : {}),
           ...(customCwd ? { customCwd } : {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),

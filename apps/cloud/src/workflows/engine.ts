@@ -2376,7 +2376,12 @@ export class WorkflowEngine {
         }
       }
       if (env.taskId) {
-        await this.maybeSafePointReturn(env.taskId, env.sessionId);
+        await this.maybeSafePointReturn(env.taskId, env.sessionId).catch((err) => {
+          console.warn(
+            `[cc-cloud] safe-point return deferred for task=${env.taskId} (will retry on next idle turn):`,
+            err instanceof Error ? err.message : String(err),
+          );
+        });
       }
     }
   }

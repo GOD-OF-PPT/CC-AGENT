@@ -491,7 +491,10 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
 
       const afterRound4 = await waitFor(async () => {
         const d = await apiJson<{ task: { goal: TaskGoalContract | null } }>(`/api/tasks/${taskId}`);
-        return d.data.task.goal?.currentIteration === 4 ? d.data.task.goal : null;
+        const latestPrompt = (sessionPromptsByTask.get(taskId) ?? []).at(-1) ?? '';
+        return d.data.task.goal?.currentIteration === 4 && latestPrompt.includes('Expected 200 got 500')
+          ? d.data.task.goal
+          : null;
       });
       expect(afterRound4.status).toBe('active');
       expect(afterRound4.lastVerifyOk).toBe(false);
