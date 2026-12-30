@@ -961,6 +961,7 @@ type ThreadQueueItemPayload struct {
 	Prompt string `json:"prompt"`
 	Status string `json:"status"`
 	Chips []ComposerChipPayload `json:"chips,omitempty"`
+	CanCloseUnconfirmed bool `json:"canCloseUnconfirmed,omitempty"`
 	AttachmentCount int64 `json:"attachmentCount,omitempty"`
 	CreatedAt string `json:"createdAt"`
 }

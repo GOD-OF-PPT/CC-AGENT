@@ -32,6 +32,7 @@ const MOCK_HOST: HostItem = {
   arch: 'arm64',
   version: '0.4.25',
   online: true,
+  capabilities: ['session.steer', 'session.steer.native_only'],
   lastSeenAt: NOW_ISO,
   lastAckSeq: 1,
   metrics: {},

@@ -33,6 +33,7 @@ import type { McpOrchestrationService } from '../mcp/server.js';
 import {
   classifySessionError,
   QueueDispatchError,
+  requiresQueuedSteer,
   formatPromptWithChips,
   type SessionService,
 } from '../sessions/service.js';
@@ -1699,10 +1700,13 @@ export function createTaskRoutes(
       }
 
       const { steerIntent } = parsed.data;
+      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
+      const strippedPrompt =
+        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
       if (steerIntent && (parsed.data.dispatchMode !== 'steer' || wirePromptOverride ||
           (parsed.data.targetHarness !== undefined && parsed.data.targetHarness !== task.harness) ||
           (parsed.data.targetChannelId !== undefined && parsed.data.targetChannelId !== (task.channelId ?? null)) ||
-          extractHandoffSkillInvocation(visiblePromptBase, parsed.data.chips).invoked)) {
+          requiresQueuedSteer(strippedPrompt, parsed.data.chips))) {
         throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
       }
 
@@ -1734,7 +1738,6 @@ export function createTaskRoutes(
       }
 
       let activeTask = task;
-      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
       const wantsMsgGoal = Boolean(
         parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
       );
@@ -1761,9 +1764,27 @@ export function createTaskRoutes(
         if (reloaded) activeTask = reloaded;
       }
 
-      const strippedPrompt =
-        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
       const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
+      if (steerIntent) {
+        if (requiresQueuedSteer(effectiveRawPrompt, parsed.data.chips)) {
+          throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
+        }
+        if (activeTask.harness !== task.harness || (activeTask.channelId ?? null) !== (task.channelId ?? null) ||
+            activeTask.hostId !== task.hostId) {
+          throw new QueueDispatchError('dispatch_rejected', '当前会话已切换，请核对后重试');
+        }
+        return c.json(await sessionService.steerMessage(
+          activeTask,
+          effectiveRawPrompt,
+          parsed.data.attachments,
+          parsed.data.chips,
+          auth.user.username,
+          getClientIp(c),
+          c.req.header('user-agent'),
+          parsed.data.collaborationMode,
+          steerIntent,
+        ));
+      }
 
       // Timing ①: explicit `/handoff [focus]` while running interrupts the active session & pauses Goal Mode first
       const explicitHandoffInv = extractHandoffSkillInvocation(effectiveRawPrompt, parsed.data.chips);
@@ -1796,7 +1817,6 @@ export function createTaskRoutes(
         (parsed.data.targetChannelId ?? null) !== (activeTask.channelId ?? null);
       const harnessChanged = Boolean(parsed.data.targetHarness && parsed.data.targetHarness !== activeTask.harness);
       if (harnessChanged || channelChanged) {
-        if (steerIntent) throw new QueueDispatchError('dispatch_rejected', '当前会话已切换，请核对后重试');
         const switched = await sessionService.switchExecutor(activeTask, taskService, {
           targetHarness: (parsed.data.targetHarness ?? activeTask.harness) as HarnessKind,
           targetChannelId:
@@ -1845,7 +1865,6 @@ export function createTaskRoutes(
           getClientIp(c),
           c.req.header('user-agent'),
           parsed.data.collaborationMode,
-          steerIntent,
         );
         return c.json(steered);
       }
@@ -1974,6 +1993,15 @@ export function createTaskRoutes(
       }
       return c.json({ error: (err as Error).message }, 400);
     }
+  });
+
+  router.post('/:id/queue/:itemId/close-unconfirmed', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const result = await sessionService.closeUnconfirmedPromotion(
+      c.req.param('id'), c.req.param('itemId'), c.get('auth').user.username,
+    );
+    if (!result.closed) return c.json({ ...result, error: '该条消息当前无法关闭待核对记录' }, 409);
+    return c.json(result);
   });
 
   router.post('/:id/queue/resume', async (c) => {

@@ -30,7 +30,7 @@ export type ComposerChipItem = ComposerChipPayload;
 export type QueueItemContent = { prompt: string; chips: ComposerChipItem[] };
 export type SteerIntent = 'native_only' | 'interrupt_and_resume';
 export type QueuePromotionIntent = SteerIntent | 'send_when_idle';
-export type QueueRemovalReceipt = { id: string; expiresAt: number; count: number };
+export type QueueRemovalReceipt = { id: string; expiresAt: number; remainingMs?: number; count: number };
 type QueueRemovalResponse = { items: ThreadQueueItem[]; queueRevision?: number; undo?: QueueRemovalReceipt };
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
@@ -1341,6 +1341,12 @@ export const tasksApi = {
         method: 'POST',
         body: JSON.stringify({ intent, expectedContent }),
       },
+    );
+  },
+  closeUnconfirmedPromotion(id: string, itemId: string) {
+    return apiFetch<{ closed: boolean; items: ThreadQueueItem[]; queueRevision: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/close-unconfirmed`,
+      { method: 'POST' },
     );
   },
   resumeQueue(id: string) {

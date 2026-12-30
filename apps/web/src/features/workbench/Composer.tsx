@@ -134,7 +134,7 @@ import {
   stepHistoryIndex,
 } from './composer/promptHistory';
 import {
-  checkSupportsNativeSteer,
+  getQueueSteerIntent,
   isNonSteerableSlashPrompt,
   isSystemQueueItem,
   QueueTray,
@@ -555,6 +555,7 @@ export interface ComposerProps {
   onClearQueueItems?: () => Promise<void>;
   onDeleteQueueItem: (itemId: string) => Promise<void>;
   onPromoteQueueItem: (itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) => Promise<void>;
+  onCloseUnconfirmedQueueItem?: (itemId: string) => Promise<void>;
   onResumeQueue: () => Promise<void>;
   undoQueueCount?: number;
   onUndoQueueRemove?: () => Promise<void>;
@@ -677,6 +678,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onClearQueueItems,
     onDeleteQueueItem,
     onPromoteQueueItem,
+    onCloseUnconfirmedQueueItem,
     onResumeQueue,
     undoQueueCount = 0,
     onUndoQueueRemove,
@@ -847,7 +849,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [searchingFiles, setSearchingFiles] = useState(false);
   const [stashes, setStashes] = useState<ThreadStashEntry[]>(() => listThreadStashes(threadKey));
   const [stashMenuOpen, setStashMenuOpen] = useState(false);
-  const [runningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
+  const [preferredRunningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
   const [pendingContextConfirm, setPendingContextConfirm] = useState<'compact' | 'clear' | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [interimVoiceText, setInterimVoiceText] = useState('');
@@ -980,10 +982,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     : (currentChannelId ?? null);
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
-  const supportsNativeSteer = useMemo(
-    () => checkSupportsNativeSteer(activeHost, effectiveHarness),
-    [activeHost, effectiveHarness],
-  );
+  const runningSteerIntent = getQueueSteerIntent(activeHost, effectiveHarness);
+  const supportsNativeSteer = runningSteerIntent === 'native_only';
+  const runningEnterMode: RunningEnterMode = runningSteerIntent ? preferredRunningEnterMode : 'queue';
+  const queueOnlyHint = isHostOffline
+    ? '宿主机离线，可先加入队列。'
+    : '当前宿主机或执行器暂不支持插队，可先加入队列。';
   const steerVerb = supportsNativeSteer ? '插队' : '中断发送';
 
   useEffect(() => {
@@ -1150,6 +1154,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onNotice('修改已单独暂存，原草稿已恢复');
   }
 
+  const savedPromotionPending = partialQueueSend && queueItems.some(
+    (item) => item.id === partialQueueSend.itemId && item.status === 'promotion_pending',
+  );
   const canSteerQueueEdit = isRunning && supportsNativeSteer && !isWaitingApproval && !isHostOffline && !busy;
   const canSteerCurrentQueueRef = useRef(canSteerQueueEdit);
   canSteerCurrentQueueRef.current = canSteerQueueEdit;
@@ -2679,6 +2686,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function selectRunningEnterMode(next: RunningEnterMode) {
+    if (next === 'steer' && !runningSteerIntent) return;
     setRunningEnterMode(next);
     try {
       localStorage.setItem(RUNNING_ENTER_MODE_KEY, next);
@@ -2689,7 +2697,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onNotice(
       next === 'steer'
         ? `运行中按 Enter 将立即${steerVerb}（${modEnter} 加入排队）`
-        : `运行中按 Enter 将加入排队（${modEnter} 立即${steerVerb}）`,
+        : runningSteerIntent ? `运行中按 Enter 将加入排队（${modEnter} 立即${steerVerb}）`
+          : '运行中按 Enter 将加入排队',
     );
   }
 
@@ -3094,11 +3103,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       (isRunning && rawDispatchMode === 'steer' && isNonSteerableSlashPrompt(effectivePromptForSubmit))
         ? 'queue'
         : rawDispatchMode;
-    if (dispatchMode === 'steer' && isHostOffline) {
-      onNotice('宿主机离线，可以先加入队列');
+    const steerIntent: SteerIntent | undefined =
+      dispatchMode === 'steer' ? runningSteerIntent ?? undefined : undefined;
+    if (dispatchMode === 'steer' && !steerIntent) {
+      onNotice(queueOnlyHint);
       return;
     }
-    if (dispatchMode === 'steer' && !supportsNativeSteer) {
+    if (steerIntent === 'interrupt_and_resume') {
       if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== null) {
         interruptHeadIdRef.current = null;
         interruptSendConfirm.arm();
@@ -3108,9 +3119,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       interruptSendConfirm.disarm();
     }
 
-    const steerIntent: SteerIntent | undefined = dispatchMode === 'steer'
-      ? supportsNativeSteer ? 'native_only' : 'interrupt_and_resume'
-      : undefined;
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
     if (onRefreshQueue) storeSendMarker(true);
@@ -3356,8 +3364,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (head) {
           e.preventDefault();
           e.stopPropagation();
-          if (isHostOffline) return;
-          if (isRunning && !supportsNativeSteer) {
+          if (isHostOffline || (isRunning && !runningSteerIntent)) {
+            onNotice(queueOnlyHint);
+            return;
+          }
+          if (isRunning && runningSteerIntent === 'interrupt_and_resume') {
             if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== head.id) {
               interruptHeadIdRef.current = head.id;
               interruptSendConfirm.arm();
@@ -3366,8 +3377,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             }
             interruptSendConfirm.disarm();
           }
-          const intent = !isRunning ? 'send_when_idle'
-            : supportsNativeSteer ? 'native_only' : 'interrupt_and_resume';
+          const intent = isRunning ? runningSteerIntent : 'send_when_idle';
+          if (!intent) return;
           void onPromoteQueueItem(head.id, intent).catch((err) => onError(formatUiError(err, '发送队首失败')));
           return;
         }
@@ -4550,7 +4561,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           busy={busy}
           isRunning={isRunning}
           isWaitingApproval={isWaitingApproval}
-          supportsNativeSteer={supportsNativeSteer}
+          runningSteerIntent={runningSteerIntent}
           hostOffline={isHostOffline}
           offline={browserOffline || queueReconnectRequired}
           editingItemId={editingQueueId}
@@ -4583,6 +4594,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             await onClearQueueItems?.();
           }}
           onPromote={onPromoteQueueItem}
+          onCloseUnconfirmed={onCloseUnconfirmedQueueItem && (async (itemId) => {
+            await onCloseUnconfirmedQueueItem(itemId);
+            setPartialQueueSends((previous) => {
+              if (previous[threadKey]?.itemId !== itemId) return previous;
+              const next = { ...previous };
+              delete next[threadKey];
+              return next;
+            });
+          })}
           onDelete={onDeleteQueueItem}
           onResume={onResumeQueue}
           undoCount={undoQueueCount}
@@ -4744,7 +4764,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
       {(browserOffline || (composerMode === 'task' && queueReconnectRequired) || currentSendReceipt ||
-        partialQueueSend || isWaitingApproval || (composerMode === 'task' && !queueReady && !activeQueueDraft)) && (
+        partialQueueSend || isWaitingApproval || (isRunning && !pendingCrossHarness && !runningSteerIntent) || (composerMode === 'task' && !queueReady && !activeQueueDraft)) && (
         <div className="cc-composer-queue-receipt cc-queue-recovery" role="status">
           {browserOffline ? (
             <><strong>浏览器已离线</strong><span>草稿保留在本机，联网后会核对队列。</span></>
@@ -4765,16 +4785,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ) : partialQueueSend ? (
             <>
               <strong>修改已保存，插队暂未确认</strong>
-              <span>原草稿已恢复。可以单独核对并重试插队。</span>
+              <span>{savedPromotionPending
+                ? '原草稿已恢复。请核对时间线，再从队列关闭待核对记录。'
+                : '原草稿已恢复。可以单独核对并重试插队。'}</span>
               <div>
                 <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button>
-                <button type="button" className="cc-mini-btn" disabled={!canSteerQueueEdit || queueChecking}
-                  onClick={() => void retrySavedPromotion()}>重试插队</button>
+                {!savedPromotionPending && canSteerQueueEdit && (
+                  <button type="button" className="cc-mini-btn" disabled={queueChecking}
+                    onClick={() => void retrySavedPromotion()}>重试插队</button>
+                )}
                 <button type="button" className="cc-mini-btn" onClick={() => setPartialQueueSend()}>关闭回执</button>
               </div>
             </>
           ) : isWaitingApproval ? (
             <><strong>当前回合等待审批</strong><span>可以加入队列，审批完成后再插队。</span></>
+          ) : isRunning && !runningSteerIntent ? (
+            <span>{queueOnlyHint}</span>
           ) : (
             <span>正在同步队列…</span>
           )}
@@ -5397,15 +5423,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             <QueueAddIcon size={12} />
                             <span>排队</span>
                           </button>
-                          <button
-                            type="button"
-                            aria-pressed={runningEnterMode === 'steer'}
-                            className={runningEnterMode === 'steer' ? 'active' : ''}
-                            onClick={() => selectRunningEnterMode('steer')}
-                          >
-                            {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                            <span>{steerVerb}</span>
-                          </button>
+                          {runningSteerIntent && (
+                            <button
+                              type="button"
+                              aria-pressed={runningEnterMode === 'steer'}
+                              className={runningEnterMode === 'steer' ? 'active' : ''}
+                              onClick={() => selectRunningEnterMode('steer')}
+                            >
+                              {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
+                              <span>{steerVerb}</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -5565,7 +5593,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           </>
                         )}
                       </button>
-                      {!isWaitingApproval && !isHostOffline && !slashBlocksSteer && (
+                      {!isWaitingApproval && runningSteerIntent && !slashBlocksSteer && (
                       <button
                         type="button"
                         className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
@@ -5809,18 +5837,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </div>
           <span className="cc-composer-hint-kbd">
             {editingQueueId
-              ? isRunning && !isWaitingApproval && !isNonSteerableSlashPrompt(prompt)
-                ? `⏎ 保存修改 · ${formatShortcutForOs('⌘⏎')} 保存并${steerVerb} · Esc 取消`
+              ? canSteerQueueEdit && !isNonSteerableSlashPrompt(prompt)
+                ? `⏎ 保存修改 · ${formatShortcutForOs('⌘⏎')} 保存并插队 · Esc 取消`
                 : '⏎ 保存修改 · Esc 取消'
               : isRunning && !pendingCrossHarness
                 ? (
                   <>
                     <kbd>↵</kbd> {runningEnterMode === 'steer' ? steerVerb : '排队'}
-                    {' · '}
-                    <kbd>{formatShortcutForOs('⌘⏎')}</kbd> {runningEnterMode === 'steer' ? '排队' : steerVerb}
+                    {runningSteerIntent && <> · <kbd>{formatShortcutForOs('⌘⏎')}</kbd> {runningEnterMode === 'steer' ? '排队' : steerVerb}</>}
                     {' · '}
                     <kbd>⇧ ↵</kbd> 换行
-                    {userQueueItems.length > 0 && <> · <kbd>{formatShortcutForOs('⌘⇧⏎')}</kbd> 发队首</>}
+                    {runningSteerIntent && userQueueItems.length > 0 && <> · <kbd>{formatShortcutForOs('⌘⇧⏎')}</kbd> 发队首</>}
                   </>
                 )
                 : composerMode === 'new'
@@ -6204,7 +6231,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <ClockIcon size={12} /> 历史
                     </button>
                   )}
-                  {composerMode === 'task' && (
+                  {composerMode === 'task' && runningSteerIntent && (
                     <button
                       type="button"
                       className="cc-mini-btn"

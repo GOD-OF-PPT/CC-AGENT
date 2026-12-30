@@ -486,6 +486,11 @@ function unconfirmedSteer(): QueueDispatchError {
   return new QueueDispatchError('delivery_unconfirmed', '宿主机接收状态待核对，请先查阅队列与时间线');
 }
 
+export function requiresQueuedSteer(prompt: string, chips?: ComposerChipPayload[]): boolean {
+  return extractHandoffSkillInvocation(prompt, chips).invoked ||
+    /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(prompt.trimStart());
+}
+
 function explicitRpcError(error: unknown): QueueDispatchError {
   return error instanceof HostRpcError && !error.delivered
     ? new QueueDispatchError('dispatch_rejected', '宿主机未接收请求，请检查连接后重试')
@@ -494,7 +499,7 @@ function explicitRpcError(error: unknown): QueueDispatchError {
 
 const QUEUE_UNDO_WINDOW_MS = 5500;
 
-type QueueRemovalReceipt = { id: string; expiresAt: number; count: number };
+type QueueRemovalReceipt = { id: string; expiresAt: number; remainingMs: number; count: number };
 type QueueRemovalMarker = { id: string; expiresAt: number; priorStatus: 'queued' | 'paused'; clear: boolean };
 
 type QueueItemContent = { prompt: string; chips: ComposerChipPayload[] };
@@ -506,7 +511,7 @@ function queueContentMatches(row: ThreadQueueItemRow, expected: QueueItemContent
     JSON.stringify(chips(Array.isArray(row.chipsJson) ? row.chipsJson as ComposerChipPayload[] : [])) === JSON.stringify(chips(expected.chips));
 }
 
-function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
+function formatQueueRow(row: ThreadQueueItemRow, canCloseUnconfirmed = false): ThreadQueueItemPayload {
   const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
   const atts = Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [];
   return {
@@ -515,6 +520,7 @@ function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
     position: row.position,
     prompt: row.prompt,
     status: row.status === 'promoted' && row.metaJson.promotionPending ? 'promotion_pending' : row.status,
+    ...(canCloseUnconfirmed ? { canCloseUnconfirmed: true } : {}),
     ...(chips && chips.length > 0 ? { chips } : {}),
     attachmentCount: atts.length,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
@@ -632,6 +638,7 @@ export class SessionService {
   private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly anchorUpdateLocks = new Map<string, Promise<void>>();
   private readonly queueOpLocks = new Map<string, Promise<void>>();
+  private readonly inFlightQueuePromotions = new Set<string>();
   private readonly queueRevisionByTask = new Map<string, number>();
   private readonly lastSessionActivity = new Map<
     string,
@@ -3397,7 +3404,7 @@ export class SessionService {
       )
       .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
     const filtered = opts?.includeSystem ? rows : rows.filter((r) => !isSystemWakeupQueueRow(r));
-    return filtered.map(formatQueueRow);
+    return filtered.map((row) => formatQueueRow(row, this.canCloseUnconfirmedPromotion(row)));
   }
 
   private async readQueueSnapshotLocked(
@@ -3772,7 +3779,10 @@ export class SessionService {
         .returning({ id: threadQueueItems.id });
       if (!changed.length) return this.readQueueSnapshotLocked(taskId);
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
-      return { ...snapshot, undo: { id, expiresAt, count: changed.length } };
+      return {
+        ...snapshot,
+        undo: { id, expiresAt, remainingMs: Math.max(0, expiresAt - Date.now()), count: changed.length },
+      };
     });
   }
 
@@ -4449,7 +4459,7 @@ export class SessionService {
     const steerLearnInv = !steerHandoffInv.invoked
       ? extractLearnSkillInvocation(composedPrompt, chips)
       : { invoked: false, focusArgs: '', displayPrompt: composedPrompt };
-    if (intent && (steerHandoffInv.invoked || /^(?:[/／])(?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(composedPrompt.trimStart()))) {
+    if (intent && (steerHandoffInv.invoked || requiresQueuedSteer(prompt, chips))) {
       throw new QueueDispatchError('dispatch_rejected', '该命令需要排队或等当前回合结束后发送');
     }
     if (!intent && !steerHandoffInv.invoked) {
@@ -4662,6 +4672,43 @@ export class SessionService {
     return { sessionId: resumed.id, steered: true, mode: 'interrupt_and_resume' };
   }
 
+  private canCloseUnconfirmedPromotion(row: ThreadQueueItemRow): boolean {
+    const claimId = row.metaJson.promotionPending;
+    return row.status === 'promoted' && typeof claimId === 'string' &&
+      !this.inFlightQueuePromotions.has(claimId) && !isSystemWakeupQueueRow(row);
+  }
+
+  async closeUnconfirmedPromotion(taskId: string, itemId: string, actor: string) {
+    return this.withTaskQueueLock(taskId, async () => {
+      const target = and(
+        eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.id, itemId),
+        eq(threadQueueItems.status, 'promoted'),
+      );
+      const [row] = await this.db.select().from(threadQueueItems).where(target).limit(1);
+      if (!row || !this.canCloseUnconfirmedPromotion(row)) {
+        return { ...await this.readQueueSnapshotLocked(taskId), closed: false };
+      }
+      const { promotionPending, ...metaJson } = row.metaJson;
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      const [updated] = await this.db.update(threadQueueItems)
+        .set({
+          status: 'promotion_closed',
+          updatedAt: now,
+          metaJson: {
+            ...metaJson,
+            promotionReview: { id: promotionPending, closedBy: actor, closedAt: now.toISOString(), delivery: 'unknown' },
+          },
+        })
+        .where(and(target, sql`${threadQueueItems.metaJson}->>'promotionPending' = ${promotionPending}`))
+        .returning({ id: threadQueueItems.id });
+      const closed = Boolean(updated);
+      return {
+        ...(closed ? await this.broadcastQueueUpdateLocked(taskId, revision) : await this.readQueueSnapshotLocked(taskId)),
+        closed,
+      };
+    });
+  }
+
   async promoteQueueItem(
     task: TaskRow,
     itemId: string,
@@ -4712,6 +4759,7 @@ export class SessionService {
         ))
         .returning({ id: threadQueueItems.id });
       if (!claimed) throw new Error('队列项已被领取或内容已有更新');
+      if (promotionId) this.inFlightQueuePromotions.add(promotionId);
       await this.broadcastQueueUpdateLocked(task.id, revision).catch(() => {});
       return { row, priorStatus };
     });
@@ -4768,15 +4816,16 @@ export class SessionService {
       }
     } catch (err) {
       // The original claim is the durable receipt for any delivery that may have reached the Host.
-      if (!(err instanceof QueueDispatchError && err.code === 'delivery_unconfirmed')) {
-        await this.withTaskQueueLock(task.id, async () => {
-          const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
-          await this.db.update(threadQueueItems)
-            .set({ status: priorStatus, updatedAt: now, metaJson: row.metaJson })
-            .where(ownsClaim);
-          await this.broadcastQueueUpdateLocked(task.id, revision);
-        }).catch(() => {});
-      }
+      const unconfirmed = err instanceof QueueDispatchError && err.code === 'delivery_unconfirmed';
+      await this.withTaskQueueLock(task.id, async () => {
+        if (promotionId) this.inFlightQueuePromotions.delete(promotionId);
+        if (unconfirmed && !promotionId) return;
+        const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
+        await this.db.update(threadQueueItems)
+          .set(unconfirmed ? { updatedAt: now } : { status: priorStatus, updatedAt: now, metaJson: row.metaJson })
+          .where(ownsClaim);
+        await this.broadcastQueueUpdateLocked(task.id, revision);
+      }).catch(() => {});
       throw err;
     }
 
@@ -4794,6 +4843,8 @@ export class SessionService {
       return { ...delivery, items: snapshot.items, queueRevision: snapshot.queueRevision };
     } catch {
       return { ...delivery, recordingIncomplete: true };
+    } finally {
+      if (promotionId) this.inFlightQueuePromotions.delete(promotionId);
     }
   }
 

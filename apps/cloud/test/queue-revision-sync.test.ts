@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AuthEnv } from '../src/auth/middleware.js';
 import { createDb } from '../src/db/index.js';
 import { hostEvents, hosts, projects, sessions, tasks, threadQueueItems } from '../src/db/schema.js';
+import type { GoalEngine } from '../src/goals/engine.js';
 import { HostHub, HostRpcError } from '../src/hosts/hub.js';
 import { SessionService } from '../src/sessions/service.js';
 import { createTaskRoutes } from '../src/tasks/routes.js';
@@ -29,7 +30,7 @@ function snapshotSignature(items: ThreadQueueItemPayload[]): string {
   );
 }
 
-async function createQueueTestHarness(suffix: string) {
+async function createQueueTestHarness(suffix: string, goalEngine?: GoalEngine) {
   const dbHandle = await createDb('memory://');
   await dbHandle.ensureSchema();
   const hub = new HostHub(dbHandle.db);
@@ -91,7 +92,8 @@ async function createQueueTestHarness(suffix: string) {
     } as never);
     await next();
   });
-  app.route('/api/tasks', createTaskRoutes(dbHandle.db, taskService, sessionService));
+  app.route('/api/tasks', createTaskRoutes(dbHandle.db, taskService, sessionService,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, goalEngine));
 
   async function reqJson<T>(path: string, init?: RequestInit): Promise<{ status: number; data: T }> {
     const res = await app.request(`http://localhost${path}`, {
@@ -395,6 +397,36 @@ describe('Cloud monotonic queueRevision synchronization', () => {
     }
   });
 
+  it('validates normalized commands before dispatching an explicit steer or arming a goal', async () => {
+    const configureGoal = vi.fn();
+    const ctx = await createQueueTestHarness('normalized-steer', { configureGoal } as unknown as GoalEngine);
+    try {
+      const native = vi.spyOn(ctx.sessionService, 'steerMessage').mockResolvedValue({
+        sessionId: 'native-receipt', mode: 'native', steered: true,
+      });
+      const interrupt = vi.spyOn(ctx.sessionService, 'interruptTask').mockRejectedValue(new Error('unexpected interrupt'));
+      const ordinary = vi.spyOn(ctx.sessionService, 'sendMessage').mockRejectedValue(new Error('unexpected send'));
+      const send = (prompt: string) => ctx.reqJson<{ code?: string }>(`/api/tasks/${ctx.taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ prompt, dispatchMode: 'steer', steerIntent: 'native_only' }),
+      });
+      expect((await send('/goal /handoff')).status).toBe(409);
+      expect((await send('/goal /compact')).data.code).toBe('dispatch_rejected');
+      expect(configureGoal).not.toHaveBeenCalled();
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(native).not.toHaveBeenCalled();
+      expect((await send('/goal verify the fix')).status).toBe(200);
+      expect(configureGoal).toHaveBeenCalledTimes(1);
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(native.mock.calls[0]?.[1]).toBe('verify the fix');
+      expect(native.mock.calls[0]?.at(-1)).toBe('native_only');
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+    } finally {
+      await ctx.close();
+    }
+  });
+
   it('rejects strict steering when the turn, approval, staged switch or Host capability changed', async () => {
     const ctx = await createQueueTestHarness('strict-steer');
     try {
@@ -473,7 +505,8 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       });
       vi.spyOn(ctx.hub, 'hasHostCapability').mockReturnValue(true);
       const rpc = vi.spyOn(ctx.hub, 'requestHost');
-      const first = await ctx.sessionService.enqueueMessage(ctx.taskId, 'First');
+      const attachment = { name: 'proof.txt', mimeType: 'text/plain', dataBase64: 'b3JpZ2luYWw=' };
+      const first = await ctx.sessionService.enqueueMessage(ctx.taskId, 'First', [attachment]);
       const second = await ctx.sessionService.enqueueMessage(ctx.taskId, 'Second');
       const promote = (id: string) => ctx.reqJson<{ code?: string; mode?: string; recordingIncomplete?: boolean }>(
         `/api/tasks/${ctx.taskId}/queue/${id}/promote`,
@@ -483,10 +516,32 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       expect((await promote(first.item.id)).status).toBe(409);
       expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]?.status).toBe('queued');
 
-      rpc.mockRejectedValueOnce(new HostRpcError('host timed out after write', true));
-      expect((await promote(first.item.id)).status).toBe(504);
-      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]?.status).toBe('promotion_pending');
+      const close = () => ctx.reqJson<{ closed: boolean }>(
+        `/api/tasks/${ctx.taskId}/queue/${first.item.id}/close-unconfirmed`, { method: 'POST' },
+      );
+      let notifyRpcStarted!: () => void;
+      const started = new Promise<void>((resolve) => { notifyRpcStarted = resolve; });
+      let loseReceipt!: (err: Error) => void;
+      const receipt = new Promise<never>((_resolve, reject) => { loseReceipt = reject; });
+      rpc.mockImplementationOnce(() => { notifyRpcStarted(); return receipt; });
+      const inFlight = promote(first.item.id);
+      await started;
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]?.canCloseUnconfirmed).toBeUndefined();
+      expect((await close()).status).toBe(409);
+      loseReceipt(new HostRpcError('host timed out after write', true));
+      expect((await inFlight).status).toBe(504);
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]).toMatchObject({
+        status: 'promotion_pending', canCloseUnconfirmed: true,
+      });
       expect((await promote(first.item.id)).status).toBe(400);
+      expect((await close()).data.closed).toBe(true);
+      expect((await close()).status).toBe(409);
+      expect((await promote(first.item.id)).status).toBe(400);
+      const [reviewed] = await db.select().from(threadQueueItems).where(eq(threadQueueItems.id, first.item.id));
+      expect(reviewed).toMatchObject({
+        status: 'promotion_closed', attachmentsJson: [attachment],
+        metaJson: { promotionReview: { delivery: 'unknown', closedBy: 'gordon' } },
+      });
 
       rpc.mockResolvedValueOnce({ steered: true });
       const originalInsert = db.insert.bind(db);
@@ -499,8 +554,7 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       expect(accepted).toMatchObject({ status: 200, data: { mode: 'native', recordingIncomplete: true } });
       expect((await promote(second.item.id)).status).toBe(400);
       expect(rpc.mock.calls.map(([, frame]) => frame.type)).toEqual(['session.steer', 'session.steer', 'session.steer']);
-      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items.map((item) => item.id))
-        .toEqual([first.item.id]);
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items).toEqual([]);
     } finally {
       await ctx.close();
     }
@@ -515,7 +569,7 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       const a = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Alpha')).item;
       const b = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Beta', [attachment], [cite])).item;
       const c = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Gamma')).item;
-      const remove = (id?: string) => ctx.reqJson<{ undo?: { id: string; count: number }; queueRevision: number }>(
+      const remove = (id?: string) => ctx.reqJson<{ undo?: { id: string; count: number; remainingMs: number }; queueRevision: number }>(
         id ? `${path}/${id}` : path, { method: 'DELETE' },
       );
       const undo = (id: string, task = ctx.taskId) => ctx.reqJson<{
@@ -525,6 +579,8 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       await ctx.sessionService.pauseQueuedItems(ctx.taskId);
       const deleted = await remove(b.id);
       expect(deleted.data.undo?.count).toBe(1);
+      expect(deleted.data.undo?.remainingMs).toBeGreaterThan(0);
+      expect(deleted.data.undo?.remainingMs).toBeLessThanOrEqual(5500);
       expect(JSON.stringify(deleted.data)).not.toContain(attachment.dataBase64);
       const id = deleted.data.undo!.id;
       expect((await undo(id, 'foreign-task')).status).toBe(409);
@@ -565,6 +621,20 @@ describe('Cloud monotonic queueRevision synchronization', () => {
       }
       await ctx.sessionService.markQueueItemDispatched(ctx.taskId, d.id);
       expect((await remove(d.id)).data.undo).toBeUndefined();
+      for (const itemId of [b.id, undefined]) {
+        const clock = vi.spyOn(Date, 'now');
+        const expireAfterWrite = Date.now() + 6000;
+        vi.mocked(ctx.hub.broadcastToClients).mockImplementationOnce(() => {
+          clock.mockReturnValue(expireAfterWrite);
+        });
+        try {
+          const late = await remove(itemId);
+          expect(late.data.undo?.remainingMs).toBe(0);
+          expect((await undo(late.data.undo!.id)).status).toBe(409);
+        } finally {
+          clock.mockRestore();
+        }
+      }
     } finally {
       await ctx.close();
     }

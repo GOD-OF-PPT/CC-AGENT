@@ -1,4 +1,4 @@
-import { useConfirmArm } from '../../../components/ui/ConfirmArm';
+import { useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
@@ -13,7 +13,7 @@ import {
   StopSquareIcon,
   ZapIcon,
 } from '../../../components/ui/icons';
-import type { HostItem, QueuePromotionIntent, ThreadQueueItem } from '../../../lib/api';
+import type { HostItem, QueuePromotionIntent, SteerIntent, ThreadQueueItem } from '../../../lib/api';
 import { attachTouchScrollGuard, useIsMobileTouch } from '../../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
@@ -64,6 +64,7 @@ export function areQueueItemsEqual(
       a.id !== b.id ||
       a.position !== b.position ||
       a.status !== b.status ||
+      a.canCloseUnconfirmed !== b.canCloseUnconfirmed ||
       a.prompt !== b.prompt ||
       (a.attachmentCount ?? 0) !== (b.attachmentCount ?? 0) ||
       aChips.length !== bChips.length ||
@@ -205,24 +206,19 @@ export function isNonSteerableSlashPrompt(prompt: string): boolean {
   return /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(prompt.trimStart());
 }
 
-/** True only when both host and active harness support non-interrupting mid-turn native steer. */
-export function checkSupportsNativeSteer(
+export function getQueueSteerIntent(
   host: HostItem | null | undefined,
-  harness: HarnessKind | undefined,
-): boolean {
-  if (!harness) return false;
-  if (
-    Array.isArray(host?.capabilities) &&
-    host.capabilities.length > 0 &&
-    !host.capabilities.includes('session.steer')
-  ) {
-    return false;
-  }
-  const hit = host?.clis?.find((c) => c.kind === harness);
-  if (hit?.capabilities && typeof hit.capabilities.activeSteer === 'boolean') {
-    return hit.capabilities.activeSteer;
-  }
-  return harness === 'codex';
+  harness: HarnessKind,
+): SteerIntent | null {
+  if (!host?.online) return null;
+  const cli = host.clis?.find((entry) => entry.kind === harness);
+  if (cli?.installed === false) return null;
+  const adapterSteers = cli?.capabilities?.activeSteer ?? (harness === 'codex');
+  if (!adapterSteers) return 'interrupt_and_resume';
+  return host.capabilities?.includes('session.steer') &&
+    host.capabilities.includes('session.steer.native_only')
+    ? 'native_only'
+    : null;
 }
 
 export interface QueueTrayProps {
@@ -230,7 +226,7 @@ export interface QueueTrayProps {
   busy: boolean;
   isRunning?: boolean;
   isWaitingApproval?: boolean;
-  supportsNativeSteer?: boolean;
+  runningSteerIntent?: SteerIntent | null;
   hostOffline?: boolean;
   offline?: boolean;
   editingItemId: string | null;
@@ -240,6 +236,7 @@ export interface QueueTrayProps {
   onMergeAll: () => Promise<void>;
   onClearAll: () => Promise<void>;
   onPromote: (itemId: string, intent: QueuePromotionIntent) => Promise<void>;
+  onCloseUnconfirmed?: (itemId: string) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
   onResume: () => Promise<void>;
   undoCount?: number;
@@ -271,7 +268,7 @@ export function QueueTray({
   busy,
   isRunning = true,
   isWaitingApproval = false,
-  supportsNativeSteer = true,
+  runningSteerIntent = 'native_only',
   hostOffline = false,
   offline = false,
   editingItemId,
@@ -280,12 +277,15 @@ export function QueueTray({
   onMergeAll,
   onClearAll,
   onPromote,
+  onCloseUnconfirmed,
   onDelete,
   onResume,
   undoCount = 0,
   onUndoRemove,
 }: QueueTrayProps) {
+  const supportsNativeSteer = runningSteerIntent === 'native_only';
   const interruptSendConfirm = useConfirmArm();
+  const closeUnconfirmedConfirm = useKeyedConfirmArm();
   const [interruptItemId, setInterruptItemId] = useState<string | null>(null);
   const actionLockRef = useRef(false);
   const [expanded, setExpanded] = useState(false);
@@ -836,7 +836,23 @@ export function QueueTray({
               {item.id.startsWith('opt_q_') ? (
                 <span className="v3-queue-wait-tag" role="status">待确认</span>
               ) : promotionPending ? (
-                <span className="v3-queue-wait-tag" role="status">接收待核对</span>
+                <div className="v3-queue-actions">
+                  <span className="v3-queue-wait-tag" role="status">接收待核对</span>
+                  {item.canCloseUnconfirmed && onCloseUnconfirmed && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      aria-label={`关闭第 ${idx + 1} 条待核对记录`}
+                      title="核对时间线后关闭，保留接收结果为未知"
+                      disabled={localBusy}
+                      onClick={() => closeUnconfirmedConfirm.trigger(item.id, () => runQueueAction(
+                        `close-unconfirmed:${item.id}`, () => onCloseUnconfirmed(item.id), '关闭待核对记录失败',
+                      ))}
+                    >
+                      {closeUnconfirmedConfirm.armedKey === item.id ? '确认关闭' : '关闭待核对'}
+                    </button>
+                  )}
+                </div>
               ) : isEditing ? (
                 <span className="v3-queue-editing-pill">编辑中</span>
               ) : (
@@ -913,6 +929,8 @@ export function QueueTray({
                         回合末执行
                       </span>
                     )
+                  ) : (isRunning || isWaitingApproval) && !runningSteerIntent ? (
+                    <span className="v3-queue-wait-tag">按序发送</span>
                   ) : isWaitingApproval ? (
                     <button
                       type="button"

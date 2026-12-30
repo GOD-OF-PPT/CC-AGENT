@@ -832,6 +832,7 @@
         { "name": "prompt", "type": "string", "required": true },
         { "name": "status", "type": "string", "required": true },
         { "name": "chips", "type": "ComposerChipPayload[]", "required": false },
+        { "name": "canCloseUnconfirmed", "type": "boolean", "required": false },
         { "name": "attachmentCount", "type": "integer", "required": false },
         { "name": "createdAt", "type": "string", "required": true }
       ]

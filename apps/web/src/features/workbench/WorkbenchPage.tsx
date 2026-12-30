@@ -659,6 +659,7 @@ export function WorkbenchPage({
   const [undoQueueBatch, setUndoQueueBatch] = useState<{
     taskId: string;
     receipt: QueueRemovalReceipt;
+    deadline: number;
   } | null>(null);
   const undoQueueTimerRef = useRef<number | null>(null);
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
@@ -1538,14 +1539,19 @@ export function WorkbenchPage({
     setUndoQueueBatch(null);
   }, []);
 
-  const armUndoQueueBatch = useCallback((taskId: string, receipt: QueueRemovalReceipt) => {
+  const armUndoQueueBatch = useCallback((taskId: string, receipt: QueueRemovalReceipt, startedAt: number) => {
     if (activeTaskIdRef.current !== taskId) return;
+    const now = performance.now();
+    // The response's clock is authoritative. Charge the round trip conservatively to cover transit.
+    const remaining = Math.min(5500, receipt.remainingMs ?? receipt.expiresAt - Date.now()) -
+      (now - startedAt);
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
     if (undoQueueTimerRef.current !== null) window.clearTimeout(undoQueueTimerRef.current);
-    setUndoQueueBatch({ taskId, receipt });
+    setUndoQueueBatch({ taskId, receipt, deadline: now + remaining });
     undoQueueTimerRef.current = window.setTimeout(() => {
       undoQueueTimerRef.current = null;
       setUndoQueueBatch(null);
-    }, 5500);
+    }, remaining);
   }, []);
 
   useEffect(() => {
@@ -3045,8 +3051,9 @@ export function WorkbenchPage({
     setError(null);
     applyOptimisticQueueItems(taskId, remaining);
     try {
+      const startedAt = performance.now();
       const res = await tasksApi.clearQueue(taskId);
-      if (res.undo) armUndoQueueBatch(taskId, res.undo);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo, startedAt);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
@@ -3061,7 +3068,12 @@ export function WorkbenchPage({
 
   async function handleUndoQueueRemove() {
     if (!activeTask || !undoQueueBatch || undoQueueBatch.taskId !== activeTask.id) return;
-    const { taskId, receipt } = undoQueueBatch;
+    const { taskId, receipt, deadline } = undoQueueBatch;
+    if (performance.now() >= deadline) {
+      clearUndoQueueBatch();
+      showTransientNotice('该次移除已超过撤销时间');
+      return;
+    }
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
     try {
@@ -3226,8 +3238,9 @@ export function WorkbenchPage({
     setError(null);
     applyOptimisticQueueItems(taskId, optimistic);
     try {
+      const startedAt = performance.now();
       const res = await tasksApi.deleteQueueItem(taskId, itemId);
-      if (res.undo) armUndoQueueBatch(taskId, res.undo);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo, startedAt);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
@@ -3268,6 +3281,22 @@ export function WorkbenchPage({
       throw err;
     } finally {
       setBusy(false);
+      adjustInFlightQueueMutations(taskId, -1);
+    }
+  }
+
+  async function handleCloseUnconfirmedQueueItem(itemId: string) {
+    if (!activeTask) return;
+    const taskId = activeTask.id;
+    adjustInFlightQueueMutations(taskId, 1);
+    try {
+      const res = await tasksApi.closeUnconfirmedPromotion(taskId, itemId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), { notifyParent: true });
+      if (activeTaskIdRef.current === taskId) showTransientNotice('待核对已关闭，接收结果仍为未知');
+    } catch (err) {
+      await handleRefreshComposerQueue().catch(() => {});
+      throw err;
+    } finally {
       adjustInFlightQueueMutations(taskId, -1);
     }
   }
@@ -6929,6 +6958,7 @@ export function WorkbenchPage({
           onClearQueueItems={handleClearQueueItems}
           onDeleteQueueItem={handleDeleteQueueItem}
           onPromoteQueueItem={handlePromoteQueueItem}
+          onCloseUnconfirmedQueueItem={handleCloseUnconfirmedQueueItem}
           onResumeQueue={handleResumeQueue}
           undoQueueCount={
             undoQueueBatch && activeTask && undoQueueBatch.taskId === activeTask.id

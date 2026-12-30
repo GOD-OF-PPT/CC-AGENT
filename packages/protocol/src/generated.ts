@@ -642,6 +642,7 @@ export interface ThreadQueueItemPayload {
   prompt: string;
   status: string;
   chips?: ComposerChipPayload[];
+  canCloseUnconfirmed?: boolean;
   attachmentCount?: number;
   createdAt: string;
 }
