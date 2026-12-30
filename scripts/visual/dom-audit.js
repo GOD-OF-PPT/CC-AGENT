@@ -109,6 +109,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   const allNodes = [root, ...Array.from(root.querySelectorAll('*'))];
   const overflowElements = [];
   const siblingCollisions = [];
+  const verticalImbalanceViolations = [];
   const truncatedSamples = [];
   const smallTouchTargets = [];
   const contrastViolations = [];
@@ -307,6 +308,36 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
                 overlapPx: Math.round(hInkOverlap),
               });
             }
+
+            // Vertical rail runaway check (H16): narrow auxiliary rail (<= 320px) stretching > 840px
+            // without its own bounded scroll container while sibling primary column is much shorter.
+            if (!isMobileViewport && verticalImbalanceViolations.length < 10) {
+              const leftW = leftItem.box.width;
+              const rightW = rightItem.box.width;
+              const isNarrowLeftRail = leftW >= 160 && leftW <= 320 && rightW >= 380;
+              const isNarrowRightRail = rightW >= 160 && rightW <= 320 && leftW >= 380;
+              if (isNarrowLeftRail || isNarrowRightRail) {
+                const railItem = isNarrowLeftRail ? leftItem : rightItem;
+                const mainItem = isNarrowLeftRail ? rightItem : leftItem;
+                const rcs = window.getComputedStyle(railItem.el);
+                const hasBoundedRailScroll =
+                  (rcs.overflowY === 'auto' || rcs.overflowY === 'scroll') &&
+                  rcs.maxHeight !== 'none';
+                if (
+                  !hasBoundedRailScroll &&
+                  railItem.box.height > Math.max(window.innerHeight * 0.95, 840) &&
+                  railItem.box.height > mainItem.box.height + 320
+                ) {
+                  verticalImbalanceViolations.push({
+                    container: describeEl(el),
+                    rail: describeEl(railItem.el),
+                    railHeightPx: Math.round(railItem.box.height),
+                    mainHeightPx: Math.round(mainItem.box.height),
+                    viewportHeightPx: window.innerHeight,
+                  });
+                }
+              }
+            }
           }
         }
       }
@@ -416,6 +447,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     overflowElements,
     siblingCollisionCount: siblingCollisions.length,
     siblingCollisions,
+    verticalImbalanceCount: verticalImbalanceViolations.length,
+    verticalImbalanceViolations,
     truncatedTextCount: truncatedSamples.length,
     truncatedSamples,
     smallTouchTargetsCount: smallTouchTargets.length,

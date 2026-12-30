@@ -995,6 +995,7 @@ export function FeatureTreePanel({
   onJumpToFindings?: (nodeKey: string) => void;
 }) {
   const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
+  const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
   const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
@@ -1035,6 +1036,7 @@ export function FeatureTreePanel({
       setTreeSearch('');
       setTreeSearchFocused(false);
       setTreeStatusFilter('all');
+      setExpandedNodes({});
       setExpandedModules({});
       setExpandedSpecBatches({});
       setExpandedSliceSpecs({});
@@ -1102,27 +1104,6 @@ export function FeatureTreePanel({
       })
       .filter((dom) => dom.nodes.length > 0);
   }, [featureTree.domains, treeSearch, treeStatusFilter]);
-
-  useEffect(() => {
-    setExpandedModules((prev) => {
-      const next = { ...prev };
-      let changed = false;
-      for (const dom of featureTree.domains) {
-        for (const mod of dom.nodes) {
-          const children = mod.children ?? [];
-          if (
-            children.length > 0 &&
-            children.some((c) => c.healthStatus === 'running' || c.healthStatus === 'consolidate_arch') &&
-            !next[mod.nodeKey]
-          ) {
-            next[mod.nodeKey] = true;
-            changed = true;
-          }
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [featureTree]);
 
   const allExpanded =
     featureTree.domains.length > 0 &&
@@ -1314,7 +1295,7 @@ export function FeatureTreePanel({
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
+      <div className="cc-so-tree-domains-list">
         {filteredDomains.length === 0 ? (
           <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', padding: '8px 4px' }}>
             当前筛选条件下无匹配功能节点，可清空关键词或切回「全部」。
@@ -1325,190 +1306,236 @@ export function FeatureTreePanel({
               Boolean(treeSearch.trim()) ||
               treeStatusFilter !== 'all' ||
               Boolean(expandedDomains[dom.domainKey]);
-          return (
-            <div
-              key={dom.domainKey}
-              data-testid={`feature-domain-${dom.domainKey}`}
-              className="cc-so-tree-domain"
-            >
+            return (
               <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 6,
-                }}
+                key={dom.domainKey}
+                data-testid={`feature-domain-${dom.domainKey}`}
+                className="cc-so-tree-domain"
               >
-                <button
-                  type="button"
-                  className="cc-so-domain-toggle"
-                  aria-expanded={isOpen}
-                  onClick={() =>
-                    setExpandedDomains((prev) => ({
-                      ...prev,
-                      [dom.domainKey]: !prev[dom.domainKey],
-                    }))
-                  }
-                >
-                  <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>{isOpen ? '▾' : '▸'}</span>
-                  <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>{dom.domainTitle}</strong>
-                  <Badge tone="default">
-                    已覆盖 {dom.coveredNodes}/{dom.totalNodes}
-                  </Badge>
-                  {(dom.totalMicroSpecs ?? 0) > 0 && (
-                    <Badge tone="purple">
-                      规格卡 {dom.verifiedMicroSpecs ?? 0}/{dom.totalMicroSpecs}
-                    </Badge>
-                  )}
-                  {dom.runningNodes > 0 && <Badge tone="blue">运行中 {dom.runningNodes}</Badge>}
-                  {dom.recentErrorSignals > 0 && (
-                    <Badge tone="amber">报错信号 {dom.recentErrorSignals}</Badge>
-                  )}
-                  {dom.openFindingsCount > 0 && (
-                    <Badge tone="purple">待修 {dom.openFindingsCount}</Badge>
-                  )}
-                </button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  data-tip={runBlocked ? runDisabledTip : undefined}
-                  loading={busyKey === `feature-domain:${dom.domainKey}`}
-                  loadingLabel="启动中…"
-                  disabled={runBlocked}
-                  onClick={() => void onRunDomain(dom)}
-                >
-                  巡检此功能域
-                </Button>
-              </div>
+                <div className="cc-so-domain-head">
+                  <button
+                    type="button"
+                    className="cc-so-domain-toggle"
+                    aria-expanded={isOpen}
+                    onClick={() =>
+                      setExpandedDomains((prev) => ({
+                        ...prev,
+                        [dom.domainKey]: !prev[dom.domainKey],
+                      }))
+                    }
+                  >
+                    <span className="cc-so-domain-chevron" aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+                    <span className="cc-so-domain-label-wrap">
+                      <strong className="cc-so-domain-title">{dom.domainTitle}</strong>
+                      <span className="cc-so-domain-meta">
+                        <span className="cc-sr-only">已覆盖 </span>
+                        {dom.coveredNodes}/{dom.totalNodes}
+                        {dom.runningNodes > 0 ? (
+                          <span className="cc-so-domain-live"> · 运行中 {dom.runningNodes}</span>
+                        ) : dom.openFindingsCount > 0 ? (
+                          <span className="cc-so-domain-ask"> · 待修 {dom.openFindingsCount}</span>
+                        ) : dom.recentErrorSignals > 0 ? (
+                          <span className="cc-so-domain-ask"> · 报错 {dom.recentErrorSignals}</span>
+                        ) : null}
+                      </span>
+                    </span>
+                  </button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="cc-so-domain-run-btn"
+                    data-tip={runBlocked ? runDisabledTip : `巡检功能域：${dom.domainTitle}`}
+                    loading={busyKey === `feature-domain:${dom.domainKey}`}
+                    loadingLabel="启动…"
+                    disabled={runBlocked}
+                    onClick={() => void onRunDomain(dom)}
+                  >
+                    巡检<span className="cc-sr-only">此功能域</span>
+                  </Button>
+                </div>
 
-              {isOpen && (
-                <div className="cc-so-tree-nodes">
-                  {dom.nodes.map((node) => {
-                    const healthMeta = formatNodeHealthMeta(node);
-                    const children = node.children ?? [];
-                    const specBatch = node.microSpecBatch ?? (node.microSpec ? [node.microSpec] : []);
-                    const hasChildren = children.length > 0;
-                    const slicesOpen = Boolean(expandedModules[node.nodeKey]);
-                    const batchOpen = Boolean(expandedSpecBatches[node.nodeKey]);
-                    const childByKey = new Map(children.map((c) => [c.nodeKey, c]));
+                {isOpen && (
+                  <div className="cc-so-tree-nodes">
+                    {dom.nodes.map((node) => {
+                      const healthMeta = formatNodeHealthMeta(node);
+                      const children = node.children ?? [];
+                      const specBatch = node.microSpecBatch ?? (node.microSpec ? [node.microSpec] : []);
+                      const hasChildren = children.length > 0;
+                      const slicesOpen = Boolean(expandedModules[node.nodeKey]);
+                      const batchOpen = Boolean(expandedSpecBatches[node.nodeKey]);
+                      const anyChildRunning = children.some((c) => c.healthStatus === 'running');
+                      const isNodeRunning = node.healthStatus === 'running' || anyChildRunning;
+                      const isNodeDetailOpen =
+                        Boolean(expandedNodes[node.nodeKey]) || batchOpen || slicesOpen;
+                      const childByKey = new Map(children.map((c) => [c.nodeKey, c]));
+                      const signalTone = isNodeRunning
+                        ? 'live'
+                        : node.healthStatus === 'consolidate_arch' || node.consecPatchCount >= 3
+                          ? 'alert'
+                          : node.healthStatus === 'needs_attention' ||
+                              node.openFindingsCount > 0 ||
+                              node.recentErrorSignals > 0
+                            ? 'ask'
+                            : node.healthStatus === 'healthy_cooldown' && node.inCooldown
+                              ? 'ok'
+                              : 'soft';
 
-                    return (
-                      <div
-                        key={node.nodeKey}
-                        data-testid={`feature-node-${node.nodeKey}`}
-                        className="cc-so-tree-node"
-                        data-running={node.healthStatus === 'running'}
-                      >
+                      return (
                         <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 6,
-                          }}
+                          key={node.nodeKey}
+                          data-testid={`feature-node-${node.nodeKey}`}
+                          className="cc-so-tree-node"
+                          data-running={isNodeRunning}
+                          data-expanded={isNodeDetailOpen}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
-                            <strong className="cc-so-tree-node-title">{node.title}</strong>
-                            <Badge tone={healthMeta.tone}>{healthMeta.label}</Badge>
-                            <Badge tone={node.defaultTrack === 'ui_review_card' ? 'purple' : 'default'}>
-                              {node.defaultTrack === 'ui_review_card' ? 'UI 预览卡' : '底层自动合入'}
-                            </Badge>
-                            {hasChildren && (
-                              <Badge tone="blue">
-                                子切片 {node.coveredLeaves ?? 0}/{node.totalLeaves ?? children.length}
-                              </Badge>
-                            )}
-                            {node.recentErrorSignals > 0 && (
-                              <Badge tone="amber">⚡ 报错信号 {node.recentErrorSignals}</Badge>
-                            )}
-                            {node.openFindingsCount > 0 &&
-                              (onJumpToFindings ? (
-                                <button
-                                  type="button"
-                                  className="cc-badge cc-badge-purple cc-so-node-jump-btn"
-                                  data-tip="点击筛选查看该节点在问题池中的待修条目"
-                                  onClick={() => onJumpToFindings(node.nodeKey)}
-                                >
-                                  📌 待修 {node.openFindingsCount} →
-                                </button>
-                              ) : (
-                                <Badge tone="purple">📌 待修 {node.openFindingsCount}</Badge>
-                              ))}
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                            {specBatch.length > 0 && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                aria-expanded={batchOpen}
-                                data-testid={`toggle-micro-spec-batch-${node.nodeKey}`}
-                                onClick={() =>
+                          <details
+                            className="cc-so-tree-node-details"
+                            open={isNodeDetailOpen}
+                          >
+                            <summary
+                              className="cc-so-tree-node-summary"
+                              onClick={(e) => {
+                                if ((e.target as HTMLElement).closest('button')) return;
+                                e.preventDefault();
+                                const nextOpen = !isNodeDetailOpen;
+                                setExpandedNodes((prev) => ({
+                                  ...prev,
+                                  [node.nodeKey]: nextOpen,
+                                }));
+                                if (!nextOpen) {
                                   setExpandedSpecBatches((prev) => ({
                                     ...prev,
-                                    [node.nodeKey]: !prev[node.nodeKey],
-                                  }))
-                                }
-                              >
-                                {batchOpen ? '收起微规格卡' : `整批微规格卡 (${specBatch.length} 张)`}
-                              </Button>
-                            )}
-                            {hasChildren && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                aria-expanded={slicesOpen}
-                                data-testid={`toggle-sub-slices-${node.nodeKey}`}
-                                onClick={() =>
+                                    [node.nodeKey]: false,
+                                  }));
                                   setExpandedModules((prev) => ({
                                     ...prev,
-                                    [node.nodeKey]: !prev[node.nodeKey],
-                                  }))
+                                    [node.nodeKey]: false,
+                                  }));
                                 }
-                              >
-                                {slicesOpen ? '收起 L3 切片' : `展开 L3 切片 (${children.length})`}
-                              </Button>
-                            )}
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              data-tip={runBlocked ? runDisabledTip : undefined}
-                              loading={busyKey === `feature-node:${node.nodeKey}`}
-                              loadingLabel="启动中…"
-                              disabled={runBlocked}
-                              onClick={() => void onRunNode(node)}
+                              }}
                             >
-                              {hasChildren ? '巡检此模块' : '扫描优化此功能'}
-                            </Button>
-                          </div>
-                        </div>
+                              <span
+                                className="cc-so-tree-node-dot"
+                                data-tone={signalTone}
+                                aria-hidden="true"
+                              />
+                              <strong className="cc-so-tree-node-title">{node.title}</strong>
+                              <span className="cc-so-tree-node-tail">
+                                {isNodeRunning ? (
+                                  <span className="cc-so-node-pill is-live">运行中</span>
+                                ) : node.openFindingsCount > 0 ? (
+                                  onJumpToFindings ? (
+                                    <button
+                                      type="button"
+                                      className="cc-badge cc-badge-purple cc-so-node-jump-btn"
+                                      data-tip="点击筛选查看该节点在问题池中的待修条目"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onJumpToFindings(node.nodeKey);
+                                      }}
+                                    >
+                                      待修 {node.openFindingsCount}
+                                    </button>
+                                  ) : (
+                                    <span className="cc-so-node-pill is-ask">
+                                      待修 {node.openFindingsCount}
+                                    </span>
+                                  )
+                                ) : (
+                                  <span className="cc-so-node-chevron" aria-hidden="true">
+                                    {isNodeDetailOpen ? '▾' : '▸'}
+                                  </span>
+                                )}
+                              </span>
+                            </summary>
 
-                        {node.description && (
-                          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
-                            {node.description}
-                          </div>
-                        )}
+                            <div className="cc-so-tree-node-body">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+                                <Badge tone={healthMeta.tone}>{healthMeta.label}</Badge>
+                                <Badge tone={node.defaultTrack === 'ui_review_card' ? 'purple' : 'default'}>
+                                  {node.defaultTrack === 'ui_review_card' ? 'UI 预览卡' : '底层自动合入'}
+                                </Badge>
+                                {hasChildren && (
+                                  <Badge tone="blue">
+                                    子切片 {node.coveredLeaves ?? 0}/{node.totalLeaves ?? children.length}
+                                  </Badge>
+                                )}
+                                {node.recentErrorSignals > 0 && (
+                                  <Badge tone="amber">⚡ 报错信号 {node.recentErrorSignals}</Badge>
+                                )}
+                              </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                          <code className="mono">{node.nodeKey}</code>
-                          <span>
-                            Web {node.webPaths.length} · Cloud {node.cloudPaths.length} · Host {node.hostPaths.length} · 单测 {node.testSuites.length}
-                          </span>
-                          <span>
-                            历史扫描 {node.scanCount} · 修复 {node.repairCount}
-                          </span>
-                        </div>
+                              {node.description && (
+                                <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+                                  {node.description}
+                                </div>
+                              )}
 
-                        {node.lastSummary && (
-                          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
-                            最近结论：{node.lastSummary}
-                          </div>
-                        )}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                                <code className="mono">{node.nodeKey}</code>
+                                <span>
+                                  Web {node.webPaths.length} · Cloud {node.cloudPaths.length} · Host {node.hostPaths.length} · 单测 {node.testSuites.length}
+                                </span>
+                                <span>
+                                  历史扫描 {node.scanCount} · 修复 {node.repairCount}
+                                </span>
+                              </div>
+
+                              {node.lastSummary && (
+                                <div className="cc-so-node-last-summary" title={undefined}>
+                                  最近结论：{node.lastSummary}
+                                </div>
+                              )}
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  data-tip={runBlocked ? runDisabledTip : undefined}
+                                  loading={busyKey === `feature-node:${node.nodeKey}`}
+                                  loadingLabel="启动中…"
+                                  disabled={runBlocked}
+                                  onClick={() => void onRunNode(node)}
+                                >
+                                  {hasChildren ? '巡检此模块' : '扫描优化此功能'}
+                                </Button>
+                                {specBatch.length > 0 && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    aria-expanded={batchOpen}
+                                    data-testid={`toggle-micro-spec-batch-${node.nodeKey}`}
+                                    onClick={() =>
+                                      setExpandedSpecBatches((prev) => ({
+                                        ...prev,
+                                        [node.nodeKey]: !prev[node.nodeKey],
+                                      }))
+                                    }
+                                  >
+                                    {batchOpen ? '收起微规格卡' : `整批微规格卡 (${specBatch.length} 张)`}
+                                  </Button>
+                                )}
+                                {hasChildren && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    aria-expanded={slicesOpen}
+                                    data-testid={`toggle-sub-slices-${node.nodeKey}`}
+                                    onClick={() =>
+                                      setExpandedModules((prev) => ({
+                                        ...prev,
+                                        [node.nodeKey]: !prev[node.nodeKey],
+                                      }))
+                                    }
+                                  >
+                                    {slicesOpen ? '收起 L3 切片' : `展开 L3 切片 (${children.length})`}
+                                  </Button>
+                                )}
+                              </div>
 
                         {batchOpen && specBatch.length > 0 && (
                           <div
@@ -1666,14 +1693,16 @@ export function FeatureTreePanel({
                             })}
                           </div>
                         )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })
+                            </div>
+                          </details>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
     </div>

@@ -793,7 +793,7 @@ function renderReportHtml(report) {
         <header>
           <strong>${escapeHtml(c.fixtureId)} / ${escapeHtml(c.stateTitle)}</strong>
           <span>${escapeHtml(c.viewport)} · ${escapeHtml(c.preset)}-${escapeHtml(c.theme)}</span>
-          <span class="pill ${(c.audit?.horizontalOverflowCount || 0) === 0 ? 'ok' : 'bad'}">溢出/碰撞 ${c.audit?.horizontalOverflowCount ?? 0}${c.audit?.siblingCollisionCount ? ` (跨列碰撞 ${c.audit.siblingCollisionCount})` : ''} · 热区&lt;44: ${c.audit?.smallTouchTargetsCount ?? 0} · 对比度违规: ${c.audit?.contrastViolationsCount ?? 0} · 边框层深: ${c.audit?.maxBorderNestingDepth ?? 0}</span>
+          <span class="pill ${(c.audit?.horizontalOverflowCount || 0) === 0 && (c.audit?.verticalImbalanceCount || 0) === 0 ? 'ok' : 'bad'}">溢出/碰撞 ${c.audit?.horizontalOverflowCount ?? 0}${c.audit?.siblingCollisionCount ? ` (跨列碰撞 ${c.audit.siblingCollisionCount})` : ''} · 纵向失衡 ${c.audit?.verticalImbalanceCount ?? 0} · 热区&lt;44: ${c.audit?.smallTouchTargetsCount ?? 0} · 对比度违规: ${c.audit?.contrastViolationsCount ?? 0} · 边框层深: ${c.audit?.maxBorderNestingDepth ?? 0}</span>
         </header>
         <img src="${escapeHtml(c.image)}" loading="lazy" />
       </section>`,

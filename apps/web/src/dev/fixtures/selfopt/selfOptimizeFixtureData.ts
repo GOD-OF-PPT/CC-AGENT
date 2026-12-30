@@ -555,10 +555,94 @@ export const statusSeed: CcAgentSelfOptimizationStatus = {
 };
 
 // High-entropy production-replica stress data (reproduces narrow-rail overflow, machine error titles & 8/8 shard clutter)
+const stressDomainsSeed = [
+  ['1. 工作台与高频对话交互', 'workspace', 11, 11, 1, 5, [
+    ['workspace.sidebar-navigation', 'V6 三层侧栏、项目树与移动端 5 槽导航', 'running' as const, 0],
+    ['workspace.composer-queue', '输入框草稿零丢失、Stash 暂存、触发器与排队托盘', 'needs_attention' as const, 2],
+    ['workspace.timeline-cards', '流式对话时间线、有界分页、审批卡与问答交互卡', 'needs_attention' as const, 1],
+    ['workspace.diff-handoff', '变更 Diff 审阅、右侧检查器预览与 Portable Handoff 交接', 'healthy_cooldown' as const, 0],
+  ]],
+  ['2. 多订阅执行器、模型目录与配额切换', 'executors', 6, 8, 0, 1, [
+    ['exec.channels', '模型渠道池、实时探测与多账号轮转切换', 'needs_attention' as const, 3],
+    ['exec.quotas', '跨引擎配额隔离与看门狗无损恢复', 'unscanned' as const, 0],
+    ['exec.catalog', '动态模型目录同步与推理强度钳制', 'healthy_cooldown' as const, 0],
+  ]],
+  ['3. 多角色编排、目标模式与 Git Worktree 沙箱', 'orchestration', 5, 9, 0, 2, [
+    ['orch.goal-mode', '长周期 Goal 模式、验收里程碑与督导闭环', 'needs_attention' as const, 2],
+    ['orch.worktree', 'Worktree 远端基线五态无损对齐与 Junction 安全解绑', 'needs_attention' as const, 4],
+    ['orch.workflows', '可视化工作流编排与断点恢复', 'unscanned' as const, 0],
+  ]],
+  ['4. 宿主机连接、终端文件与安全边界', 'host-sec', 4, 8, 0, 1, [
+    ['host.wss-hub', 'HostHub 单调确认序列、断线重连与离线只读', 'needs_attention' as const, 1],
+    ['host.policy-guard', '四级权限矩阵、敏感路径拦截与防关机护栏', 'healthy_cooldown' as const, 0],
+    ['host.pty-files', 'Web 终端 PTY 流控与工作树文件树探索', 'unscanned' as const, 0],
+  ]],
+  ['5. 定时自动化、Token 账本与双视口 PWA 体验', 'automations', 2, 6, 0, 0, [
+    ['auto.cron', '云端定时调度、离线排队与执行历史回执', 'unscanned' as const, 0],
+    ['auto.ledger', 'BIGINT Token 账本、订阅额度与趋势统计', 'unscanned' as const, 0],
+    ['auto.pwa', '双视口零溢出、六主题对比度与离线缓存', 'needs_attention' as const, 2],
+  ]],
+  ['6. 自进化记忆底座与功能树多角色自优化', 'evolution', 2, 6, 0, 2, [
+    ['evo.foundation', '双层 /learn 记忆提炼、修订回滚与底座护栏', 'needs_attention' as const, 1],
+    ['evo.six-role', '6 角色隔离沙箱流水线、大合并分片与四重门禁', 'needs_attention' as const, 3],
+    ['evo.feature-tree', '三级功能树同步、微规格卡与冷区权重轮巡', 'unscanned' as const, 0],
+  ]],
+] as const;
+
 export const stressFeatureTree: ProjectFeatureTreeView = {
   ...featureTree,
+  domains: stressDomainsSeed.map(([domainTitle, domainKey, coveredNodes, totalNodes, runningNodes, recentErrorSignals, mods], idx) =>
+    makeFeatureDomain({
+      domainKey,
+      domainTitle,
+      domainOrder: idx + 1,
+      coveredNodes,
+      totalNodes,
+      runningNodes,
+      recentErrorSignals,
+      totalMicroSpecs: totalNodes,
+      verifiedMicroSpecs: Math.min(coveredNodes, totalNodes - 1),
+      openFindingsCount: mods.reduce((acc, m) => acc + m[3], 0),
+      nodes: mods.map(([nodeKey, title, healthStatus, openFindingsCount], nIdx) => {
+        const children = Array.from({ length: 3 }, (_, cIdx) => {
+          const sliceKey = `${nodeKey}.s${cIdx + 1}`;
+          const ms = makeMicroSpec(`S-${idx + 1}.${nIdx + 1}.${cIdx + 1}`, sliceKey, `${title} · 子切片 ${cIdx + 1}`);
+          return makeFeatureNode({
+            domainKey,
+            domainTitle,
+            nodeKey: sliceKey,
+            parentNodeKey: nodeKey,
+            depth: 3,
+            title: `子切片 ${cIdx + 1} · 七态与边界收口`,
+            healthStatus: healthStatus === 'running' && cIdx === 0 ? 'running' : 'unscanned',
+            microSpec: ms,
+          });
+        });
+        return makeFeatureNode({
+          domainKey,
+          domainTitle,
+          nodeKey,
+          nodeOrder: nIdx + 1,
+          title,
+          healthStatus,
+          inCooldown: healthStatus === 'healthy_cooldown',
+          openFindingsCount,
+          recentErrorSignals: healthStatus === 'running' ? 1 : 0,
+          coveredLeaves: healthStatus === 'running' ? 3 : 1,
+          totalLeaves: 3,
+          description: '覆盖桌面与移动端双视口交互、键盘 Escape 焦点隔离、离线降级及可恢复错误回执。',
+          lastSummary:
+            '已完成首轮 6 角色隔离沙箱巡检与四重硬门禁校验，验证器覆盖 1280/1024/375/320 四视口及 6 套主题对比度，剩余低频边缘场景已归档至待优化问题池跟踪。',
+          children,
+          microSpecBatch: children.map((c) => c.microSpec!),
+        });
+      }),
+    }),
+  ),
   summary: {
     ...featureTree.summary,
+    totalDomains: 6,
+    totalModules: 19,
     totalNodes: 48,
     coveredNodes: 30,
     coveragePercent: 63,
@@ -566,9 +650,10 @@ export const stressFeatureTree: ProjectFeatureTreeView = {
     verifiedMicroSpecs: 19,
     unscannedNodes: 18,
     healthyCooldownNodes: 2,
-    needsAttentionNodes: 28,
-    consolidateArchNodes: 2,
-    recommendedNextNodeKey: 'host.gitops.worktree-baseline-align',
+    needsAttentionNodes: 27,
+    consolidateArchNodes: 0,
+    runningNodes: 1,
+    recommendedNextNodeKey: 'orch.worktree',
     recommendedNextNodeTitle: 'Worktree 远端基线五态无损对齐与 Windows NTFS Junction 安全解绑',
     recommendedReason: '真实报错/纠偏信号 2 条 · 待修问题 6 项 · 节点待优化',
   },

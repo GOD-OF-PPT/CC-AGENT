@@ -2192,4 +2192,145 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     const backlogHead = container.querySelector('.cc-so-backlog-head')!;
     expect(backlogHead.textContent).not.toContain('修复中 150');
   });
+
+  it('enforces Vertical Rail Discipline (H16-H17): keeps narrow-rail FeatureTree nodes collapsed as compact directory rows even when child L3 slices are running, expanding details only on click', async () => {
+    const { FeatureTreePanel } = await import('./FeatureTreePipelinePanels');
+    const runningTree = {
+      projectId: 'proj_cc',
+      summary: {
+        sourceKind: 'builtin' as const,
+        totalDomains: 1,
+        totalModules: 2,
+        totalNodes: 4,
+        coveredNodes: 2,
+        unscannedNodes: 2,
+        healthyCooldownNodes: 0,
+        needsAttentionNodes: 1,
+        consolidateArchNodes: 0,
+        runningNodes: 1,
+        totalMicroSpecs: 2,
+        verifiedMicroSpecs: 1,
+        coveragePercent: 50,
+        recommendedNextNodeKey: 'workspace.sidebar',
+        recommendedNextNodeTitle: 'V6 三层侧栏',
+        recommendedReason: '冷区优先',
+      },
+      domains: [
+        {
+          domainKey: 'workspace',
+          domainTitle: '1. 工作台与高频对话交互',
+          domainOrder: 1,
+          totalNodes: 4,
+          coveredNodes: 2,
+          healthyCooldownNodes: 0,
+          needsAttentionNodes: 1,
+          consolidateArchNodes: 0,
+          runningNodes: 1,
+          openFindingsCount: 2,
+          recentErrorSignals: 1,
+          nodes: [
+            {
+              id: 'fn_1',
+              projectId: 'proj_cc',
+              nodeKey: 'workspace.sidebar',
+              domainKey: 'workspace',
+              domainTitle: '1. 工作台与高频对话交互',
+              domainOrder: 1,
+              nodeOrder: 1,
+              title: 'V6 三层侧栏、项目树与移动端 5 槽导航',
+              description: '长描述文本在默认目录态应折叠收纳',
+              sourceKind: 'builtin' as const,
+              defaultTrack: 'ui_review_card' as const,
+              webPaths: ['apps/web/src/features/workbench/ThreadSidebar.tsx'],
+              cloudPaths: [],
+              hostPaths: [],
+              testSuites: [],
+              userScenarios: [],
+              healthStatus: 'running' as const,
+              healthScore: 90,
+              scanCount: 1,
+              repairCount: 0,
+              consecPatchCount: 0,
+              openFindingsCount: 0,
+              recentErrorSignals: 1,
+              cooldownUntil: null,
+              inCooldown: false,
+              lastScannedAt: null,
+              lastRunId: null,
+              lastSummary: '超长历史结论段落不应在默认目录态把左栏撑成数千像素长卷',
+              updatedAt: '2026-12-30T00:00:00Z',
+              children: [
+                {
+                  id: 'fn_1_1',
+                  projectId: 'proj_cc',
+                  nodeKey: 'workspace.sidebar.s1',
+                  parentNodeKey: 'workspace.sidebar',
+                  depth: 3 as const,
+                  domainKey: 'workspace',
+                  domainTitle: '1. 工作台与高频对话交互',
+                  domainOrder: 1,
+                  nodeOrder: 1,
+                  title: '子切片 S1',
+                  description: 'L3 描述',
+                  sourceKind: 'builtin' as const,
+                  defaultTrack: 'ui_review_card' as const,
+                  webPaths: [],
+                  cloudPaths: [],
+                  hostPaths: [],
+                  testSuites: [],
+                  userScenarios: [],
+                  healthStatus: 'running' as const,
+                  healthScore: 90,
+                  scanCount: 1,
+                  repairCount: 0,
+                  consecPatchCount: 0,
+                  openFindingsCount: 0,
+                  recentErrorSignals: 0,
+                  cooldownUntil: null,
+                  inCooldown: false,
+                  lastScannedAt: null,
+                  lastRunId: null,
+                  lastSummary: '',
+                  updatedAt: '2026-12-30T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <FeatureTreePanel
+          featureTree={runningTree}
+          busyKey={null}
+          hasActiveRun
+          onRunNextAuto={vi.fn().mockResolvedValue(undefined)}
+          onRunDomain={vi.fn().mockResolvedValue(undefined)}
+          onRunNode={vi.fn().mockResolvedValue(undefined)}
+          onSyncTree={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+    });
+
+    const nodeEl = container.querySelector('[data-testid="feature-node-workspace.sidebar"]')!;
+    expect(nodeEl.getAttribute('data-running')).toBe('true');
+    const detailsEl = nodeEl.querySelector<HTMLDetailsElement>('details.cc-so-tree-node-details')!;
+    // Must stay closed by default even while running, showing inline "运行中" pill on summary
+    expect(detailsEl.open).toBe(false);
+    expect(container.querySelector('[data-testid="feature-sub-slices-workspace.sidebar"]')).toBeNull();
+    expect(detailsEl.querySelector('summary')?.textContent).toContain('运行中');
+
+    // Clicking summary expands details on demand; clicking again collapses cleanly
+    const summaryEl = detailsEl.querySelector<HTMLElement>('summary.cc-so-tree-node-summary')!;
+    await act(async () => {
+      summaryEl.click();
+    });
+    expect(detailsEl.open).toBe(true);
+    await act(async () => {
+      summaryEl.click();
+    });
+    expect(detailsEl.open).toBe(false);
+  });
 });
