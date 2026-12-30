@@ -2,6 +2,7 @@
 .cc-ide-composer .cc-composer-pod {
   --entry-paper: color-mix(in srgb, var(--raised) 84%, var(--composer-bg));
   --entry-quiet: color-mix(in srgb, var(--ink) 12%, var(--dim));
+  --entry-control: color-mix(in srgb, var(--ink) 4%, var(--entry-paper));
   --entry-line: color-mix(in srgb, var(--ink) 10%, transparent);
   --entry-edge: color-mix(in srgb, var(--accent) 34%, var(--line));
   --control-height: 32px;
@@ -76,15 +77,15 @@
   align-items: center;
   justify-content: flex-start;
   flex: 1 1 auto;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   max-width: 230px;
   height: var(--control-height);
-  padding-inline: 7px;
+  padding-inline: 8px;
   border-radius: 8px;
   font: 500 13px/18px var(--font-sans);
   letter-spacing: normal;
-  background-color: transparent;
+  background-color: var(--entry-control);
   color: var(--ink);
 }
 .cc-composer-bar .v3-model-picker-trigger .v3-model-trigger-text {
@@ -96,13 +97,13 @@
   letter-spacing: inherit;
   white-space: nowrap;
 }
-.cc-composer-bar .v3-model-picker-trigger :is(.v3-model-trigger-caret, .v5-harness-badge, .v5-signal-bars) {
+.cc-composer-bar .v3-model-picker-trigger :is(.v3-model-trigger-caret, .v3-model-trigger-mark, .v5-signal-bars) {
   flex: none;
 }
+.cc-composer-bar .v3-model-trigger-mark { display: inline-flex; align-items: center; }
 .cc-composer-bar .v3-model-picker-trigger .v3-model-trigger-caret { color: var(--dim); }
 .cc-composer-bar .v3-model-picker-trigger .v5-signal-bars { color: var(--accent); }
-.cc-composer-bar .v3-model-picker-trigger:is([aria-expanded='true'], .is-multi),
-.cc-composer-bar .v3-model-picker-trigger.v3-select-pending {
+.cc-composer-pod .cc-composer-bar .v3-model-picker-trigger:is([aria-expanded='true'], .is-multi, .v3-select-pending) {
   background-color: var(--accent-soft);
   color: color-mix(in srgb, var(--accent) 72%, var(--ink));
 }
@@ -115,7 +116,8 @@
   font: 500 13px/18px var(--font-sans);
 }
 .cc-composer-pod .cc-composer-bar .cc-local-perm-trigger:not(.active) { background: transparent; }
-.cc-composer-bar .cc-local-perm-trigger-label { font: inherit; font-weight: 500; }
+.cc-composer-bar .cc-local-perm-trigger-label { font: inherit; font-weight: 520; }
+.cc-composer-bar .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) .cc-local-perm-trigger-label { font-weight: 640; }
 .cc-composer-bar .cc-local-perm-trigger-chev { color: currentColor; }
 .cc-composer-pod .cc-composer-bar .cc-mini-btn:is(.active, .is-recording) { font-weight: 560; }
 
@@ -200,6 +202,19 @@
   padding-inline: 10px;
 }
 
+.cc-composer-pod .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta {
+  box-shadow: none;
+  font-weight: 650;
+}
+.cc-composer-pod .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta.soft:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 8%, var(--entry-paper));
+  color: color-mix(in srgb, var(--accent) 68%, var(--ink));
+  border-color: transparent;
+}
+.cc-ide-composer:has(.cc-composer-hint-strip) .is-running-draft-bar .v5-composer-labeled-cta .v3-kbd {
+  display: none;
+}
+
 @media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
   .cc-ide-composer .cc-composer-pod {
     --control-height: 44px;
@@ -250,7 +265,7 @@
   .cc-composer-input.compact { font-size: 16px; }
 }
 @media (max-width: 359px) {
-  .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger :is(.v5-harness-badge, .v3-model-trigger-caret) { display: none; }
+  .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger :is(.v3-model-trigger-mark, .v3-model-trigger-caret) { display: none; }
 }
 
 /* Reserve the narrowest width for the model name and permission label. */
@@ -268,7 +283,7 @@
   font-size: 12px;
   letter-spacing: -.02em;
 }
-.cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger :is(.v5-harness-badge, .v3-model-trigger-caret, .v5-signal-bars) {
+.cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger :is(.v3-model-trigger-mark, .v3-model-trigger-caret, .v5-signal-bars) {
   display: none;
 }
 
@@ -301,8 +316,8 @@
 }
 .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-right > .v5-composer-labeled-cta { font-size: 14px; }
 .cc-composer-bar.is-running-draft-bar.is-touch .cc-composer-right .cc-run-label {
-  color: var(--entry-quiet);
-  font: 500 12px/20px var(--font-sans);
+  color: color-mix(in srgb, var(--accent) 65%, var(--ink));
+  font: 650 12px/20px var(--font-sans);
   padding-inline: 5px;
   margin-inline-end: auto;
 }
@@ -310,7 +325,6 @@
 .cc-composer-bar .cc-local-perm-trigger > svg:first-child { width: 16px; height: 16px; }
 .cc-composer-bar.is-touch .cc-local-perm-trigger > svg:first-child { width: 14px; }
 .cc-composer-bar .cc-composer-tools-group .cc-mini-btn > svg { width: 16px; height: 16px; }
-.cc-composer-bar :where(.v3-model-picker-trigger, .cc-mini-btn) .v5-harness-badge { border-radius: 5px; }
 .cc-composer-bar .v3-model-picker-trigger:is(.is-multi, .v3-select-pending) { font-weight: 600; }
 .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger { border: 0; }
 .cc-composer-pod .cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger {
@@ -368,6 +382,32 @@
   .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-right .v5-composer-icon-cta.round {
     border-radius: 50%;
   }
+}
+
+.cc-ide-composer.cc-nt-composer {
+  background: none;
+}
+.cc-nt-composer .cc-nt-prompt-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cc-nt-composer .cc-composer-hint-strip {
+  display: flex;
+  justify-content: space-between;
+}
+.cc-nt-composer .cc-composer-bar .cc-composer-exec-group {
+  flex: 1 1 auto;
+}
+.cc-nt-composer .cc-composer-bar.is-touch .cc-composer-left {
+  flex: 1 1 auto;
+}
+.v3-model-sheet-backdrop.is-child-sheet.is-anchored-picker {
+  z-index: 129;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* Scope the tabbed menu to the picker. Other popovers share the legacy row and search classes. */

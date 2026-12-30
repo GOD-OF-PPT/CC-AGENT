@@ -2,7 +2,7 @@ import type { HarnessKind } from '@cc-agent/protocol';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SearchIcon, SignalBarsIcon, SlidersIcon, SwapIcon } from '../../../components/ui/icons';
-import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
+import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge, HarnessGlyph } from '../../../components/ui/IconFirst';
 import type {
   HostItem,
   ModelChannelItem,
@@ -51,6 +51,7 @@ const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity',
 const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid' | 'dsh'> = ['codex', 'claude', 'droid', 'dsh'];
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const EMPTY_QUOTAS: QuotaStateItem[] = [];
+const EMPTY_PARALLEL_CHOICES: ParallelModelChoice[] = [];
 
 const HARNESS_SHORT: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -92,9 +93,10 @@ export interface ModelPickerProps {
   anchorEl?: HTMLElement | null;
   recoveryBannerText?: string | null;
   disableMultiSelect?: boolean;
+  withinModal?: boolean;
   pendingCrossHarness: boolean;
-  parallelChoices: ParallelModelChoice[];
-  onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
+  parallelChoices?: ParallelModelChoice[];
+  onChangeParallelChoices?: (next: ParallelModelChoice[]) => void;
   onSelectModel: (
     harness: HarnessKind,
     model: string,
@@ -123,8 +125,9 @@ export function ModelPicker({
   anchorEl = null,
   recoveryBannerText = null,
   disableMultiSelect = false,
+  withinModal = false,
   pendingCrossHarness,
-  parallelChoices,
+  parallelChoices = EMPTY_PARALLEL_CHOICES,
   onChangeParallelChoices,
   onSelectModel,
   onChangeEffort,
@@ -176,9 +179,9 @@ export function ModelPicker({
   // Keep hardware Tab inside the sheet without opening the soft keyboard.
   // Escape and focus restoration also serve recovery pickers with a separate anchor.
   useModalFocus({
-    open: open && isMobileSheet,
+    open: open && (isMobileSheet || withinModal),
     containerRef: popoverRef,
-    initialFocusSelector: '.v3-model-sheet-close',
+    initialFocusSelector: isMobileSheet ? '.v3-model-sheet-close' : '.v3-model-search-input',
     handleEscape: false,
     restoreFocus: false,
   });
@@ -318,6 +321,7 @@ export function ModelPicker({
       if (
         wrapRef.current?.contains(target) ||
         popoverRef.current?.contains(target) ||
+        backdropRef.current?.contains(target) ||
         anchorEl?.contains(target)
       ) {
         return;
@@ -557,7 +561,7 @@ export function ModelPicker({
     const effort = resolveEffortFor(modelId);
 
     // Shift+Click multi-select in `new` mode
-    if (composerMode === 'new' && shiftKey && !disableMultiSelect) {
+    if (composerMode === 'new' && shiftKey && !disableMultiSelect && onChangeParallelChoices) {
       const baseList: ParallelModelChoice[] =
         parallelChoices.length > 0
           ? parallelChoices
@@ -607,7 +611,7 @@ export function ModelPicker({
 
     // Standard single selection
     if (parallelChoices.length > 0) {
-      onChangeParallelChoices([]);
+      onChangeParallelChoices?.([]);
     }
     emitSelect(browsedHarness, modelId, effort, browsedChannelId);
     closePicker(true);
@@ -737,7 +741,7 @@ export function ModelPicker({
       ref={popoverRef}
       className={`v3-model-popover ${isMobileSheet ? 'is-mobile-sheet' : ''}${desktopPos ? ' is-fixed-clamped' : ''}`}
       role="dialog"
-      aria-modal={isMobileSheet || undefined}
+      aria-modal={isMobileSheet || withinModal || undefined}
       aria-label="执行器与模型选择器"
       data-layout="tabs"
       onKeyDown={handlePopoverKeyDown}
@@ -1178,7 +1182,7 @@ export function ModelPicker({
                 })}
               </div>
             ) : activeHost?.clis?.find((cli) => cli.kind === browsedHarness)?.installed === false ? (
-              <div className="v3-model-quota-strip muted">
+              <div className="v3-model-quota-strip muted" role="status">
                 {HARNESS_SHORT[browsedHarness]} 未安装 · {activeHost.name}
               </div>
             ) : (
@@ -1331,47 +1335,49 @@ export function ModelPicker({
             </div>
           )}
 
-          <div className="v3-model-footer">
-            <span className="v3-model-footer-hint">
-              {composerMode !== 'new' && <SwapIcon size={15} />}
-              {composerMode === 'new'
-                ? isMobileSheet
-                  ? touchMultiMode
-                    ? '多选模式：点击模型可勾选并行创建'
-                    : '点击右侧「多选」可并行创建多模型会话'
-                  : 'Shift+点击可多选并行创建独立 Worktree 会话'
-                : effectiveHarness === 'droid' &&
-                    browsedHarness === 'droid' &&
-                    (!browsedChannel || browsedIsFactorySub) &&
-                    (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
-                  ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
-                  : '跨引擎切换时将自动交接上下文'}
-            </span>
-            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-              {composerMode === 'new' && isMobileSheet && (
-                <button
-                  type="button"
-                  className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
-                  aria-pressed={touchMultiMode}
-                  onClick={() => setTouchMultiMode((v) => !v)}
-                >
-                  {touchMultiMode ? '完成多选' : '多选'}
-                </button>
-              )}
-              {isMulti && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => {
-                    onChangeParallelChoices([]);
-                    setTouchMultiMode(false);
-                  }}
-                >
-                  清空多选
-                </button>
-              )}
+          {(composerMode !== 'new' || !disableMultiSelect || isMulti) && (
+            <div className="v3-model-footer">
+              <span className="v3-model-footer-hint">
+                {composerMode !== 'new' && <SwapIcon size={15} />}
+                {composerMode === 'new'
+                  ? isMobileSheet
+                    ? touchMultiMode
+                      ? '多选模式：点击模型可勾选并行创建'
+                      : '点击右侧「多选」可并行创建多模型会话'
+                    : 'Shift+点击可多选并行创建独立 Worktree 会话'
+                  : effectiveHarness === 'droid' &&
+                      browsedHarness === 'droid' &&
+                      (!browsedChannel || browsedIsFactorySub) &&
+                      (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
+                    ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
+                    : '跨引擎切换时将自动交接上下文'}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {composerMode === 'new' && isMobileSheet && !disableMultiSelect && onChangeParallelChoices && (
+                  <button
+                    type="button"
+                    className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
+                    aria-pressed={touchMultiMode}
+                    onClick={() => setTouchMultiMode((v) => !v)}
+                  >
+                    {touchMultiMode ? '完成多选' : '多选'}
+                  </button>
+                )}
+                {isMulti && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      onChangeParallelChoices?.([]);
+                      setTouchMultiMode(false);
+                    }}
+                  >
+                    清空多选
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>
@@ -1392,10 +1398,12 @@ export function ModelPicker({
             ? `已多选 ${parallelChoices.length} 个模型`
             : `${activeChannel ? `${activeChannel.name} (${HARNESS_SHORT[effectiveHarness]})` : HARNESS_SHORT[effectiveHarness]} · ${effectiveModel} · 推理 ${effectiveEffort}`
         }
-        data-kbd="⌘⇧M"
+        data-kbd={withinModal ? undefined : '⌘⇧M'}
         onClick={() => onOpenChange(!open)}
       >
-        <V5HarnessBadge harness={effectiveHarness} size="xs" />
+        <span className="v3-model-trigger-mark" aria-hidden="true">
+          <HarnessGlyph harness={effectiveHarness} size={17} />
+        </span>
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         {effectiveEffort && !isMulti && (
           <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
@@ -1406,12 +1414,12 @@ export function ModelPicker({
       </button>
 
       {open &&
-        (isMobileSheet && typeof document !== 'undefined'
+        ((isMobileSheet || withinModal) && typeof document !== 'undefined'
           ? createPortal(
               <>
                 <div
                   ref={backdropRef}
-                  className="v3-model-sheet-backdrop is-child-sheet"
+                  className={`v3-model-sheet-backdrop is-child-sheet${isMobileSheet ? '' : ' is-anchored-picker'}`}
                   aria-hidden="true"
                   onClick={() => closePicker(true)}
                 />

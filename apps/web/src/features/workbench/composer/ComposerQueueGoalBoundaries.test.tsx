@@ -908,6 +908,22 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
       expect(bar().classList.contains('is-editing-queue-bar')).toBe(false);
       expect(bar().classList.contains('is-dictating-bar')).toBe(false);
 
+      const quickCommands = bar().querySelector<HTMLButtonElement>(
+        'button[aria-label="打开内置功能与技能面板"]',
+      )!;
+      expect(quickCommands).not.toBeNull();
+      await act(async () => quickCommands.click());
+      expect(document.querySelector('.cc-quick-picker-sheet')).not.toBeNull();
+      expect(container.querySelector('textarea.cc-composer-input')?.getAttribute('placeholder'))
+        .toBe('AI 运行中：输入后续指令…');
+      expect(container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')?.value)
+        .toBe('运行中的移动端草稿');
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>(
+          '.cc-quick-picker-sheet button[aria-label="关闭技能与命令面板"]',
+        )!.click();
+      });
+
       // 2. Expand mobile collapsed QueueTray and edit item -> .is-editing-queue-bar
       await act(async () => {
         container.querySelector<HTMLButtonElement>('.v3-queue-collapse-summary')!.click();

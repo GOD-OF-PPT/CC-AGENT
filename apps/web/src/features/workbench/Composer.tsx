@@ -38,11 +38,12 @@ import {
   GitBranchIcon,
   MicIcon,
   PaperclipIcon,
-  PlanChecksIcon,
   MoreHorizontalIcon,
+  PlanChecksIcon,
   QueueAddIcon,
   RefreshIcon,
   SignalBarsIcon,
+  SlidersIcon,
   SlashBoxIcon,
   StopSquareIcon,
   TargetIcon,
@@ -3273,17 +3274,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
   const showShortcutStrip = !isMobileTouch && !isNarrowBar;
-  const useToolsForModes =
-    isMobileTouch || isNarrowBar || showRunningActions ||
-    (composerMode === 'new' && Boolean(activeProjectId) && barWidth < 712);
-  const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
+  const useToolsForModes = isMobileTouch || isNarrowBar || showRunningActions;
+  const showDirectoryControls = composerMode === 'new' && Boolean(activeProjectId);
+  const moveCtxRingToOverflow = showRunningActions || (isNarrowBar && isRunning) || barWidth < 360;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' &&
     Boolean(activeProjectId) &&
     (draftMode === 'worktree' || isMultiParallel) &&
     Boolean(onChangeDraftBaseBranch);
-  const harnessLabel = HARNESS_DISPLAY[effectiveHarness] ?? effectiveHarness;
 
   const attachControl = (
     <>
@@ -3308,9 +3307,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     </>
   );
 
-  const secondaryControls = (
+  const directoryControls = (
     <>
-      {composerMode === 'new' && Boolean(activeProjectId) && (
+      {showDirectoryControls && (
         <StudioSelect
           variant="inline"
           value={isMultiParallel ? 'worktree' : draftMode}
@@ -3333,6 +3332,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
 
+    </>
+  );
+
+  const secondaryControls = (
+    <>
       {onTogglePlanMode && (
         <button
           type="button"
@@ -4689,18 +4693,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             return `已切至 ${HARNESS_DISPLAY[activeTask.harness] ?? activeTask.harness}（携带当前 Worktree + Handoff），输入新任务回车继续…`;
           }
           if (isRunning && !pendingCrossHarness) {
-            const modEnter = formatShortcutForOs('⌘⏎');
-            return runningEnterMode === 'steer'
-              ? `AI 运行中：输入后续指令（⏎ 立即${steerVerb} · ${modEnter} 加入排队）…`
-              : `AI 运行中：输入后续指令（⏎ 加入排队 · ${modEnter} 立即${steerVerb}）…`;
+            return 'AI 运行中：输入后续指令…';
           }
-          if (composerMode === 'new') {
-            return `描述任务目标，向 ${harnessLabel} 发起会话…`;
-          }
-          if (composerMode === 'external') {
-            return `继续 ${harnessLabel} 历史会话…（支持 @ 引用与 / 命令）`;
-          }
-          return `向 ${harnessLabel} 发送指令…（支持 @ 引用与 / 命令）`;
+          return '描述你想做的事…';
         })()}
       />
 
@@ -4797,14 +4792,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               );
             })()}
 
-            {!useToolsForModes && <span className="cc-composer-sep" aria-hidden="true" />}
+            {(!useToolsForModes || showRunningActions) && (
+              <span className="cc-composer-sep" aria-hidden="true" />
+            )}
             {!useToolsForModes && secondaryControls}
           </div>
 
           <div className="cc-composer-tools-group">
             {isMobileTouch && attachControl}
 
-            {isMobileTouch && !(isRunning && Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0)) && (
+            {isMobileTouch && (
               <button
                 ref={quickSlashTriggerRef}
                 type="button"
@@ -4892,10 +4889,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   role="dialog"
                   aria-label="更多发送选项"
                 >
-                  {useToolsForModes && (
+                  {(useToolsForModes || showDirectoryControls) && (
                     <div className="cc-tools-menu-section">
                       <div className="cc-tools-menu-label">执行参数</div>
-                      <div className="v3-overflow-grid">{secondaryControls}</div>
+                      <div className="v3-overflow-grid">
+                        {directoryControls}
+                        {useToolsForModes && secondaryControls}
+                      </div>
                       {moveCtxRingToOverflow && composerMode === 'task' && contextUsage && (
                         <div style={{ marginTop: 6 }}>
                           <ContextUsageRing
@@ -5164,7 +5164,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         {queueSubmitting ? (
                           <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
                         ) : (
-                          <QueueAddIcon size={14} />
+                          <ArchiveIcon size={14} />
                         )}
                         {showLabeledPills && (
                           <>
@@ -5197,7 +5197,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         {steerSubmitting ? (
                           <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
                         ) : supportsNativeSteer ? (
-                          <ZapIcon size={13} />
+                          <SlidersIcon size={14} />
                         ) : (
                           <StopSquareIcon size={11} />
                         )}
@@ -5431,9 +5431,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ? `⏎ 保存修改 · ${formatShortcutForOs('⌘⏎')} 保存并${steerVerb} · Esc 取消`
                 : '⏎ 保存修改 · Esc 取消'
               : isRunning && !pendingCrossHarness
-                ? runningEnterMode === 'steer'
-                  ? `⏎ ${steerVerb} · ${formatShortcutForOs('⌘⏎')} 排队${userQueueItems.length > 0 ? ` · ${formatShortcutForOs('⌘⇧⏎')} 发队首` : ''}`
-                  : `⏎ 排队 · ${formatShortcutForOs('⌘⏎')} ${steerVerb}${userQueueItems.length > 0 ? ` · ${formatShortcutForOs('⌘⇧⏎')} 发队首` : ''}`
+                ? (
+                  <>
+                    <kbd>↵</kbd> {runningEnterMode === 'steer' ? steerVerb : '排队'}
+                    {' · '}
+                    <kbd>{formatShortcutForOs('⌘⏎')}</kbd> {runningEnterMode === 'steer' ? '排队' : steerVerb}
+                    {' · '}
+                    <kbd>⇧ ↵</kbd> 换行
+                    {userQueueItems.length > 0 && <> · <kbd>{formatShortcutForOs('⌘⇧⏎')}</kbd> 发队首</>}
+                  </>
+                )
                 : composerMode === 'new'
                   ? `⏎ 启动 · ${formatShortcutForOs('⌘⏎')} 后台并发`
                   : (
