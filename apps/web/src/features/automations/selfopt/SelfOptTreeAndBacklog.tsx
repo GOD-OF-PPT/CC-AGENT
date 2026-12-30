@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { AlertCircleIcon, ChevronDownIcon, FilterFunnelIcon, MoreHorizontalIcon, SearchIcon, WorkflowIcon } from '../../../components/ui/icons';
 import { Badge, Button } from '../../../components/ui/primitives';
-import { useConfirmArm } from '../../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
   BacklogDrainMode,
   CcAgentSelfOptimizationStatus,
@@ -10,10 +11,11 @@ import type {
   ProjectOptimizationFindingItem,
   ProjectOptimizationRunItem,
 } from '../../../lib/api';
+import { hasVisibleChildPopover } from '../../../lib/useModalFocus';
 import { FeatureTreePanel } from '../FeatureTreePipelinePanels';
+import { SelfOptFindingSheet } from './SelfOptFindingSheet';
 import {
   formatFindingSeverityMeta,
-  formatFindingSurfaceMeta,
   type SelfOptBusyScopes,
 } from './types';
 
@@ -61,6 +63,13 @@ export interface SelfOptTreeAndBacklogProps {
 }
 
 const MAX_SANDBOX_BATCH_FINDINGS = 50;
+const SURFACE_LABELS = {
+  ui_ux: '界面与交互',
+  cloud: '云端',
+  host: '宿主机',
+  boundary: '六维边界',
+  tests: '测试缺口',
+} satisfies Record<OptimizationFindingSurface, string>;
 
 export function SelfOptTreeAndBacklog({
   selfOptStatus,
@@ -93,6 +102,18 @@ export function SelfOptTreeAndBacklog({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [disclosureFocus, setDisclosureFocus] = useState<string | null>(null);
+  const [detailFindingId, setDetailFindingId] = useState<string | null>(null);
+  const filterId = useId();
+  const treeId = useId();
+  const searchRef = useRef<HTMLInputElement>(null);
+  const filterButtonRef = useRef<HTMLButtonElement>(null);
+  const treeButtonRef = useRef<HTMLButtonElement>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
+  const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const holdRef = useRef<{ timer: number; x: number; y: number } | null>(null);
   const backlogRef = useRef<HTMLDivElement | null>(null);
   const dedupeInFlightRef = useRef(false);
   const batchDismissConfirm = useConfirmArm(3500);
@@ -118,8 +139,16 @@ export function SelfOptTreeAndBacklog({
     setSeverityFilter('all');
     setSearchQuery('');
     setSearchFocused(false);
+    setFiltersOpen(false);
+    setTreeOpen(false);
+    setDetailFindingId(null);
     batchDismissConfirm.disarm();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProjectId]);
+
+  useEffect(() => () => {
+    if (holdRef.current) window.clearTimeout(holdRef.current.timer);
+    holdRef.current = null;
   }, [activeProjectId]);
 
   // Prune stale / non-selectable IDs whenever findings refresh
@@ -362,6 +391,54 @@ export function SelfOptTreeAndBacklog({
       ? sandboxBlockedTip
       : undefined;
 
+  const hasFilters = severityFilter !== 'all' || searchQuery.length > 0 || Boolean(nodeFilterKey) ||
+    findingSurfaceFilter !== 'all' || findingStatusFilter !== 'open';
+  const detailFinding = detailFindingId ? findingById.get(detailFindingId) : undefined;
+  const isDisclosureFocused = (filtersOpen && disclosureFocus === 'filters') || (treeOpen && disclosureFocus === 'tree');
+
+  function resetFilters() {
+    setSeverityFilter('all');
+    setSearchQuery('');
+    setNodeFilterKey(null);
+    onChangeFindingSurfaceFilter('all');
+    onChangeFindingStatusFilter('open');
+  }
+
+  function closeFindingDetails() {
+    setDetailFindingId(null);
+    window.requestAnimationFrame(() => {
+      const trigger = detailTriggerRef.current;
+      if (trigger?.isConnected) trigger.focus();
+      else searchRef.current?.focus();
+    });
+  }
+
+  function openFindingDetails(id: string, trigger: HTMLElement | null) {
+    detailTriggerRef.current = trigger;
+    setDetailFindingId(id);
+  }
+
+  function cancelHold(event?: PointerEvent) {
+    const hold = holdRef.current;
+    if (!hold || (event?.type === 'pointermove' && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) <= 10)) return;
+    window.clearTimeout(hold.timer);
+    holdRef.current = null;
+  }
+
+  function startHold(event: PointerEvent<HTMLDivElement>, id: string) {
+    if (event.pointerType !== 'touch' || !event.isPrimary || (event.target as HTMLElement).closest('button, input, label')) return;
+    cancelHold();
+    const trigger = event.currentTarget.querySelector<HTMLButtonElement>('.cc-so-finding-more');
+    holdRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      timer: window.setTimeout(() => {
+        holdRef.current = null;
+        openFindingDetails(id, trigger);
+      }, 480),
+    };
+  }
+
   const featureTreeBlock =
     selfOptStatus?.featureTree && selfOptStatus.featureTree.domains.length > 0 ? (
       <FeatureTreePanel
@@ -384,21 +461,55 @@ export function SelfOptTreeAndBacklog({
       />
     ) : null;
 
+  const priorityOptions = [
+    { key: 'high', label: '高优', count: openHighCount, dot: 'is-red' },
+    { key: 'medium', label: '中优', count: openMediumCount, dot: 'is-amber' },
+    { key: 'low', label: '低优', count: openLowCount, dot: 'is-muted' },
+    { key: 'poisoned', label: '卡住项', count: openPoisonedCount, dot: 'is-red' },
+  ] as const;
+  const priorityRail = openTotal > 0 && (
+    <div className="cc-so-triage-banner cc-so-priority-rail" data-testid="findings-triage-summary">
+      <div className="cc-so-triage-stats">
+        <h3>优先级</h3>
+        {priorityOptions.map(({ key, label, count, dot }) => (key !== 'poisoned' || count > 0) && (
+          <button
+            key={key}
+            type="button"
+            className={`cc-so-stat-chip${key === 'poisoned' ? ' is-warn' : ''}${severityFilter === key ? ' active' : ''}`}
+            aria-label={key === 'poisoned' ? `卡住项（≥3次失败） ${count}` : undefined}
+            aria-pressed={severityFilter === key}
+            onClick={() => {
+              onChangeFindingStatusFilter('open');
+              setSeverityFilter((prev) => prev === key ? 'all' : key);
+            }}
+          >
+            <span className={`cc-so-dot ${dot}`} aria-hidden="true" />
+            {label} <strong>{count}</strong>
+          </button>
+        ))}
+        {(findingsSummary?.openBySurface?.ui_ux ?? 0) > 0 && (
+          <span className="cc-so-priority-detail">界面与交互 {findingsSummary!.openBySurface.ui_ux}</span>
+        )}
+      </div>
+      <div className="cc-so-triage-guide cc-sr-only">
+        清池按单 Worktree 分轮执行 6 角色修复，每批最多 {MAX_SANDBOX_BATCH_FINDINGS} 项。可批量忽略、手动勾选送修或人工处理卡住项。
+        {findingsSummary && findingsSummary.total > optimizationFindings.length && (
+          <>（当前已加载 {optimizationFindings.length}/{findingsSummary.total} 条，按状态与高优排序）</>
+        )}
+      </div>
+    </div>
+  );
+
   const backlogBlock = (
     <div
       ref={backlogRef}
-      className="cc-so-panel"
+      className="cc-so-panel cc-so-backlog"
+      data-filters-open={filtersOpen}
       data-testid="optimization-findings-backlog"
     >
-      {/* Header Row */}
-      <div className="cc-so-flex-between">
+      <div className="cc-so-flex-between cc-so-backlog-head">
         <div className="cc-so-flex-wrap">
-          <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
-            待优化问题池（扫修分离 Backlog）
-          </span>
-          <Badge tone={openTotal > 0 ? 'purple' : 'default'}>
-            待修 {openTotal}
-          </Badge>
+          <h3>问题池</h3>
           {(findingsSummary?.inProgress ?? 0) > 0 && (
             <Badge tone="amber">修复中 {findingsSummary!.inProgress}</Badge>
           )}
@@ -406,8 +517,7 @@ export function SelfOptTreeAndBacklog({
             <Badge tone="green">已解决 {findingsSummary!.resolved}</Badge>
           )}
         </div>
-        <div className="cc-so-flex-wrap">
-          {optimizationFindings.length === 0 && (
+        {optimizationFindings.length === 0 && (
             <Button
               type="button"
               size="sm"
@@ -418,53 +528,185 @@ export function SelfOptTreeAndBacklog({
               disabled={sandboxBlocked}
               onClick={() => void onTriggerBroadDiscovery()}
             >
-              全仓深度扫描入池
+              全仓扫描入池
             </Button>
           )}
-          {onDedupeFindings && openTotal > 1 && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              data-testid="findings-dedupe-btn"
-              data-tip="全量扫描问题池（突破 200 条上限），自动合并重复待修项并清理近 30 天已解决或已忽略同类项"
-              loading={busyScopes.findingOp === 'dedupe'}
-              loadingLabel="去重压缩中…"
-              disabled={anyFindingBusy || !activeProjectId}
-              onClick={() => {
-                if (dedupeInFlightRef.current) return;
-                dedupeInFlightRef.current = true;
-                Promise.resolve(onDedupeFindings()).finally(() => {
-                  dedupeInFlightRef.current = false;
-                });
-              }}
-            >
-              去重压缩问题池
-            </Button>
-          )}
-          {openTotal > 0 && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              data-tip={nextAutoBatchTip}
-              loading={Boolean(busyScopes.sandboxRun && busyScopes.sandboxRun.startsWith('repair-finding:'))}
-              loadingLabel="沙箱启动中…"
-              disabled={sandboxBlocked || nextAutoBatch.length === 0}
-              onClick={() => {
-                const lead = nextAutoBatch[0];
-                if (!lead) return;
-                void onRepairFindings(
-                  nextAutoBatch.map((f) => f.id),
-                  lead.auditDimension,
-                );
-              }}
-            >
-              仅试跑下一批
-            </Button>
-          )}
-        </div>
       </div>
+
+      {(optimizationFindings.length > 0 || openTotal > 0) && (
+        <>
+          <div className="cc-so-backlog-toolbar">
+            <SearchIcon size={16} className="cc-so-search-glyph" aria-hidden="true" />
+            <input
+              ref={searchRef}
+              type="search"
+              className="cc-input cc-so-tree-search"
+              aria-label="搜索问题池条目"
+              data-escape-trap={searchFocused && Boolean(searchQuery) ? 'true' : undefined}
+              placeholder="搜索问题标题、原因或文件路径…"
+              value={searchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape' && searchQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearchQuery('');
+                }
+              }}
+            />
+            <div className="cc-so-filter-bar">
+              <button
+                type="button"
+                ref={filterButtonRef}
+                className="cc-btn cc-btn-sm cc-btn-ghost cc-so-filter-toggle"
+                aria-expanded={filtersOpen}
+                aria-controls={filterId}
+                data-so-disclosure="filters"
+                onClick={() => setFiltersOpen(!filtersOpen)}
+              >
+                <FilterFunnelIcon size={16} /> 筛选 <ChevronDownIcon size={14} />
+              </button>
+              {featureTreeBlock && (
+                <button
+                  type="button"
+                  ref={treeButtonRef}
+                  className="cc-btn cc-btn-sm cc-btn-ghost cc-so-tree-toggle"
+                  aria-expanded={treeOpen}
+                  aria-controls={treeId}
+                  data-so-disclosure="tree"
+                  onClick={() => {
+                    setTreeOpen(!treeOpen);
+                    if (!treeOpen) window.requestAnimationFrame(() => treeRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus());
+                  }}
+                >
+                  <WorkflowIcon size={16} /> 功能树
+                </button>
+              )}
+              <div className="cc-so-filter-count">
+                {hasFilters
+                  ? <Button size="sm" variant="ghost" onClick={resetFilters}>重置筛选</Button>
+                  : <span aria-live="polite">{openTotal} 条待修</span>}
+              </div>
+            </div>
+          </div>
+          <div id={filterId} className="cc-so-filter-panel" data-so-disclosure="filters" hidden={!filtersOpen}>
+            <div className="cc-so-flex-wrap">
+              {(
+                [
+                  { key: 'open', label: `待修复 (${findingsSummary?.open ?? 0})` },
+                  { key: 'in_progress', label: `修复中 (${findingsSummary?.inProgress ?? 0})` },
+                  { key: 'resolved', label: `已解决 (${findingsSummary?.resolved ?? 0})` },
+                  { key: 'dismissed', label: `已忽略 (${findingsSummary?.dismissed ?? 0})` },
+                  { key: 'all', label: `全部 (${findingsSummary?.total ?? optimizationFindings.length})` },
+                ] as const
+              ).map((st) => (
+                <Button
+                  key={st.key}
+                  type="button"
+                  size="sm"
+                  variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
+                  aria-pressed={findingStatusFilter === st.key}
+                  onClick={() => onChangeFindingStatusFilter(st.key)}
+                >
+                  {st.label}
+                </Button>
+              ))}
+              <span className="cc-so-filter-sep" aria-hidden="true" />
+              {(
+                [
+                  { key: 'all', label: '全维度' },
+                  { key: 'ui_ux', label: '界面与交互' },
+                  { key: 'cloud', label: '云端' },
+                  { key: 'host', label: '宿主机' },
+                  { key: 'boundary', label: '六维边界' },
+                  { key: 'tests', label: '测试缺口' },
+                ] as const
+              ).map((sf) => (
+                <Button
+                  key={sf.key}
+                  type="button"
+                  size="sm"
+                  variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
+                  aria-pressed={findingSurfaceFilter === sf.key}
+                  onClick={() => onChangeFindingSurfaceFilter(sf.key)}
+                >
+                  {sf.label}
+                </Button>
+              ))}
+            </div>
+            <div className="cc-so-flex-wrap" role="group" aria-label="优先级筛选">
+              {(
+                [
+                  { key: 'all', label: '全优先级' },
+                  { key: 'high', label: '高优' },
+                  { key: 'medium', label: '中优' },
+                  { key: 'low', label: '低优' },
+                  ...(openPoisonedCount > 0 ? [{ key: 'poisoned' as const, label: `卡住项 (${openPoisonedCount})` }] : []),
+                ] as const
+              ).map((sev) => (
+                <Button
+                  key={sev.key}
+                  type="button"
+                  size="sm"
+                  variant={severityFilter === sev.key ? 'primary' : 'ghost'}
+                  aria-pressed={severityFilter === sev.key}
+                  onClick={() => setSeverityFilter(sev.key)}
+                >
+                  {sev.label}
+                </Button>
+              ))}
+            </div>
+            <div className="cc-so-flex-wrap">
+              {onDedupeFindings && openTotal > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="findings-dedupe-btn"
+                  data-tip="全量扫描问题池（突破 200 条上限），自动合并重复待修项并清理近 30 天已解决或已忽略同类项"
+                  loading={busyScopes.findingOp === 'dedupe'}
+                  loadingLabel="去重压缩中…"
+                  disabled={anyFindingBusy || !activeProjectId}
+                  onClick={() => {
+                    if (dedupeInFlightRef.current) return;
+                    dedupeInFlightRef.current = true;
+                    Promise.resolve(onDedupeFindings()).finally(() => {
+                      dedupeInFlightRef.current = false;
+                    });
+                  }}
+                >
+                  去重压缩问题池
+                </Button>
+              )}
+              {openTotal > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-tip={nextAutoBatchTip}
+                  loading={Boolean(busyScopes.sandboxRun && busyScopes.sandboxRun.startsWith('repair-finding:'))}
+                  loadingLabel="沙箱启动中…"
+                  disabled={sandboxBlocked || nextAutoBatch.length === 0}
+                  onClick={() => {
+                    const lead = nextAutoBatch[0];
+                    if (!lead) return;
+                    void onRepairFindings(
+                      nextAutoBatch.map((f) => f.id),
+                      lead.auditDimension,
+                    );
+                  }}
+                >
+                  仅试跑下一批
+                </Button>
+              )}
+            </div>
+            {!featureTreeBlock && priorityRail}
+          </div>
+        </>
+      )}
 
       {/* Hero One-Click Butler Auto-Drain Delegation Panel (Serial 1-way / Parallel 2-3-way with Conflict Isolation) */}
       {onDelegateAllFindings && (drainActive || openTotal > 0 || drainState?.pausedReason === 'completed' || drainState?.pausedReason === 'circuit_breaker') && (
@@ -503,7 +745,7 @@ export function SelfOptTreeAndBacklog({
                   第 {drainState.currentBatchIndex ?? drainState.processedRunsCount + 1}/
                   {drainState.totalPlannedBatches ?? plannedDrainRounds} 轮 · 每批最多 {drainBatchSize} 项
                 </Badge>
-                <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+                <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
                   剩余可自动修 <strong>{eligibleOpenCount}</strong> 项 · 已调度{' '}
                   <strong>{drainState.processedRunsCount}</strong> 轮 · 已解决{' '}
                   <strong>{drainState.resolvedCount}</strong> 项
@@ -575,7 +817,7 @@ export function SelfOptTreeAndBacklog({
                   <Badge tone={drainState.pausedReason === 'completed' ? 'green' : 'red'}>
                     {drainState.pausedReason === 'completed' ? '上次委托清池已完成' : '上次委托已自动熔断'}
                   </Badge>
-                  <span style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
+                  <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }} className="cc-so-wrap">
                     {drainState.pausedNote}
                   </span>
                 </div>
@@ -583,10 +825,14 @@ export function SelfOptTreeAndBacklog({
             )}
 
             {openTotal > 0 && (
-              <div className="cc-so-delegate-bar" data-testid="findings-delegate-panel">
+              <div
+                className="cc-so-delegate-bar"
+                data-testid="findings-delegate-panel"
+                data-so-disclosure={filtersOpen ? 'filters' : undefined}
+              >
                 <div className="cc-so-delegate-row">
                   <div className="cc-so-flex-wrap">
-                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
+                    <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                       同沙箱并发：
                     </span>
                     <div className="v3-segmented" role="group" aria-label="选择管家调度并发模式">
@@ -623,6 +869,7 @@ export function SelfOptTreeAndBacklog({
                     type="button"
                     size="sm"
                     variant="primary"
+                    aria-label={`委托清池，可修复 ${eligibleOpenCount} 项`}
                     data-tip={
                       eligibleOpenCount === 0
                         ? '当前仅剩多次门禁失败卡住项，请先勾选「批量重新打开」重置或人工审查'
@@ -633,7 +880,7 @@ export function SelfOptTreeAndBacklog({
                     disabled={anyFindingBusy || !activeProjectId || eligibleOpenCount === 0}
                     onClick={() => void onDelegateAllFindings(presetToPayload(delegatePreset))}
                   >
-                    一键委托管家处理全部待修 ({eligibleOpenCount})
+                    委托清池
                   </Button>
                 </div>
                 <div className="cc-so-delegate-hint">
@@ -647,80 +894,10 @@ export function SelfOptTreeAndBacklog({
         )
       )}
 
-      {/* 3-Second Triage Summary: What's in the pool & how to handle it */}
-      {openTotal > 0 && (
-        <div className="cc-so-triage-banner" data-testid="findings-triage-summary">
-          <div className="cc-so-triage-stats">
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-              当前拆解：
-            </span>
-            <button
-              type="button"
-              className={`cc-so-stat-chip${severityFilter === 'high' ? ' active' : ''}`}
-              aria-pressed={severityFilter === 'high'}
-              onClick={() => {
-                onChangeFindingStatusFilter('open');
-                setSeverityFilter((prev) => (prev === 'high' ? 'all' : 'high'));
-              }}
-            >
-              <span className="cc-so-dot is-red" />
-              高优 <strong>{openHighCount}</strong>
-            </button>
-            <button
-              type="button"
-              className={`cc-so-stat-chip${severityFilter === 'medium' ? ' active' : ''}`}
-              aria-pressed={severityFilter === 'medium'}
-              onClick={() => {
-                onChangeFindingStatusFilter('open');
-                setSeverityFilter((prev) => (prev === 'medium' ? 'all' : 'medium'));
-              }}
-            >
-              <span className="cc-so-dot is-amber" />
-              中优 <strong>{openMediumCount}</strong>
-            </button>
-            <button
-              type="button"
-              className={`cc-so-stat-chip${severityFilter === 'low' ? ' active' : ''}`}
-              aria-pressed={severityFilter === 'low'}
-              onClick={() => {
-                onChangeFindingStatusFilter('open');
-                setSeverityFilter((prev) => (prev === 'low' ? 'all' : 'low'));
-              }}
-            >
-              <span className="cc-so-dot is-muted" />
-              低优 <strong>{openLowCount}</strong>
-            </button>
-            {openPoisonedCount > 0 && (
-              <button
-                type="button"
-                className={`cc-so-stat-chip is-warn${severityFilter === 'poisoned' ? ' active' : ''}`}
-                aria-pressed={severityFilter === 'poisoned'}
-                onClick={() => {
-                  onChangeFindingStatusFilter('open');
-                  setSeverityFilter((prev) => (prev === 'poisoned' ? 'all' : 'poisoned'));
-                }}
-              >
-                卡住项（≥3次失败）<strong>{openPoisonedCount}</strong>
-              </button>
-            )}
-            {(findingsSummary?.openBySurface?.ui_ux ?? 0) > 0 && (
-              <Badge tone="purple">🎨 界面/交互 {findingsSummary!.openBySurface.ui_ux}</Badge>
-            )}
-          </div>
-          <div className="cc-so-triage-guide">
-            管家清池按<strong>单 Worktree 串行分轮、每批合并最多 {MAX_SANDBOX_BATCH_FINDINGS} 项</strong>执行 1 次 6 角色并在沙箱内并行修复；你也可<strong>批量忽略</strong>无需处理的条目、人工处理<strong>卡住项</strong>，或手动勾选 <strong>1–{MAX_SANDBOX_BATCH_FINDINGS} 项</strong>立即合并送入沙箱。
-            {findingsSummary && findingsSummary.total > optimizationFindings.length && (
-              <span style={{ color: 'var(--quiet)' }}>
-                {' '}（当前已加载 {optimizationFindings.length}/{findingsSummary.total} 条，按状态与高优排序）
-              </span>
-            )}
-          </div>
-        </div>
-      )}
 
       {nodeFilterKey && (
         <div className="cc-so-flex-between" style={{ padding: '5px 8px', borderRadius: 6, background: 'var(--well)' }}>
-          <span style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+          <span style={{ fontSize: 'var(--fs-num)', color: 'var(--ink)' }}>
             已联动筛选节点：<code className="mono">{nodeFilterKey}</code>
           </span>
           <Button
@@ -734,119 +911,11 @@ export function SelfOptTreeAndBacklog({
         </div>
       )}
 
-      {/* Multi-Facet Filter Bar + Search */}
-      {optimizationFindings.length > 0 && (
-        <div className="cc-so-stack" style={{ gap: 6 }}>
-          <div className="cc-so-flex-wrap">
-            {(
-              [
-                { key: 'open', label: `待修复 (${findingsSummary?.open ?? 0})` },
-                { key: 'in_progress', label: `修复中 (${findingsSummary?.inProgress ?? 0})` },
-                { key: 'resolved', label: `已解决 (${findingsSummary?.resolved ?? 0})` },
-                { key: 'dismissed', label: `已忽略 (${findingsSummary?.dismissed ?? 0})` },
-                { key: 'all', label: `全部 (${findingsSummary?.total ?? optimizationFindings.length})` },
-              ] as const
-            ).map((st) => (
-              <Button
-                key={st.key}
-                type="button"
-                size="sm"
-                variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
-                aria-pressed={findingStatusFilter === st.key}
-                onClick={() => onChangeFindingStatusFilter(st.key)}
-              >
-                {st.label}
-              </Button>
-            ))}
-            <span className="cc-so-filter-sep" aria-hidden="true" />
-            {(
-              [
-                { key: 'all', label: '全维度' },
-                { key: 'ui_ux', label: '🎨 界面/交互' },
-                { key: 'cloud', label: '☁️ Cloud' },
-                { key: 'host', label: '⚙️ Go Host' },
-                { key: 'boundary', label: '🛡️ 六维边界' },
-                { key: 'tests', label: '🧪 测试缺口' },
-              ] as const
-            ).map((sf) => (
-              <Button
-                key={sf.key}
-                type="button"
-                size="sm"
-                variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
-                aria-pressed={findingSurfaceFilter === sf.key}
-                onClick={() => onChangeFindingSurfaceFilter(sf.key)}
-              >
-                {sf.label}
-              </Button>
-            ))}
-          </div>
-
-          <div className="cc-so-tree-toolbar">
-            <input
-              type="search"
-              className="cc-input cc-so-tree-search"
-              aria-label="搜索问题池条目"
-              data-escape-trap={searchFocused && Boolean(searchQuery) ? 'true' : undefined}
-              placeholder="搜索问题标题、原因或文件路径…"
-              value={searchQuery}
-              onFocus={() => setSearchFocused(true)}
-              onBlur={() => setSearchFocused(false)}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Escape' && searchQuery) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setSearchQuery('');
-                }
-              }}
-            />
-            <div className="cc-so-flex-wrap">
-              {(
-                [
-                  { key: 'all', label: '全优先级' },
-                  { key: 'high', label: '高优' },
-                  { key: 'medium', label: '中优' },
-                  { key: 'low', label: '低优' },
-                  ...(openPoisonedCount > 0 ? [{ key: 'poisoned' as const, label: `卡住项 (${openPoisonedCount})` }] : []),
-                ] as const
-              ).map((sev) => (
-                <Button
-                  key={sev.key}
-                  type="button"
-                  size="sm"
-                  variant={severityFilter === sev.key ? 'primary' : 'ghost'}
-                  aria-pressed={severityFilter === sev.key}
-                  onClick={() => setSeverityFilter(sev.key)}
-                >
-                  {sev.label}
-                </Button>
-              ))}
-              {(severityFilter !== 'all' || searchQuery || nodeFilterKey || findingSurfaceFilter !== 'all') && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setSeverityFilter('all');
-                    setSearchQuery('');
-                    setNodeFilterKey(null);
-                    onChangeFindingSurfaceFilter('all');
-                  }}
-                >
-                  重置筛选
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Quick-Select & Sticky Batch Action Bar */}
       {selectableFiltered.length > 0 && (
         <div
           className={`cc-so-batch-bar${selectedIds.size > 0 ? ' is-active' : ''}`}
+          data-so-disclosure={filtersOpen ? 'filters' : undefined}
           data-testid="findings-batch-bar"
         >
           <div className="cc-so-batch-select-strip">
@@ -915,7 +984,7 @@ export function SelfOptTreeAndBacklog({
 
           {selectedIds.size > 0 && (
             <div className="cc-so-batch-actions">
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                 已选 {selectedIds.size} 项
                 {hiddenSelectedCount > 0 ? `（含折叠 ${hiddenSelectedCount} 项）` : ''}
               </span>
@@ -990,15 +1059,14 @@ export function SelfOptTreeAndBacklog({
 
       {/* Findings Cards — Problem-First Hierarchy */}
       {filteredFindings.length === 0 ? (
-        <div style={{ fontSize: 11.5, color: 'var(--dim)', padding: '4px 2px', lineHeight: 1.5 }}>
+        <div style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)', padding: '4px 2px', lineHeight: 1.5 }}>
           {optimizationFindings.length === 0
             ? '问题池暂无沉淀条目。可通过顶部「一键启动巡检 ▾ → 全仓深度扫描入池」一次性扫描出带源码实证的待修问题，随后分批进隔离沙箱闭环修复。'
             : '当前筛选条件下暂无匹配问题条目。'}
         </div>
       ) : (
-        <div className="cc-so-stack" style={{ gap: 6 }}>
+        <div className="cc-so-stack cc-so-findings-list">
           {visibleFindings.map((finding) => {
-            const surfaceMeta = formatFindingSurfaceMeta(finding.surface);
             const sevMeta = formatFindingSeverityMeta(finding.severity);
             const isFindingBusy = busyScopes.findingOp === finding.id;
             const selectable = finding.status === 'open' || finding.status === 'dismissed';
@@ -1008,10 +1076,23 @@ export function SelfOptTreeAndBacklog({
                 key={finding.id}
                 data-testid={`opt-finding-${finding.id}`}
                 className={`cc-so-well cc-so-triage-card${checked ? ' is-selected' : ''}`}
+                onPointerDown={(event) => startHold(event, finding.id)}
+                onPointerMove={cancelHold}
+                onPointerUp={cancelHold}
+                onPointerCancel={cancelHold}
+                onContextMenu={(event) => {
+                  if ((event.target as HTMLElement).closest('button, input, label')) return;
+                  event.preventDefault();
+                  cancelHold();
+                  openFindingDetails(finding.id, event.currentTarget.querySelector('.cc-so-finding-more'));
+                }}
               >
                 {/* Row 1: Checkbox + Problem Title (Primary) + Quick Actions */}
                 <div className="cc-so-triage-card-head">
                   <div className="cc-so-triage-title-wrap">
+                    <span className="cc-so-finding-signal" data-severity={finding.severity} aria-label={sevMeta.label}>
+                      {finding.severity === 'high' ? <AlertCircleIcon size={15} /> : <span aria-hidden="true" />}
+                    </span>
                     {selectable && (
                       <label className="cc-so-check-hit">
                         <input
@@ -1026,8 +1107,26 @@ export function SelfOptTreeAndBacklog({
                     <div className="cc-so-triage-title cc-so-wrap">
                       {finding.title}
                     </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="cc-so-finding-more"
+                      aria-label={`问题详情：${finding.title}`}
+                      aria-haspopup="dialog"
+                      onClick={(event) => openFindingDetails(finding.id, event.currentTarget)}
+                    >
+                      <MoreHorizontalIcon size={16} />
+                    </Button>
+                    <div className="cc-so-finding-meta">
+                      {SURFACE_LABELS[finding.surface]} · {finding.disposalTrack === 'ui_review_card' ? '预览确认' : '自动合入'}
+                      {finding.status === 'in_progress' && <span className="cc-so-finding-live">修复中</span>}
+                      {finding.status === 'open' && finding.attemptCount >= 3 && <span className="cc-so-finding-alert">需人工审查</span>}
+                      {finding.status === 'resolved' && <span className="cc-sr-only">已解决</span>}
+                      {finding.status === 'dismissed' && <span className="cc-sr-only">已忽略</span>}
+                    </div>
                   </div>
-                  <div className="cc-so-flex-wrap" style={{ flexShrink: 0 }}>
+                  <div className="cc-so-flex-wrap cc-so-finding-actions">
                     {finding.status === 'open' && (
                       <>
                         <Button
@@ -1040,7 +1139,7 @@ export function SelfOptTreeAndBacklog({
                           disabled={sandboxBlocked}
                           onClick={() => void onRepairFindings([finding.id], finding.auditDimension)}
                         >
-                          立即沙箱修复
+                          沙箱修复
                         </Button>
                         <Button
                           type="button"
@@ -1069,58 +1168,13 @@ export function SelfOptTreeAndBacklog({
                   </div>
                 </div>
 
-                {/* Row 2: Clear Problem Explanation & Failure Reason */}
-                {finding.description && finding.description !== finding.title && (
-                  <div className="cc-so-triage-desc cc-so-wrap">
-                    {finding.description}
-                  </div>
-                )}
-                {finding.lastError && finding.status === 'open' && (
-                  <div className="cc-so-triage-error cc-so-wrap">
-                    上次未合入原因：{finding.lastError}
-                  </div>
-                )}
 
-                {/* Row 3: Affected Files & Evidence */}
-                {finding.filePaths.length > 0 && (
-                  <div className="cc-so-flex-wrap">
-                    {finding.filePaths.slice(0, 6).map((fp) => (
-                      <code key={fp} className="mono cc-so-code-chip-panel">
-                        {fp}
-                      </code>
-                    ))}
-                  </div>
-                )}
-                {finding.evidence && (
-                  <div style={{ fontSize: 11, color: 'var(--dim)', lineHeight: 1.45 }} className="cc-so-wrap">
-                    源码实证：{finding.evidence}
-                  </div>
-                )}
-
-                {/* Row 4: Quiet Secondary Meta Strip (never competes with title) */}
-                <div className="cc-so-meta-strip">
-                  <Badge tone={sevMeta.tone}>{sevMeta.label}</Badge>
-                  <Badge tone={surfaceMeta.tone}>{surfaceMeta.label}</Badge>
-                  <Badge tone={finding.disposalTrack === 'ui_review_card' ? 'purple' : 'green'}>
-                    {finding.disposalTrack === 'ui_review_card' ? '预览确认合入' : '全绿自动合入'}
-                  </Badge>
-                  {finding.status === 'in_progress' && <Badge tone="amber">沙箱修复中</Badge>}
-                  {finding.status === 'resolved' && (
-                    <Badge tone="green">
-                      已解决{finding.resolvedCommitSha ? ` #${finding.resolvedCommitSha.slice(0, 8)}` : ''}
-                    </Badge>
-                  )}
-                  {finding.status === 'dismissed' && <Badge tone="default">已忽略</Badge>}
-                  {finding.attemptCount >= 3 && finding.status === 'open' && (
-                    <Badge tone="red">多次门禁未过 · 建议人工审查</Badge>
-                  )}
-                </div>
               </div>
             );
           })}
           {filteredFindings.length > 12 && (
             <div className="cc-so-flex-between" style={{ paddingTop: 2 }}>
-              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+              <span style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
                 {showAllFindings
                   ? `已显示全部 ${filteredFindings.length} 条问题`
                   : `当前显示前 12 条（共 ${filteredFindings.length} 条匹配问题）`}
@@ -1142,27 +1196,64 @@ export function SelfOptTreeAndBacklog({
   );
 
   return (
-    <div className="cc-so-stack">
-      {/* Backlog-first when items exist so user lands immediately on actionable triage; Feature Tree stays openly accessible right below */}
-      {optimizationFindings.length > 0 ? (
-        <>
-          {backlogBlock}
+    <div
+      className="cc-so-stack cc-so-explore"
+      data-has-tree={Boolean(featureTreeBlock)}
+      data-tree-open={treeOpen}
+      data-escape-trap={isDisclosureFocused ? 'true' : undefined}
+      onFocus={(event) => setDisclosureFocus(event.target.closest<HTMLElement>('[data-so-disclosure]')?.dataset.soDisclosure ?? null)}
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDisclosureFocus(null); }}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || event.key !== 'Escape' || event.nativeEvent.isComposing ||
+            event.keyCode === 229 || !isDisclosureFocused || detailFinding ||
+            hasActiveConfirmArm() || hasVisibleChildPopover({ container: event.currentTarget })) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (disclosureFocus === 'tree') {
+          setTreeOpen(false);
+          const toggle = treeButtonRef.current;
+          if (toggle?.getClientRects().length) toggle.focus();
+          else searchRef.current?.focus();
+        } else {
+          setFiltersOpen(false);
+          filterButtonRef.current?.focus();
+        }
+      }}
+    >
+      {backlogBlock}
+      {featureTreeBlock && (
+        <aside ref={treeRef} id={treeId} className="cc-so-tree-rail" data-so-disclosure="tree" aria-label="功能树与问题分拣">
           {featureTreeBlock}
-        </>
-      ) : (
-        <>
-          {featureTreeBlock}
-          {backlogBlock}
-        </>
+          {priorityRail}
+        </aside>
+      )}
+      {detailFinding && (
+        <SelfOptFindingSheet
+          finding={detailFinding}
+          repairDisabledReason={sandboxBlockedTip}
+          findingBusy={anyFindingBusy}
+          onClose={closeFindingDetails}
+          onRepair={() => {
+            closeFindingDetails();
+            void onRepairFindings([detailFinding.id], detailFinding.auditDimension);
+          }}
+          onChangeStatus={(status) => {
+            closeFindingDetails();
+            void onUpdateFindingStatus(detailFinding, status);
+          }}
+          onToggleSelection={detailFinding.status === 'open' || detailFinding.status === 'dismissed'
+            ? () => { toggleSelectOne(detailFinding.id); closeFindingDetails(); }
+            : undefined}
+        />
       )}
 
       {/* Collapsible 6-Dimension Wheel */}
       {auditDimensions.length > 0 && (
         <details
-          className="cc-so-panel"
+          className="cc-so-panel cc-so-dimensions"
           open={!(selfOptStatus?.featureTree?.domains?.length)}
         >
-          <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+          <summary className="cc-so-dimensions-title">
             全局 {auditDimensions.length} 维轮巡定向入口
             {nextDim ? `（下一轮重点：维度 ${nextDim.index + 1}/${auditDimensions.length} · ${nextDim.title}）` : ''}
           </summary>
@@ -1170,21 +1261,11 @@ export function SelfOptTreeAndBacklog({
             {auditDimensions.map((dim) => (
               <div
                 key={dim.slug}
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 6,
-                  background: dim.isNext
-                    ? 'color-mix(in srgb, var(--accent) 8%, var(--raised))'
-                    : 'var(--well)',
-                  border: dim.isNext ? '1px solid var(--accent)' : '1px solid var(--hair)',
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(0, 1fr)',
-                  gap: 4,
-                  minWidth: 0,
-                }}
+                className="cc-so-dimension"
+                data-next={dim.isNext}
               >
                 <div className="cc-so-flex-between">
-                  <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                  <span style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
                     维度 {dim.index + 1}/{auditDimensions.length}
                   </span>
                   <div className="cc-so-flex-wrap">
@@ -1205,7 +1286,7 @@ export function SelfOptTreeAndBacklog({
                     </Button>
                   </div>
                 </div>
-                <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{dim.title}</strong>
+                <strong style={{ fontSize: 'var(--fs-body)', color: 'var(--ink)' }}>{dim.title}</strong>
               </div>
             ))}
           </div>

@@ -2186,6 +2186,12 @@ describe('Round 12 Self-Optimize Workspace & Backlog/Diff Review UI Boundaries',
       expect(statChips[1]!.getAttribute('aria-pressed')).toBe('false');
 
       // 2. Status, surface & severity filter buttons all carry aria-pressed + decorative separator span (no bare '|')
+      const filterToggle = container.querySelector<HTMLButtonElement>('.cc-so-filter-toggle')!;
+      const filterPanel = document.getElementById(filterToggle.getAttribute('aria-controls')!)!;
+      expect(filterToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(filterPanel.hidden).toBe(true);
+      await act(async () => filterToggle.click());
+      expect(filterPanel.hidden).toBe(false);
       const filterSep = container.querySelector<HTMLSpanElement>('span.cc-so-filter-sep');
       expect(filterSep).toBeTruthy();
       expect(filterSep!.getAttribute('aria-hidden')).toBe('true');
@@ -2199,8 +2205,8 @@ describe('Round 12 Self-Optimize Workspace & Backlog/Diff Review UI Boundaries',
       expect(filterRowButtons.every((b) => b.hasAttribute('aria-pressed'))).toBe(true);
 
       const severityButtons = Array.from(
-        container.querySelectorAll<HTMLButtonElement>('.cc-so-tree-toolbar .cc-so-flex-wrap button'),
-      ).filter((b) => !b.textContent?.includes('重置筛选'));
+        filterPanel.querySelectorAll<HTMLButtonElement>('[aria-label="优先级筛选"] button'),
+      );
       expect(severityButtons).toHaveLength(5);
       expect(severityButtons.every((b) => b.hasAttribute('aria-pressed'))).toBe(true);
 

@@ -1,0 +1,21 @@
+.selfopt-fixture-stage {
+  min-width: 0;
+  max-width: 100%;
+  padding: 12px;
+}
+
+.selfopt-fixture-diff pre {
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .selfopt-fixture-stage { padding: 8px; }
+}
+
+#fixture-stage > .selfopt-fixture-stage {
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}

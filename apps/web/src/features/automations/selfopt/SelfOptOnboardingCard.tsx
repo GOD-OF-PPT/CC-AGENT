@@ -138,9 +138,7 @@ export function SelfOptOnboardingCard({
     >
       <div className="cc-so-flex-between">
         <div className="cc-so-flex-wrap">
-          <strong style={{ fontSize: 14, color: 'var(--ink)' }}>
-            初始化「{projectName}」自优化管家
-          </strong>
+          <h3 className="cc-so-section-title">初始化「{projectName}」自优化管家</h3>
           <Badge tone="amber">待初始化</Badge>
           <Badge tone={hostOffline ? 'red' : 'green'}>
             {hostName ? `${hostName} · ${hostOffline ? '离线' : '在线'}` : hostOffline ? '宿主机离线' : '宿主机就绪'}
@@ -163,7 +161,7 @@ export function SelfOptOnboardingCard({
         </Banner>
       )}
 
-      <p style={{ margin: 0, fontSize: 12.5, color: 'var(--dim)', lineHeight: 1.55 }}>
+      <p style={{ margin: 0, fontSize: 'var(--fs-meta)', color: 'var(--dim)', lineHeight: 1.55 }}>
         自优化系统会在隔离 Git Worktree 中按 6 角色流水线巡检代码、运行四重门禁并沉淀项目规范，绝不直接污染主工作目录。按以下 3 步即可启航：
       </p>
 
@@ -171,7 +169,7 @@ export function SelfOptOnboardingCard({
         <li className="cc-so-onboarding-step">
           <div className="cc-so-flex-wrap">
             <Badge tone="blue">第 1 步</Badge>
-            <strong style={{ fontSize: 12, color: 'var(--ink)' }}>确认目标仓库</strong>
+            <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>确认目标仓库</strong>
           </div>
           <DisabledHint
             disabled={projectOptions.length === 0 && !anyBusy}
@@ -188,7 +186,7 @@ export function SelfOptOnboardingCard({
               options={projectOptions}
             />
           </DisabledHint>
-          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
             将自动同步该仓库的功能树切片与门禁验证命令。
           </span>
         </li>
@@ -196,7 +194,7 @@ export function SelfOptOnboardingCard({
         <li className="cc-so-onboarding-step">
           <div className="cc-so-flex-wrap">
             <Badge tone="blue">第 2 步</Badge>
-            <strong style={{ fontSize: 12, color: 'var(--ink)' }}>选择合入安全级别</strong>
+            <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>选择合入安全级别</strong>
           </div>
           <DisabledHint
             disabled={!selectedProjectId && !anyBusy}
@@ -213,7 +211,7 @@ export function SelfOptOnboardingCard({
               ]}
             />
           </DisabledHint>
-          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
             显性 UI 交互变更默认生成可视化 Diff 预览确认卡。
           </span>
         </li>
@@ -221,7 +219,7 @@ export function SelfOptOnboardingCard({
         <li className="cc-so-onboarding-step">
           <div className="cc-so-flex-wrap">
             <Badge tone="purple">第 3 步</Badge>
-            <strong style={{ fontSize: 12, color: 'var(--ink)' }}>一键启动</strong>
+            <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>一键启动</strong>
           </div>
           <div className="cc-so-stack" style={{ gap: 6 }}>
             <DisabledHint disabled={initDisabled} reason={initReason}>

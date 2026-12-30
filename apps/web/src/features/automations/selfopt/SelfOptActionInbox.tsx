@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { ChevronDownIcon, FileTextIcon } from '../../../components/ui/icons';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { ProjectOptimizationRunItem } from '../../../lib/api';
@@ -125,6 +126,9 @@ export function SelfOptActionInbox({
   onBatchDiscardPendingReviews,
   onOpenTask,
 }: SelfOptActionInboxProps) {
+  const reviewId = useId();
+  const [openReviewRunId, setOpenReviewRunId] = useState<string | null>(null);
+  const [focusedReviewRunId, setFocusedReviewRunId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const rejectInputRef = useRef<HTMLInputElement | null>(null);
   const prevRejectRunIdRef = useRef<string | null>(null);
@@ -137,6 +141,10 @@ export function SelfOptActionInbox({
   const activeRejectBoxVisible =
     !compactReviewSummary &&
     Boolean(showRejectNoteRunId && pendingReviewRuns.some((r) => r.id === showRejectNoteRunId));
+
+  useEffect(() => {
+    if (highlightedRunId) setOpenReviewRunId(highlightedRunId);
+  }, [highlightedRunId]);
 
   function restoreRejectTriggerFocus(closingId: string) {
     window.requestAnimationFrame(() => {
@@ -236,7 +244,7 @@ export function SelfOptActionInbox({
             <div className="cc-so-stack" style={{ gap: 4, flex: '1 1 240px', minWidth: 0 }}>
               <div className="cc-so-flex-wrap">
                 <Badge tone="amber">阻塞待审批</Badge>
-                <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
+                <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
                   沙箱等待工具权限审批：{pendingApproval.title}
                 </strong>
                 {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
@@ -297,12 +305,12 @@ export function SelfOptActionInbox({
         >
           <div className="cc-so-flex-wrap">
             <Badge tone="purple">待确认合入 {pendingReviewRuns.length}</Badge>
-            <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+            <span className="cc-sr-only">
               有 {pendingReviewRuns.length} 项自优化提案已通过门禁，等待审查 Diff 后合入或驳回
             </span>
           </div>
           {onExpandReviews && (
-            <Button type="button" size="sm" variant="primary" onClick={onExpandReviews}>
+            <Button type="button" size="sm" variant="ghost" onClick={onExpandReviews}>
               去审查合入 →
             </Button>
           )}
@@ -313,13 +321,13 @@ export function SelfOptActionInbox({
         <div className="cc-so-stack" data-testid="optimization-review-queue">
           <div className="cc-so-inbox-head">
             <div className="cc-so-flex-wrap">
-              <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+              <strong className="cc-so-review-queue-title">
                 待人工确认的自优化合入提案 ({pendingReviewRuns.length})
               </strong>
               <Badge tone="purple">门禁已通过 · 等待确认</Badge>
             </div>
             <div className="cc-so-flex-wrap">
-              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+              <span className="cc-sr-only">
                 审查代码 Diff 与四重门禁后确认合入或驳回（与顶部全局审批中心实时同步）
               </span>
               {onBatchDiscardPendingReviews && pendingReviewRuns.length >= 2 && (
@@ -381,8 +389,11 @@ export function SelfOptActionInbox({
               : [];
             const isDiffOpen = expandedDiffRunId === run.id;
             const isRejectNoteOpen = showRejectNoteRunId === run.id;
-            const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
             const isDisposeBusy = busyScopes.disposeRun === run.id;
+            const isReviewOpen = openReviewRunId === run.id || isDiffOpen || isRejectNoteOpen || isDisposeBusy;
+            const reviewBodyId = `${reviewId}-${run.id}`;
+            const reviewToggleId = `${reviewBodyId}-toggle`;
+            const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
             const hasRiskWarning =
               gate2?.passed === false ||
               gate4?.passed === false ||
@@ -399,413 +410,456 @@ export function SelfOptActionInbox({
                 ? '检测到门禁告警或分支分叉，4 秒内再次点击确认强制合入，按 Esc 取消'
                 : undefined;
 
+            function closeReview() {
+              setOpenReviewRunId(null);
+              if (isDiffOpen) onToggleDiff(run.id);
+              if (isRejectNoteOpen) onSetShowRejectNoteRunId(null);
+              if (discardConfirm.armedKey === `queue:${run.id}`) discardConfirm.disarm();
+              if (forceMergeConfirm.armedKey === `merge:${run.id}`) forceMergeConfirm.disarm();
+            }
+
             return (
               <div
                 key={run.id}
                 id={`so-proposal-${run.id}`}
                 data-testid={`opt-proposal-card-${run.id}`}
                 className={`cc-so-proposal-card${highlightedRunId === run.id ? ' is-highlighted' : ''}`}
+                data-escape-trap={isReviewOpen && focusedReviewRunId === run.id ? 'true' : undefined}
+                onFocus={() => setFocusedReviewRunId(run.id)}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) setFocusedReviewRunId(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.defaultPrevented || event.key !== 'Escape' || event.nativeEvent.isComposing ||
+                      event.keyCode === 229 || !isReviewOpen || anyDisposeBusy ||
+                      hasActiveConfirmArm() || hasVisibleChildPopover()) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeReview();
+                  document.getElementById(reviewToggleId)?.focus();
+                }}
               >
-                <div className="cc-so-flex-between">
-                  <div className="cc-so-flex-wrap">
-                    <Badge tone={isEpicPartialHold ? 'amber' : 'purple'}>
-                      {isEpicCard
-                        ? isEpicPartialHold
-                          ? `完整验收卡 · 部分遇阻 (${passedEpicCount}/${epicSlices.length})`
-                          : `完整功能验收卡 (${passedEpicCount}/${epicSlices.length} 子功能)`
-                        : '待确认合入'}
-                    </Badge>
-                    <code className="mono" style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 600 }}>
-                      {run.branchName || run.id}
-                    </code>
-                    {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
-                    <Badge tone="default">{run.auditDimension}</Badge>
-                    <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                      {run.harness}/{run.model}
-                    </code>
+                <div className="cc-so-review-head">
+                  <FileTextIcon size={16} className="cc-so-review-glyph" aria-hidden="true" />
+                  <div>
+                    <strong>{run.aiSummary || aiSummary || run.summary || '待确认验收'}</strong>
+                    <span>{run.touchedFilesCount} 个文件 · <span className="cc-so-review-tally">+{run.additions} / -{run.deletions}</span></span>
                   </div>
-                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', flexShrink: 0 }}>
-                    {run.touchedFilesCount} 文件 ·{' '}
-                    <span style={{ color: 'var(--green)' }}>+{run.additions}</span> /{' '}
-                    <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
-                  </span>
-                </div>
-
-                <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
-
-                <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55 }} className="cc-so-wrap">
-                  {aiSummary || run.summary}
-                </div>
-
-                {/* First-Screen Sub-Feature Completeness Checklist for Multi-Slice Complete Acceptance Cards */}
-                {isEpicCard && (
-                  <div
-                    data-testid={`epic-completeness-checklist-${run.id}`}
-                    style={{
-                      display: 'grid',
-                      gap: 6,
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                      minWidth: 0,
-                    }}
+                  <Button
+                    id={reviewToggleId}
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-expanded={isReviewOpen}
+                    aria-controls={reviewBodyId}
+                    disabled={isReviewOpen && anyDisposeBusy}
+                    onClick={() => isReviewOpen ? closeReview() : setOpenReviewRunId(run.id)}
                   >
-                    <div className="cc-so-flex-between">
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                        子功能纵深完备度核对清单（已完成 {passedEpicCount}/{epicSlices.length} 个子功能主业务闭环）
-                      </span>
-                      {isDiffOpen && activeSliceFilter !== 'all' && onFocusDiffSlice && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => onFocusDiffSlice(run.id, 'all')}
+                    {isReviewOpen ? '收起验收' : '查看验收'} <ChevronDownIcon size={14} />
+                  </Button>
+                </div>
+                <div id={reviewBodyId} className="cc-so-review-content" hidden={!isReviewOpen}>
+                  <div className="cc-so-flex-between">
+                    <div className="cc-so-flex-wrap">
+                      <Badge tone={isEpicPartialHold ? 'amber' : 'purple'}>
+                        {isEpicCard
+                          ? isEpicPartialHold
+                            ? `完整验收卡 · 部分遇阻 (${passedEpicCount}/${epicSlices.length})`
+                            : `完整功能验收卡 (${passedEpicCount}/${epicSlices.length} 子功能)`
+                          : '待确认合入'}
+                      </Badge>
+                      <code className="mono" style={{ fontSize: 'var(--fs-num)', color: 'var(--ink)', fontWeight: 600 }}>
+                        {run.branchName || run.id}
+                      </code>
+                      {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
+                      <Badge tone="default">{run.auditDimension}</Badge>
+                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
+                        {run.harness}/{run.model}
+                      </code>
+                    </div>
+                    <span className="mono" style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)', flexShrink: 0 }}>
+                      {run.touchedFilesCount} 文件 ·{' '}
+                      <span style={{ color: 'var(--green)' }}>+{run.additions}</span> /{' '}
+                      <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
+                    </span>
+                  </div>
+
+                  <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
+
+                  <div className="cc-so-wrap">
+                    {aiSummary || run.summary}
+                  </div>
+
+                  {/* First-Screen Sub-Feature Completeness Checklist for Multi-Slice Complete Acceptance Cards */}
+                  {isEpicCard && (
+                    <div
+                      data-testid={`epic-completeness-checklist-${run.id}`}
+                      style={{
+                        display: 'grid',
+                        gap: 6,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        minWidth: 0,
+                      }}
+                    >
+                      <div className="cc-so-flex-between">
+                        <span style={{ fontSize: 'var(--fs-num)', fontWeight: 600, color: 'var(--ink)' }}>
+                          子功能纵深完备度核对清单（已完成 {passedEpicCount}/{epicSlices.length} 个子功能主业务闭环）
+                        </span>
+                        {isDiffOpen && activeSliceFilter !== 'all' && onFocusDiffSlice && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => onFocusDiffSlice(run.id, 'all')}
+                          >
+                            显示全部文件 Diff
+                          </Button>
+                        )}
+                      </div>
+                      <div className="cc-so-stack" style={{ gap: 6 }}>
+                        {epicSlices.map((sl) => {
+                          const isSliceFocused = isDiffOpen && activeSliceFilter === sl.sliceId;
+                          const sliceFiles =
+                            sl.touchedFiles && sl.touchedFiles.length > 0
+                              ? sl.touchedFiles
+                              : sl.allowedFiles;
+                          const statusTone =
+                            sl.status === 'passed'
+                              ? 'green'
+                              : sl.status === 'blocked'
+                                ? 'amber'
+                                : 'default';
+                          const statusLabel =
+                            sl.status === 'passed'
+                              ? '✓ 闭环已验'
+                              : sl.status === 'blocked'
+                                ? '⚠ 遇阻待检视'
+                                : '待执行';
+                          return (
+                            <div
+                              key={sl.sliceId}
+                              data-testid={`epic-slice-card-${run.id}-${sl.sliceId}`}
+                              className={`cc-so-epic-slice-card${isSliceFocused ? ' is-focused' : ''}${
+                                sl.status === 'blocked' ? ' is-blocked' : ''
+                              }`}
+                            >
+                              <div className="cc-so-flex-between">
+                                <div className="cc-so-flex-wrap">
+                                  <Badge tone={statusTone}>{statusLabel}</Badge>
+                                  <code className="mono" style={{ fontSize: 'var(--fs-num)', fontWeight: 600, color: 'var(--ink)' }}>
+                                    {sl.sliceId}
+                                  </code>
+                                  <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }} className="cc-so-wrap">
+                                    {sl.title}
+                                  </strong>
+                                  {(sl.reworkRoundsUsed ?? 0) > 0 && (
+                                    <Badge tone="default">返工收敛 {sl.reworkRoundsUsed} 轮</Badge>
+                                  )}
+                                </div>
+                                <div className="cc-so-flex-wrap">
+                                  <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                                    {sliceFiles.length} 文件 ·{' '}
+                                    <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
+                                    <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
+                                  </span>
+                                  {onFocusDiffSlice && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant={isSliceFocused ? 'primary' : 'ghost'}
+                                      aria-pressed={isSliceFocused}
+                                      onClick={() =>
+                                        onFocusDiffSlice(
+                                          run.id,
+                                          isSliceFocused ? 'all' : sl.sliceId,
+                                        )
+                                      }
+                                    >
+                                      {isSliceFocused ? '查看中 · 切回全部' : '按此子功能看 Diff'}
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                              {sl.coreLoopChecklist.length > 0 && (
+                                <div className="cc-so-stack" style={{ gap: 2, paddingLeft: 2 }}>
+                                  {sl.coreLoopChecklist.map((item, cIdx) => (
+                                    <div
+                                      key={cIdx}
+                                      className="cc-so-wrap"
+                                      style={{ fontSize: 'var(--fs-num)', color: 'var(--text)', lineHeight: 1.4 }}
+                                    >
+                                      <span
+                                        style={{
+                                          color:
+                                            sl.status === 'passed' && sl.coreLoopCompleteOk !== false
+                                              ? 'var(--green)'
+                                              : 'var(--quiet)',
+                                          marginRight: 5,
+                                        }}
+                                      >
+                                        {sl.status === 'passed' && sl.coreLoopCompleteOk !== false ? '✓' : '•'}
+                                      </span>
+                                      {item}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {sl.status === 'blocked' && sl.blockedReason && (
+                                <div
+                                  className="cc-so-wrap"
+                                  style={{ fontSize: 'var(--fs-num)', color: 'var(--amber, var(--red))' }}
+                                >
+                                  遇阻说明：{sl.blockedReason}
+                                </div>
+                              )}
+                              {sliceFiles.length > 0 && (
+                                <div className="cc-so-flex-wrap">
+                                  {sliceFiles.slice(0, 5).map((fp) => (
+                                    <code key={fp} className="mono cc-so-code-chip">
+                                      {fp}
+                                    </code>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {lastMergeError?.message && (
+                    <Banner tone="amber">
+                      上次合入遇阻（沙箱已安全保留）：{lastMergeError.message}
+                    </Banner>
+                  )}
+
+                  <div className="cc-so-flex-wrap">
+                    <Badge tone={gate1?.passed === false ? 'red' : 'green'}>
+                      {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
+                    </Badge>
+                    <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
+                      {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与测试保护
+                      {typeof gate2?.declarativeChecksRun === 'number' && gate2.declarativeChecksRun > 0
+                        ? ` (${gate2.declarativeChecksRun} 条学习门禁)`
+                        : ''}
+                    </Badge>
+                    <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
+                      {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
+                    </Badge>
+                    <Badge
+                      tone={
+                        gate4?.passed
+                          ? 'green'
+                          : gate4?.reason === 'no_verify_commands_configured'
+                            ? 'amber'
+                            : 'red'
+                      }
+                    >
+                      {gate4?.passed
+                        ? '✓ Gate 4 可执行验证全绿'
+                        : gate4?.reason === 'no_verify_commands_configured'
+                          ? '! Gate 4 未配置验证命令'
+                          : '✗ Gate 4 验证未通过'}
+                    </Badge>
+                    {Array.isArray(gate4?.results) &&
+                      gate4!.results.map((vr, idx) => (
+                        <code
+                          key={`${run.id}-vr-${idx}`}
+                          className="mono cc-so-code-chip"
+                          style={{ color: vr.ok ? 'var(--green)' : 'var(--red)' }}
                         >
-                          显示全部文件 Diff
-                        </Button>
+                          {vr.ok ? '✓' : '✗'} {vr.command}
+                        </code>
+                      ))}
+                  </div>
+
+                  {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
+                    <details style={{ fontSize: 'var(--fs-num)', color: 'var(--red)' }}>
+                      <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                        查看 Gate 2 违规明细 ({gate2!.violations.length})
+                      </summary>
+                      <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
+                        {gate2!.violations.map((v, idx) => (
+                          <div
+                            key={`${run.id}-g2v-${idx}`}
+                            className="cc-so-wrap"
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: 6,
+                              background: 'var(--well)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            {v}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
+                  {touchedFiles.length > 0 && (
+                    <div className="cc-so-flex-wrap">
+                      <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>变更文件：</span>
+                      {touchedFiles.slice(0, 10).map((fp) => (
+                        <code key={fp} className="mono cc-so-code-chip">
+                          {fp}
+                        </code>
+                      ))}
+                      {touchedFiles.length > 10 && (
+                        <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
+                          +{touchedFiles.length - 10} 个文件
+                        </span>
                       )}
                     </div>
-                    <div className="cc-so-stack" style={{ gap: 6 }}>
-                      {epicSlices.map((sl) => {
-                        const isSliceFocused = isDiffOpen && activeSliceFilter === sl.sliceId;
-                        const sliceFiles =
-                          sl.touchedFiles && sl.touchedFiles.length > 0
-                            ? sl.touchedFiles
-                            : sl.allowedFiles;
-                        const statusTone =
-                          sl.status === 'passed'
-                            ? 'green'
-                            : sl.status === 'blocked'
-                              ? 'amber'
-                              : 'default';
-                        const statusLabel =
-                          sl.status === 'passed'
-                            ? '✓ 闭环已验'
-                            : sl.status === 'blocked'
-                              ? '⚠ 遇阻待检视'
-                              : '待执行';
-                        return (
-                          <div
-                            key={sl.sliceId}
-                            data-testid={`epic-slice-card-${run.id}-${sl.sliceId}`}
-                            className={`cc-so-epic-slice-card${isSliceFocused ? ' is-focused' : ''}${
-                              sl.status === 'blocked' ? ' is-blocked' : ''
-                            }`}
-                          >
-                            <div className="cc-so-flex-between">
-                              <div className="cc-so-flex-wrap">
-                                <Badge tone={statusTone}>{statusLabel}</Badge>
-                                <code className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                                  {sl.sliceId}
-                                </code>
-                                <strong style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
-                                  {sl.title}
-                                </strong>
-                                {(sl.reworkRoundsUsed ?? 0) > 0 && (
-                                  <Badge tone="default">返工收敛 {sl.reworkRoundsUsed} 轮</Badge>
-                                )}
-                              </div>
-                              <div className="cc-so-flex-wrap">
-                                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                                  {sliceFiles.length} 文件 ·{' '}
-                                  <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
-                                  <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
-                                </span>
-                                {onFocusDiffSlice && (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant={isSliceFocused ? 'primary' : 'ghost'}
-                                    aria-pressed={isSliceFocused}
-                                    onClick={() =>
-                                      onFocusDiffSlice(
-                                        run.id,
-                                        isSliceFocused ? 'all' : sl.sliceId,
-                                      )
-                                    }
-                                  >
-                                    {isSliceFocused ? '查看中 · 切回全部' : '按此子功能看 Diff'}
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            {sl.coreLoopChecklist.length > 0 && (
-                              <div className="cc-so-stack" style={{ gap: 2, paddingLeft: 2 }}>
-                                {sl.coreLoopChecklist.map((item, cIdx) => (
-                                  <div
-                                    key={cIdx}
-                                    className="cc-so-wrap"
-                                    style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.4 }}
-                                  >
-                                    <span
-                                      style={{
-                                        color:
-                                          sl.status === 'passed' && sl.coreLoopCompleteOk !== false
-                                            ? 'var(--green)'
-                                            : 'var(--quiet)',
-                                        marginRight: 5,
-                                      }}
-                                    >
-                                      {sl.status === 'passed' && sl.coreLoopCompleteOk !== false ? '✓' : '•'}
-                                    </span>
-                                    {item}
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                            {sl.status === 'blocked' && sl.blockedReason && (
-                              <div
-                                className="cc-so-wrap"
-                                style={{ fontSize: 11.5, color: 'var(--amber, var(--red))' }}
-                              >
-                                遇阻说明：{sl.blockedReason}
-                              </div>
-                            )}
-                            {sliceFiles.length > 0 && (
-                              <div className="cc-so-flex-wrap">
-                                {sliceFiles.slice(0, 5).map((fp) => (
-                                  <code key={fp} className="mono cc-so-code-chip">
-                                    {fp}
-                                  </code>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
+                  )}
 
-                {lastMergeError?.message && (
-                  <Banner tone="amber">
-                    上次合入遇阻（沙箱已安全保留）：{lastMergeError.message}
-                  </Banner>
-                )}
-
-                <div className="cc-so-flex-wrap">
-                  <Badge tone={gate1?.passed === false ? 'red' : 'green'}>
-                    {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
-                  </Badge>
-                  <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
-                    {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与测试保护
-                    {typeof gate2?.declarativeChecksRun === 'number' && gate2.declarativeChecksRun > 0
-                      ? ` (${gate2.declarativeChecksRun} 条学习门禁)`
-                      : ''}
-                  </Badge>
-                  <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
-                    {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
-                  </Badge>
-                  <Badge
-                    tone={
-                      gate4?.passed
-                        ? 'green'
-                        : gate4?.reason === 'no_verify_commands_configured'
-                          ? 'amber'
-                          : 'red'
-                    }
-                  >
-                    {gate4?.passed
-                      ? '✓ Gate 4 可执行验证全绿'
-                      : gate4?.reason === 'no_verify_commands_configured'
-                        ? '! Gate 4 未配置验证命令'
-                        : '✗ Gate 4 验证未通过'}
-                  </Badge>
-                  {Array.isArray(gate4?.results) &&
-                    gate4!.results.map((vr, idx) => (
-                      <code
-                        key={`${run.id}-vr-${idx}`}
-                        className="mono cc-so-code-chip"
-                        style={{ color: vr.ok ? 'var(--green)' : 'var(--red)' }}
-                      >
-                        {vr.ok ? '✓' : '✗'} {vr.command}
-                      </code>
-                    ))}
-                </div>
-
-                {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
-                  <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
-                    <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
-                      查看 Gate 2 违规明细 ({gate2!.violations.length})
-                    </summary>
-                    <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
-                      {gate2!.violations.map((v, idx) => (
-                        <div
-                          key={`${run.id}-g2v-${idx}`}
-                          className="cc-so-wrap"
-                          style={{
-                            padding: '5px 8px',
-                            borderRadius: 6,
-                            background: 'var(--well)',
-                            color: 'var(--text)',
-                          }}
-                        >
-                          {v}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
-
-                {touchedFiles.length > 0 && (
-                  <div className="cc-so-flex-wrap">
-                    <span style={{ fontSize: 11, color: 'var(--quiet)' }}>变更文件：</span>
-                    {touchedFiles.slice(0, 10).map((fp) => (
-                      <code key={fp} className="mono cc-so-code-chip">
-                        {fp}
-                      </code>
-                    ))}
-                    {touchedFiles.length > 10 && (
-                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        +{touchedFiles.length - 10} 个文件
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <div className="cc-so-flex-between" style={{ paddingTop: 4 }}>
-                  <div className="cc-so-flex-wrap">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-expanded={isDiffOpen}
-                      loading={loadingDiffRunId === run.id}
-                      loadingLabel="加载 Diff…"
-                      onClick={() => onToggleDiff(run.id)}
-                    >
-                      {isDiffOpen ? '收起代码变更 Diff' : '查看代码变更 Diff'}
-                    </Button>
-                    {run.candidateTaskId && (
+                  <div className="cc-so-flex-between" style={{ paddingTop: 4 }}>
+                    <div className="cc-so-flex-wrap">
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onClick={() => onOpenTask(run.candidateTaskId!)}
+                        aria-expanded={isDiffOpen}
+                        loading={loadingDiffRunId === run.id}
+                        loadingLabel="加载 Diff…"
+                        onClick={() => onToggleDiff(run.id)}
                       >
-                        查看沙箱会话轨迹 →
+                        {isDiffOpen ? '收起代码变更 Diff' : '查看代码变更 Diff'}
                       </Button>
-                    )}
-                  </div>
-                  <div className="cc-so-flex-wrap cc-so-proposal-actions">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      data-reject-trigger={run.id}
-                      aria-expanded={isRejectNoteOpen}
-                      disabled={anyDisposeBusy}
-                      onClick={() =>
-                        onSetShowRejectNoteRunId(isRejectNoteOpen ? null : run.id)
-                      }
-                    >
-                      {isRejectNoteOpen ? '收起驳回说明' : '附说明驳回'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger"
-                      data-tip={
-                        discardConfirm.armedKey === `queue:${run.id}`
-                          ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
-                          : undefined
-                      }
-                      loading={isDisposeBusy && busyScopes.disposeRun === run.id}
-                      loadingLabel="处理中…"
-                      disabled={anyDisposeBusy}
-                      onClick={() =>
-                        discardConfirm.trigger(`queue:${run.id}`, () =>
-                          onDisposeRun(run, 'discard', rejectNoteVal),
-                        )
-                      }
-                    >
-                      {discardConfirm.armedKey === `queue:${run.id}`
-                        ? '确认驳回丢弃？'
-                        : '驳回并丢弃沙箱'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={
-                        hasRiskWarning && forceMergeConfirm.armedKey === `merge:${run.id}`
-                          ? 'danger'
-                          : 'primary'
-                      }
-                      data-tip={mergeDisabledTip}
-                      loading={isDisposeBusy}
-                      loadingLabel="合入中…"
-                      disabled={mergeDisabled}
-                      onClick={() => {
-                        if (hasRiskWarning) {
-                          forceMergeConfirm.trigger(`merge:${run.id}`, () =>
-                            onDisposeRun(run, 'merge'),
-                          );
-                        } else {
-                          onDisposeRun(run, 'merge');
+                      {run.candidateTaskId && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => onOpenTask(run.candidateTaskId!)}
+                        >
+                          查看沙箱会话轨迹 →
+                        </Button>
+                      )}
+                    </div>
+                    <div className="cc-so-flex-wrap cc-so-proposal-actions">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        data-reject-trigger={run.id}
+                        aria-expanded={isRejectNoteOpen}
+                        disabled={anyDisposeBusy}
+                        onClick={() =>
+                          onSetShowRejectNoteRunId(isRejectNoteOpen ? null : run.id)
                         }
-                      }}
-                    >
-                      {hasRiskWarning
-                        ? forceMergeConfirm.armedKey === `merge:${run.id}`
-                          ? '确认强制合入？'
-                          : '含告警 · 仍批准合入'
-                        : '批准并合入主分支'}
-                    </Button>
+                      >
+                        {isRejectNoteOpen ? '收起驳回说明' : '附说明驳回'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        data-tip={
+                          discardConfirm.armedKey === `queue:${run.id}`
+                            ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
+                            : undefined
+                        }
+                        loading={isDisposeBusy && busyScopes.disposeRun === run.id}
+                        loadingLabel="处理中…"
+                        disabled={anyDisposeBusy}
+                        onClick={() =>
+                          discardConfirm.trigger(`queue:${run.id}`, () =>
+                            onDisposeRun(run, 'discard', rejectNoteVal),
+                          )
+                        }
+                      >
+                        {discardConfirm.armedKey === `queue:${run.id}`
+                          ? '确认驳回丢弃？'
+                          : '驳回并丢弃沙箱'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={
+                          hasRiskWarning && forceMergeConfirm.armedKey === `merge:${run.id}`
+                            ? 'danger'
+                            : 'primary'
+                        }
+                        data-tip={mergeDisabledTip}
+                        loading={isDisposeBusy}
+                        loadingLabel="合入中…"
+                        disabled={mergeDisabled}
+                        onClick={() => {
+                          if (hasRiskWarning) {
+                            forceMergeConfirm.trigger(`merge:${run.id}`, () =>
+                              onDisposeRun(run, 'merge'),
+                            );
+                          } else {
+                            onDisposeRun(run, 'merge');
+                          }
+                        }}
+                      >
+                        {hasRiskWarning
+                          ? forceMergeConfirm.armedKey === `merge:${run.id}`
+                            ? '确认强制合入？'
+                            : '含告警 · 仍批准合入'
+                          : '批准并合入主分支'}
+                      </Button>
+                    </div>
                   </div>
+
+                  {isRejectNoteOpen && (
+                    <div
+                      className="cc-so-reject-row"
+                      data-escape-trap="true"
+                      data-testid={`opt-reject-box-${run.id}`}
+                    >
+                      <input
+                        ref={rejectInputRef}
+                        className="cc-input"
+                        aria-label="驳回优化提案原因"
+                        value={rejectNoteVal}
+                        onChange={(e) => onChangeRejectNote(run.id, e.target.value)}
+                        placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆，按 Esc 收起）…"
+                        onKeyDown={(e) => {
+                          if (e.defaultPrevented) return;
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                            if (e.key === 'Enter') e.preventDefault();
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            if (anyDisposeBusy) return;
+                            if (hasActiveConfirmArm()) return;
+                            if (hasVisibleChildPopover()) return;
+                            if (!isContainerTopmostInteractive(rootRef.current)) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onSetShowRejectNoteRunId(null);
+                            restoreRejectTriggerFocus(run.id);
+                            return;
+                          }
+                          if (e.key === 'Enter' && !e.shiftKey && !anyDisposeBusy && rejectNoteVal.trim()) {
+                            e.preventDefault();
+                            onDisposeRun(run, 'discard', rejectNoteVal);
+                          }
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        loading={isDisposeBusy}
+                        loadingLabel="提交中…"
+                        disabled={anyDisposeBusy || !rejectNoteVal.trim()}
+                        onClick={() => onDisposeRun(run, 'discard', rejectNoteVal)}
+                      >
+                        提交驳回并丢弃
+                      </Button>
+                    </div>
+                  )}
+
+                  {isDiffOpen && renderDiffBox(run.id)}
                 </div>
-
-                {isRejectNoteOpen && (
-                  <div
-                    className="cc-so-reject-row"
-                    data-escape-trap="true"
-                    data-testid={`opt-reject-box-${run.id}`}
-                  >
-                    <input
-                      ref={rejectInputRef}
-                      className="cc-input"
-                      aria-label="驳回优化提案原因"
-                      value={rejectNoteVal}
-                      onChange={(e) => onChangeRejectNote(run.id, e.target.value)}
-                      placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆，按 Esc 收起）…"
-                      onKeyDown={(e) => {
-                        if (e.defaultPrevented) return;
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) {
-                          if (e.key === 'Enter') e.preventDefault();
-                          return;
-                        }
-                        if (e.key === 'Escape') {
-                          if (anyDisposeBusy) return;
-                          if (hasActiveConfirmArm()) return;
-                          if (hasVisibleChildPopover()) return;
-                          if (!isContainerTopmostInteractive(rootRef.current)) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onSetShowRejectNoteRunId(null);
-                          restoreRejectTriggerFocus(run.id);
-                          return;
-                        }
-                        if (e.key === 'Enter' && !e.shiftKey && !anyDisposeBusy && rejectNoteVal.trim()) {
-                          e.preventDefault();
-                          onDisposeRun(run, 'discard', rejectNoteVal);
-                        }
-                      }}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger"
-                      loading={isDisposeBusy}
-                      loadingLabel="提交中…"
-                      disabled={anyDisposeBusy || !rejectNoteVal.trim()}
-                      onClick={() => onDisposeRun(run, 'discard', rejectNoteVal)}
-                    >
-                      提交驳回并丢弃
-                    </Button>
-                  </div>
-                )}
-
-                {isDiffOpen && renderDiffBox(run.id)}
               </div>
             );
           })}

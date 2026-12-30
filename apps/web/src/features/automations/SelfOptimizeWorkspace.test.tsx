@@ -940,7 +940,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     expect(summaryEl).toBeTruthy();
     expect(summaryEl.textContent).toContain('高优 2');
     expect(summaryEl.textContent).toContain('低优 2');
-    expect(summaryEl.textContent).toContain('卡住项（≥3次失败）1');
+    expect(summaryEl.querySelector('[aria-label="卡住项（≥3次失败） 1"]')).toBeTruthy();
 
     // 2. Search input clears on Escape without leaking to parent modal
     const modalEscapeSpy = vi.fn();
@@ -962,6 +962,9 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       expect(container.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(5);
 
       // 3. Selecting all 5 enables 批量沙箱修复 (5) cleanly under the 50-finding single-worktree Mega-Batch cap
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.cc-so-filter-toggle')!.click();
+      });
       const selectAllCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="全选当前筛选问题"]')!;
       await act(async () => {
         selectAllCheckbox.click();
@@ -1336,6 +1339,9 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     // 1. Idle delegate bar shows eligible count (5 open - 1 poisoned = 4) & mode switcher
     const delPanel = container.querySelector('[data-testid="findings-delegate-panel"]')!;
     expect(delPanel).toBeTruthy();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.cc-so-filter-toggle')!.click();
+    });
     const par3Btn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('并行 (3路极速)'),
     ) as HTMLButtonElement;
@@ -1345,9 +1351,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
 
     // Next refresh after delegate returns activeDrainSo
     getSelfOptSpy.mockResolvedValue(activeDrainSo);
-    const delegateBtn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('一键委托管家处理全部待修 (4)'),
-    ) as HTMLButtonElement;
+    const delegateBtn = delPanel.querySelector<HTMLButtonElement>('button[aria-label="委托清池，可修复 4 项"]')!;
     expect(delegateBtn).toBeTruthy();
     await act(async () => {
       delegateBtn.click();
