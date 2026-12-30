@@ -906,3 +906,56 @@
   overflow: auto;
   overflow-wrap: anywhere;
 }
+
+/* B composer: execution parameters, writing area, then writing and delivery actions. */
+.cc-composer-pod > .cc-composer-bar.cc-composer-parameters {
+  padding: 3px 6px;
+  background: var(--entry-control);
+  border-bottom: 1px solid var(--entry-line);
+  border-radius: 10px 10px 0 0;
+}
+.cc-composer-pod > .cc-composer-parameters .cc-composer-exec-group {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+}
+.cc-composer-parameters .cc-composer-mode-group {
+  display: flex;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.cc-composer-parameters .cc-model-effort-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding-inline-start: 6px;
+  color: var(--entry-quiet);
+}
+.cc-composer-pod > .cc-composer-parameters .cc-local-perm-trigger {
+  margin-inline-start: 4px;
+  border-inline-start: 1px solid var(--entry-line);
+}
+.cc-composer-pod .cc-composer-bar .v5-composer-labeled-cta.is-empty:disabled {
+  opacity: .55;
+}
+@media (max-width: 767px) {
+  .cc-composer-pod > .cc-composer-bar.cc-composer-parameters {
+    padding: 0 2px;
+  }
+  .cc-composer-pod > .cc-composer-parameters .v3-model-picker-trigger .cc-model-effort-indicator .v5-signal-bars {
+    display: inline-block;
+  }
+  .cc-composer-pod > .cc-composer-parameters .cc-local-perm-trigger {
+    min-width: 44px;
+  }
+  .cc-composer-pod > .cc-composer-bar.is-touch .cc-composer-tools-trigger {
+    padding-inline: 6px !important;
+  }
+}
+.cc-composer-pod > .cc-composer-parameters:not(.is-touch) .v3-model-picker-trigger {
+  max-width: min(34vw, 320px);
+}
+.cc-composer-parameters.is-touch .cc-model-effort-indicator {
+  padding-inline: 8px 3px;
+}

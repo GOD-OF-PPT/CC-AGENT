@@ -3274,9 +3274,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
   const showShortcutStrip = !isMobileTouch && !isNarrowBar;
-  const useToolsForModes = isMobileTouch || isNarrowBar || showRunningActions;
+  const useToolsForModes = isMobileTouch || isNarrowBar;
   const showDirectoryControls = composerMode === 'new' && Boolean(activeProjectId);
-  const moveCtxRingToOverflow = showRunningActions || (isNarrowBar && isRunning) || barWidth < 360;
+  const moveCtxRingToOverflow = !isMobileTouch && isCompactBar && showRunningActions;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' &&
@@ -4306,6 +4306,94 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onUndoRemove={onUndoQueueRemove}
         />
       )}
+      <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+          <div className="cc-composer-exec-group">
+            <ModelPicker
+              open={modelPickerOpen}
+              onOpenChange={(nextOpen) => {
+                setModelPickerOpen(nextOpen);
+                if (!nextOpen) setRecoveryPickerOverride(null);
+              }}
+              composerMode={composerMode}
+              activeHost={activeHost}
+              modelCatalogs={modelCatalogs}
+              modelChannels={modelChannels}
+              quotas={quotas}
+              modelsRefreshing={modelsRefreshing}
+              onRefreshModels={onRefreshModels}
+              onProbeChannelModels={onProbeChannelModels}
+              onOpenChannelSettings={onOpenChannelSettings}
+              effectiveHarness={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.harness
+                  : effectiveHarness
+              }
+              effectiveChannelId={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.channelId ?? null)
+                  : effectiveChannelId
+              }
+              effectiveModel={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.model
+                  : effectiveModel
+              }
+              effectiveEffort={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.effort
+                  : effectiveEffort
+              }
+              anchorEl={modelPickerOpen && recoveryPickerOverride ? (recoveryPickerOverride.anchorEl ?? null) : null}
+              recoveryBannerText={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.bannerText ?? null)
+                  : null
+              }
+              disableMultiSelect={Boolean(modelPickerOpen && recoveryPickerOverride)}
+              pendingCrossHarness={pendingCrossHarness}
+              parallelChoices={parallelChoices}
+              onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
+              onSelectModel={handleModelPickerSelect}
+              onChangeEffort={(nextEffort) => {
+                if (modelPickerOpen && recoveryPickerOverride) {
+                  setRecoveryPickerOverride((prev) =>
+                    prev ? { ...prev, effort: nextEffort } : null,
+                  );
+                } else if (pendingCrossHarness) {
+                  setPendingEffort(nextEffort);
+                } else {
+                  onChangeEffort(nextEffort);
+                }
+              }}
+            />
+
+            {(() => {
+              if (isMobileTouch && isDictating) return null;
+              return (
+                <LocalPermissionPicker
+                  value={currentPerm}
+                  supportedModes={supportedPermModes}
+                  defaultSettingLevel={defaultSettingPerm}
+                  defaultSettingSource={defaultSettingSource}
+                  userGlobalDefault={userGlobalDefaultPerm}
+                  compact={isNarrowBar || isMobileTouch}
+                  ultraCompact={!isMobileTouch && barWidth < 380}
+                  disabled={isReadOnlyRoleLocked}
+                  disabledReason={
+                    isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
+                  }
+                  onChange={onChangePerm}
+                  onSaveGlobalDefault={onSaveGlobalDefaultPerm}
+                  onOpenSettings={onOpenPermissionSettings}
+                />
+              );
+            })()}
+
+            {!useToolsForModes && (
+              <div className="cc-composer-mode-group">{secondaryControls}</div>
+            )}
+          </div>
+      </div>
       {editingQueueId && (
         <div className="v3-composer-queue-edit-bar" role="status">
           <span className="v3-composer-queue-edit-label">
@@ -4699,7 +4787,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         })()}
       />
 
-      {/* Keep the model and permission controls together, even when actions wrap. */}
       <div
         ref={composerBarRef}
         className={`cc-composer-bar${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
@@ -4709,100 +4796,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }${isDictating ? ' is-dictating-bar' : ''}`}
       >
         <div className="cc-composer-left">
-          {!isMobileTouch && attachControl}
-          <div className="cc-composer-exec-group">
-            <ModelPicker
-              open={modelPickerOpen}
-              onOpenChange={(nextOpen) => {
-                setModelPickerOpen(nextOpen);
-                if (!nextOpen) setRecoveryPickerOverride(null);
-              }}
-              composerMode={composerMode}
-              activeHost={activeHost}
-              modelCatalogs={modelCatalogs}
-              modelChannels={modelChannels}
-              quotas={quotas}
-              modelsRefreshing={modelsRefreshing}
-              onRefreshModels={onRefreshModels}
-              onProbeChannelModels={onProbeChannelModels}
-              onOpenChannelSettings={onOpenChannelSettings}
-              effectiveHarness={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.harness
-                  : effectiveHarness
-              }
-              effectiveChannelId={
-                modelPickerOpen && recoveryPickerOverride
-                  ? (recoveryPickerOverride.channelId ?? null)
-                  : effectiveChannelId
-              }
-              effectiveModel={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.model
-                  : effectiveModel
-              }
-              effectiveEffort={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.effort
-                  : effectiveEffort
-              }
-              anchorEl={modelPickerOpen && recoveryPickerOverride ? (recoveryPickerOverride.anchorEl ?? null) : null}
-              recoveryBannerText={
-                modelPickerOpen && recoveryPickerOverride
-                  ? (recoveryPickerOverride.bannerText ?? null)
-                  : null
-              }
-              disableMultiSelect={Boolean(modelPickerOpen && recoveryPickerOverride)}
-              pendingCrossHarness={pendingCrossHarness}
-              parallelChoices={parallelChoices}
-              onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
-              onSelectModel={handleModelPickerSelect}
-              onChangeEffort={(nextEffort) => {
-                if (modelPickerOpen && recoveryPickerOverride) {
-                  setRecoveryPickerOverride((prev) =>
-                    prev ? { ...prev, effort: nextEffort } : null,
-                  );
-                } else if (pendingCrossHarness) {
-                  setPendingEffort(nextEffort);
-                } else {
-                  onChangeEffort(nextEffort);
-                }
-              }}
-            />
-
-            {(() => {
-              if (isMobileTouch && isDictating) return null;
-              return (
-                <LocalPermissionPicker
-                  value={currentPerm}
-                  supportedModes={supportedPermModes}
-                  defaultSettingLevel={defaultSettingPerm}
-                  defaultSettingSource={defaultSettingSource}
-                  userGlobalDefault={userGlobalDefaultPerm}
-                  compact={isNarrowBar || isMobileTouch}
-                  ultraCompact={!isMobileTouch && barWidth < 380}
-                  disabled={isReadOnlyRoleLocked}
-                  disabledReason={
-                    isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
-                  }
-                  onChange={onChangePerm}
-                  onSaveGlobalDefault={onSaveGlobalDefaultPerm}
-                  onOpenSettings={onOpenPermissionSettings}
-                />
-              );
-            })()}
-
-            {(!useToolsForModes || showRunningActions) && (
-              <span className="cc-composer-sep" aria-hidden="true" />
-            )}
-            {!useToolsForModes && secondaryControls}
-          </div>
-
           <div className="cc-composer-tools-group">
-            {isMobileTouch && attachControl}
-
-            {isMobileTouch && (
-              <button
+            {attachControl}
+            <button
+              type="button"
+              className="cc-mini-btn v5-icon-pill-btn"
+              aria-label="引用目录、文件与会话"
+              onClick={() => insertTriggerAtCaret('@')}
+            >
+              <AtSignIcon size={16} />
+            </button>
+            <button
                 ref={quickSlashTriggerRef}
                 type="button"
                 className={`cc-mini-btn v5-icon-pill-btn ${quickPickerMode ? 'active' : ''}`}
@@ -4811,12 +4815,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   closeOverflowMenu(false);
                   setQuickPickerQuery('');
                   if (quickPickerMode) closeQuickPicker(false);
-                  else setQuickPickerMode('slash');
+                  else if (isMobileTouch) setQuickPickerMode('slash');
+                  else insertTriggerAtCaret('/');
                 }}
               >
                 <SlashBoxIcon size={16} />
-              </button>
-            )}
+            </button>
 
             {/* Active State Inline Indicators (never buried when active — visible on BOTH PC and Mobile!) */}
             {isDictating && (
@@ -4829,28 +4833,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <MicIcon size={12} />
                 <span>录音中</span>
               </button>
-            )}
-
-            {!isMobileTouch && stashes.length > 0 && (
-              <div className="v3-stash-wrap" ref={stashWrapRef}>
-                <button
-                  ref={stashTriggerRef}
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn has-stash"
-                  aria-label={`查看暂存草稿栈 (${stashes.length})`}
-                  data-tip={`已暂存 ${stashes.length} 条草稿`}
-                  data-kbd={formatShortcutForOs('⌘S')}
-                  onClick={() => {
-                    readLiveComposerDraft();
-                    if (stashMenuOpen) closeStashMenu(false);
-                    else setStashMenuOpen(true);
-                  }}
-                >
-                  <ArchiveIcon size={13} />
-                  <span className="v5-stash-count mono">{stashes.length}</span>
-                </button>
-                {renderDesktopStashPopover()}
-              </div>
             )}
 
             {/* Always-Available Structured '+' Tools Menu (Desktop structured popover / Mobile sheet) */}
@@ -4871,7 +4853,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 }}
               >
                 <MoreHorizontalIcon size={16} />
-                {!isMobileTouch && !isCompactBar && <span>工具</span>}
+                <span>工具</span>
               </button>
               {overflowOpen && !isMobileTouch && (
                 <div
@@ -5053,6 +5035,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               )}
             </div>
+            {!isMobileTouch && stashes.length > 0 && (
+              <div className="v3-stash-wrap" ref={stashWrapRef}>
+                <button
+                  ref={stashTriggerRef}
+                  type="button"
+                  className="cc-mini-btn v5-icon-pill-btn has-stash"
+                  aria-label={`查看暂存草稿栈 (${stashes.length})`}
+                  data-tip={`已暂存 ${stashes.length} 条草稿`}
+                  data-kbd={formatShortcutForOs('⌘S')}
+                  onClick={() => {
+                    readLiveComposerDraft();
+                    if (stashMenuOpen) closeStashMenu(false);
+                    else setStashMenuOpen(true);
+                  }}
+                >
+                  <ArchiveIcon size={13} />
+                  <span>暂存 <span className="v5-stash-count mono">{stashes.length}</span></span>
+                </button>
+                {renderDesktopStashPopover()}
+              </div>
+            )}
+
+            {!isMobileTouch && !isNarrowBar && stashes.length === 0 && (
+              <button type="button" className="cc-mini-btn" onClick={handleStashActionFromToolbar}>
+                <ArchiveIcon size={13} />
+                <span>暂存</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -5316,8 +5326,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 )}
                 <button
                   type="button"
-                  className={`v5-composer-icon-cta primary round ${mainSubmitting ? 'is-busy' : ''} ${!effectiveBusy && visuallyEmpty ? 'is-empty' : ''}`}
-                  disabled={effectiveBusy}
+                  className={`v5-composer-icon-cta primary v5-composer-labeled-cta ${mainSubmitting ? 'is-busy' : ''} ${!effectiveBusy && visuallyEmpty ? 'is-empty' : ''}`}
+                  disabled={effectiveBusy || visuallyEmpty}
                   aria-disabled={effectiveBusy || visuallyEmpty ? 'true' : undefined}
                   aria-busy={mainSubmitting ? 'true' : undefined}
                   onPointerDown={handleSubmitCtaPointerDown}
@@ -5337,6 +5347,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   ) : (
                     <ArrowUpIcon size={19} />
                   )}
+                  <span>{mainSubmitting ? '发送中…' : isMultiParallel ? '创建' : '发送'}</span>
                 </button>
               </>
             );
@@ -5403,12 +5414,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {showShortcutStrip && (
         <div className="cc-composer-hint-strip" aria-label="输入快捷提示">
           <div className="cc-composer-hint-triggers">
-            <button type="button" aria-label="引用目录、文件与会话" onClick={() => insertTriggerAtCaret('@')}>
-              @ 引用
-            </button>
-            <button type="button" aria-label="打开斜杠技能命令" onClick={() => insertTriggerAtCaret('/')}>
-              / 命令
-            </button>
             <button type="button" onClick={() => insertTriggerAtCaret('$')}>
               $ 技能
             </button>
@@ -5421,9 +5426,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ! 终端
               </button>
             )}
-            <button type="button" onClick={handleStashActionFromToolbar}>
-              {formatShortcutForOs('⌘S')} 暂存{stashes.length > 0 ? ` (${stashes.length})` : ''}
-            </button>
           </div>
           <span className="cc-composer-hint-kbd">
             {editingQueueId

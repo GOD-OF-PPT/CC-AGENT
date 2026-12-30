@@ -1406,7 +1406,10 @@ export function ModelPicker({
         </span>
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         {effectiveEffort && !isMulti && (
-          <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+          <span className="cc-model-effort-indicator">
+            <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+            <span>{EFFORT_SHORT_LABELS[effectiveEffort] ?? effectiveEffort}</span>
+          </span>
         )}
         <span className="v3-model-trigger-caret" aria-hidden="true">
           <ChevronDownIcon size={11} />
