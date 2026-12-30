@@ -71,6 +71,7 @@ import {
   type ThemePreset,
 } from '../../lib/theme';
 import {
+  ApiError,
   authApi,
   externalApi,
   formatHostOsShort,
@@ -87,6 +88,7 @@ import {
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
+  type QueueItemContent,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type SwitchPreflightResponse,
@@ -2121,27 +2123,6 @@ export function WorkbenchPage({
       saveThreadAttachmentsImmediate(submitThreadKey, remaining);
       if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(remaining);
     };
-    const restoreSubmittedDraft = (
-      p: string,
-      c: ComposerChipItem[],
-      a: ComposerAttachment[],
-    ) => {
-      const current = currentDraft();
-      if (current.prompt || current.chips.length) {
-        if (isStillOnSubmitThread()) showTransientNotice('上一条发送失败，已保留正在输入的新内容');
-        return;
-      }
-      saveThreadTextAndChips(submitThreadKey, p, c);
-      if (isStillOnSubmitThread()) {
-        setPrompt(p);
-        setChips(c);
-      }
-      if (current.attachments?.length === 0 && a.length > 0) {
-        saveThreadAttachmentsImmediate(submitThreadKey, a);
-        if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(a);
-      }
-    };
-
     const applyPlanForHarness = (
       text: string,
       targetHarness: HarnessKind,
@@ -2172,9 +2153,7 @@ export function WorkbenchPage({
         return false;
       }
       setError(null);
-      const savedPrompt = currentPrompt;
       const savedChips = [...chips];
-      const savedAttachments = [...attachments];
       const basePrompt =
         currentPrompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
       const effectiveTargetHarness = (opts.targetHarness ?? activeTask.harness) as HarnessKind;
@@ -2257,7 +2236,6 @@ export function WorkbenchPage({
           chips: savedChips.length > 0 ? savedChips : undefined,
           timestamp: new Date().toISOString(),
         });
-        clearSubmittedDraft();
       }
       try {
         const acceptChip = savedChips.find(
@@ -2345,9 +2323,7 @@ export function WorkbenchPage({
             );
           }
         }
-        if (!useOptimistic) {
-          clearSubmittedDraft();
-        }
+        clearSubmittedDraft();
         if (res.queued && isStillOnSubmitThread()) {
           showTransientNotice(activeHost?.online === false ? '已排队，等待宿主机上线' : '已加入排队');
         }
@@ -2382,9 +2358,9 @@ export function WorkbenchPage({
           );
         } else if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
-          restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         }
-        setError(formatUiError(err, '发送指令失败'));
+        if (err instanceof ApiError && ([0, 408, 429, 502, 503, 504].includes(err.status))) throw err;
+        if (isStillOnSubmitThread()) setError(formatUiError(err, '发送指令失败'));
         return false;
       } finally {
         if (useOptimisticQueue) {
@@ -2913,38 +2889,41 @@ export function WorkbenchPage({
     });
   }
 
+  async function handleRefreshComposerQueue(): Promise<ThreadQueueItem[]> {
+    if (!activeTask) return [];
+    const taskId = activeTask.id;
+    const snapshot = await tasksApi.listQueue(taskId);
+    applyAuthoritativeQueueSnapshot(taskId, snapshot.items, readQueueRevision(snapshot), {
+      notifyParent: true,
+    });
+    return queueSyncByTaskRef.current.get(taskId)?.items ?? snapshot.items;
+  }
+
   async function handleUpdateQueueItem(
     itemId: string,
     nextPrompt: string,
     nextChips?: ComposerChipItem[],
+    expectedContent?: QueueItemContent,
   ) {
-    if (!activeTask) return;
+    if (!activeTask) throw new Error('会话已切换');
     const taskId = activeTask.id;
-    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
-    const snapshot = queueItemsRef.current;
-    const optimistic = snapshot.map((item) =>
-      item.id === itemId
-        ? {
-            ...item,
-            prompt: nextPrompt,
-            ...(nextChips !== undefined ? { chips: nextChips } : {}),
-          }
-        : item,
-    );
     adjustInFlightQueueMutations(taskId, 1);
-    setError(null);
-    applyOptimisticQueueItems(taskId, optimistic);
     try {
       const res = await tasksApi.updateQueueItem(taskId, itemId, {
         prompt: nextPrompt,
         ...(nextChips !== undefined ? { chips: nextChips } : {}),
+        ...(expectedContent ? { expectedContent } : {}),
       });
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
+      if (res.item === null || (res.item === undefined && !res.items.some((item) => item.id === itemId))) {
+        throw new ApiError(409, '这条消息已离开队列');
+      }
     } catch (err) {
-      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      setError(err instanceof Error ? err.message : '更新排队项失败');
+      if (err instanceof ApiError && err.status === 409) {
+        await handleRefreshComposerQueue().catch(() => {});
+      }
       throw err;
     } finally {
       adjustInFlightQueueMutations(taskId, -1);
@@ -3299,18 +3278,20 @@ export function WorkbenchPage({
     }
   }
 
-  async function handlePromoteQueueItem(itemId: string) {
+  async function handlePromoteQueueItem(itemId: string, expectedContent?: QueueItemContent) {
     if (!activeTask) return;
     const taskId = activeTask.id;
     adjustInFlightQueueMutations(taskId, 1);
     setBusy(true);
     setError(null);
     try {
-      const res = await tasksApi.promoteQueueItem(taskId, itemId);
+      const res = expectedContent
+        ? await tasksApi.promoteQueueItem(taskId, itemId, expectedContent)
+        : await tasksApi.promoteQueueItem(taskId, itemId);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
-      showTransientNotice(
+      if (activeTaskIdRef.current === taskId) showTransientNotice(
         res.mode === 'native'
           ? '已无损插队注入当前回合'
           : res.mode === 'send'
@@ -3319,7 +3300,7 @@ export function WorkbenchPage({
       );
       void onRefreshDetail().catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : '插队执行失败');
+      if (!expectedContent && activeTaskIdRef.current === taskId) setError(err instanceof Error ? err.message : '插队执行失败');
       throw err;
     } finally {
       setBusy(false);
@@ -6914,6 +6895,7 @@ export function WorkbenchPage({
           onChangeAttachments={setAttachments}
           queueItems={prevQueueSyncTaskIdRef.current === activeTask?.id ? queueItems : []}
           queueReady={hasMatchedDetail}
+          onRefreshQueue={activeTask ? handleRefreshComposerQueue : undefined}
           onUpdateQueueItem={handleUpdateQueueItem}
           onReorderQueueIds={handleReorderQueueIds}
           onMergeQueueItems={handleMergeQueueItems}

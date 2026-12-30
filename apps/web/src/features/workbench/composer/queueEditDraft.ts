@@ -1,11 +1,13 @@
-import type { ComposerChipItem } from '../../../lib/api';
+import type { ComposerChipItem, QueueItemContent, ThreadQueueItem } from '../../../lib/api';
 
 export interface QueueEditDraft {
   threadKey: string;
   itemId: string;
   position: number;
   attachmentCount: number;
-  baseline: { prompt: string; chips: ComposerChipItem[] };
+  baseline: QueueItemContent;
+  pendingSave?: QueueItemContent;
+  suspended?: boolean;
   prompt: string;
   chips: ComposerChipItem[];
   originalSelection: { start: number; end: number; direction: 'forward' | 'backward' | 'none' };
@@ -41,4 +43,11 @@ export function persistQueueEditDraft(threadKey: string, draft: QueueEditDraft |
   } catch {
     // The draft remains available in this page when session storage is restricted.
   }
+}
+
+export function queueItemMatches(item: ThreadQueueItem, content: QueueItemContent): boolean {
+  const keys = (chips: ComposerChipItem[]) =>
+    chips.map(({ id, kind, label, value, snippet }) => [id, kind, label, value, snippet]);
+  return item.prompt === content.prompt &&
+    JSON.stringify(keys(item.chips ?? [])) === JSON.stringify(keys(content.chips));
 }

@@ -27,6 +27,7 @@ import type {
 import type { ThemePreset } from './theme';
 
 export type ComposerChipItem = ComposerChipPayload;
+export type QueueItemContent = { prompt: string; chips: ComposerChipItem[] };
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
 export type FileSearchMatch = WorktreeFileMatch;
@@ -143,18 +144,20 @@ export class ApiError extends Error {
   readonly body: unknown;
   readonly isTimeout?: boolean;
   readonly isNetwork?: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(
     status: number,
     message: string,
     body?: unknown,
-    opts?: { isTimeout?: boolean; isNetwork?: boolean },
+    opts?: { isTimeout?: boolean; isNetwork?: boolean; retryAfterMs?: number },
   ) {
     super(message);
     this.status = status;
     this.body = body;
     this.isTimeout = opts?.isTimeout;
     this.isNetwork = opts?.isNetwork;
+    this.retryAfterMs = opts?.retryAfterMs;
   }
 }
 
@@ -245,7 +248,11 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data);
+    const retryAfter = res.status === 429 ? res.headers.get('retry-after') : null;
+    const delay = retryAfter === null ? NaN : /^\d+$/.test(retryAfter)
+      ? Number(retryAfter) * 1000
+      : Date.parse(retryAfter) - Date.now();
+    throw new ApiError(res.status, msg, data, Number.isFinite(delay) ? { retryAfterMs: Math.max(0, delay) } : undefined);
   }
 
   return data as T;
@@ -1215,16 +1222,16 @@ export const tasksApi = {
     });
   },
   listQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean }>(
+    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
     );
   },
   updateQueueItem(
     id: string,
     itemId: string,
-    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number },
+    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number; expectedContent?: QueueItemContent },
   ) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<{ item?: ThreadQueueItem | null; items: ThreadQueueItem[]; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
@@ -1253,12 +1260,12 @@ export const tasksApi = {
       { method: 'DELETE' },
     );
   },
-  promoteQueueItem(id: string, itemId: string) {
+  promoteQueueItem(id: string, itemId: string, expectedContent?: QueueItemContent) {
     return apiFetch<{ sessionId: string; steered: boolean; mode: string; items: ThreadQueueItem[] }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/promote`,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ expectedContent }),
       },
     );
   },

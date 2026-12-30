@@ -234,7 +234,7 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     renderTray(baseItems);
     // On mobile, QueueTray starts collapsed as a single-line summary bar to protect reading space
     const collapseTrigger = container.querySelector<HTMLButtonElement>('.v3-queue-collapse-summary');
-    expect(collapseTrigger?.textContent).toContain('队列 2');
+    expect(collapseTrigger?.textContent).toContain('排队 2');
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
 
     act(() => {

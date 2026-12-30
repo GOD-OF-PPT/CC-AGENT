@@ -358,6 +358,7 @@ describe('S-1.2.1 Composer DOM: live textareaRef sync, atomic stash swap under q
           });
         },
         queueItems: overrides?.queueItems ?? [],
+        onUpdateQueueItem: vi.fn(async () => {}),
         onDeleteQueueItem: vi.fn(async () => {}),
         onPromoteQueueItem: vi.fn(async () => {}),
         onResumeQueue: vi.fn(async () => {}),
@@ -767,7 +768,8 @@ describe('S-1.2.1 Composer DOM: live textareaRef sync, atomic stash swap under q
         new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true }),
       );
     });
-    expect(h.getPrompt()).toBe('排队中的待执行指令');
+    expect(textarea.value).toBe('排队中的待执行指令');
+    expect(h.getPrompt()).toBe('');
     expect(h.container.querySelector('.v3-stash-pill')).toBeNull();
 
     // IME Guarded: keyCode 229 / isComposing Escape must NOT cancel queue edit mode
@@ -779,7 +781,8 @@ describe('S-1.2.1 Composer DOM: live textareaRef sync, atomic stash swap under q
         new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }),
       );
     });
-    expect(h.getPrompt()).toBe('排队中的待执行指令');
+    expect(textarea.value).toBe('排队中的待执行指令');
+    expect(h.getPrompt()).toBe('');
     expect(h.container.querySelector('.v3-stash-pill')).toBeNull();
 
     await act(async () => {

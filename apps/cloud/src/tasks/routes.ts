@@ -226,7 +226,13 @@ const sendMessageSchema = z.object({
     .optional(),
 });
 
+const queueItemContentSchema = z.object({
+  prompt: z.string().max(200_000),
+  chips: z.array(composerChipSchema).max(24),
+});
+
 const patchQueueItemSchema = z.object({
+  expectedContent: queueItemContentSchema.optional(),
   prompt: z.string().min(1).max(200_000).optional(),
   position: z.number().int().min(1).optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
@@ -1382,6 +1388,7 @@ export function createTaskRoutes(
     const parsed = patchQueueItemSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid queue item update' }, 400);
     const res = await sessionService.updateQueueItem(id, itemId, parsed.data);
+    if (res.conflict) return c.json({ ...res, error: res.conflict }, 409);
     return c.json(res);
   });
 
@@ -1400,6 +1407,9 @@ export function createTaskRoutes(
     const itemId = c.req.param('itemId');
     const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
     if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = z.object({ expectedContent: queueItemContentSchema.optional() })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid queue item comparison' }, 400);
     try {
       const res = await sessionService.promoteQueueItem(
         task,
@@ -1407,6 +1417,7 @@ export function createTaskRoutes(
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
+        parsed.data.expectedContent,
       );
       return c.json(res);
     } catch (err) {

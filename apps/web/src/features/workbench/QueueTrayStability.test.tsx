@@ -757,7 +757,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(onUpdateQueueItem).toHaveBeenCalledWith(q1.id, '修改后的排队指令', []);
+    expect(onUpdateQueueItem).toHaveBeenCalledWith(q1.id, '修改后的排队指令', [], { prompt: q1.prompt, chips: [] });
     expect(onError).toHaveBeenCalledWith(expect.stringContaining('网络错误'));
     expect(container.querySelector('.v3-composer-queue-edit-bar')).not.toBeNull();
 
@@ -1569,6 +1569,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(updateSpy).toHaveBeenCalledWith(TASK_RUNNING.id, q1.id, {
       prompt: '编辑后的排队项一',
       chips: [],
+      expectedContent: { prompt: q1.prompt, chips: [] },
     });
     expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
       '更新排队项网络失败',

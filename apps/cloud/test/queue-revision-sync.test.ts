@@ -342,6 +342,57 @@ describe('Cloud monotonic queueRevision synchronization', () => {
     }
   });
 
+  it('guards content edits per item while preserving queue order and attachments', async () => {
+    const ctx = await createQueueTestHarness('conditional-edit');
+    try {
+      const base = `/api/tasks/${ctx.taskId}`;
+      const citation = { id: 'ref-1', kind: 'file', label: 'README', value: 'README.md' };
+      const original = await ctx.reqJson<{ item: ThreadQueueItemPayload }>(`${base}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'Original',
+          chips: [citation],
+          attachments: [{ name: 'draft.txt', mimeType: 'text/plain', dataBase64: 'dGVzdA==' }],
+          dispatchMode: 'queue',
+        }),
+      });
+      const other = await ctx.reqJson<{ item: ThreadQueueItemPayload }>(`${base}/messages`, {
+        method: 'POST', body: JSON.stringify({ prompt: 'Other', dispatchMode: 'queue' }),
+      });
+      const target = `${base}/queue/${original.data.item.id}`;
+      const patch = (prompt: string) => ctx.reqJson<{
+        item: ThreadQueueItemPayload | null;
+        items: ThreadQueueItemPayload[];
+        queueRevision: number;
+        conflict?: string;
+      }>(target, {
+        method: 'PATCH',
+        body: JSON.stringify({ prompt, chips: [], expectedContent: { prompt: 'Original', chips: [citation] } }),
+      });
+
+      await ctx.reqJson(`${base}/queue/reorder`, {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds: [other.data.item.id, original.data.item.id] }),
+      });
+      const edits = await Promise.all([patch('First edit'), patch('Second edit')]);
+      const saved = edits.find((response) => response.status === 200);
+      const conflict = edits.find((response) => response.status === 409);
+      expect(saved?.data.item).toMatchObject({ position: 2, attachmentCount: 1 });
+      expect(saved?.data.item?.chips ?? []).toEqual([]);
+      expect(conflict?.data.conflict).toBe('changed');
+      expect(conflict?.data.queueRevision).toBe(saved?.data.queueRevision);
+      expect(conflict?.data.items[1]?.prompt).toBe(saved?.data.item?.prompt);
+
+      await ctx.reqJson(target, { method: 'DELETE' });
+      const absent = await patch('Do not overwrite');
+      expect(absent.status).toBe(409);
+      expect(absent.data.conflict).toBe('left_queue');
+      expect(absent.data.items.map((item) => item.id)).toEqual([other.data.item.id]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   it('advances queueRevision across update/delete/pause/resume mutations and holds steady on idempotent no-ops', async () => {
     const ctx = await createQueueTestHarness('mutations');
     try {

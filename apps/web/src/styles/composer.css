@@ -1016,3 +1016,77 @@
   white-space: nowrap;
   background: var(--raised);
 }
+
+.cc-composer-queue-receipt {
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--accent-soft) 60%, var(--raised));
+  border-bottom: 1px solid var(--entry-line);
+  color: var(--ink);
+}
+.cc-composer-queue-receipt > button { justify-self: start; }
+.cc-queue-latest-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 7em;
+  overflow: auto;
+}
+@media (max-width: 860px) {
+  .cc-composer-queue-receipt .cc-mini-btn { min-height: 44px; }
+}
+
+.cc-ide-composer .v3-queue-tray {
+  width: 100%;
+  max-width: 752px;
+  margin-inline: auto;
+}
+.v3-queue-collapse-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.v3-queue-disclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  list-style: none;
+  cursor: pointer;
+}
+.v3-queue-disclosure > summary::-webkit-details-marker { display: none; }
+.v3-queue-disclosure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  padding-block: 4px;
+}
+.v3-queue-attachment-count {
+  color: var(--dim);
+  font-size: var(--fs-xs, 12px);
+  white-space: nowrap;
+}
+.cc-composer-pod .cc-composer-bar .cc-edit-reference {
+  gap: 8px;
+  overflow: visible;
+}
+.cc-composer-pod .cc-composer-bar.is-editing-queue-bar .cc-composer-left {
+  margin-inline-start: 0;
+  padding-inline-start: 5px;
+}
+.cc-composer-parameters.is-touch .cc-model-effort-indicator .v5-signal-bars {
+  display: inline-block;
+}
+@media (max-width: 860px) {
+  .cc-ide-composer .v3-queue-tray :is(.v3-queue-disclosure > summary, .v3-queue-text.is-expandable) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .cc-ide-composer .v3-queue-tray .v3-queue-row:not(:has(.v3-queue-disclosure[open])) {
+    flex-wrap: nowrap;
+  }
+  .cc-ide-composer .v3-queue-tray .v3-queue-row:not(:has(.v3-queue-disclosure[open])) .v3-queue-actions {
+    width: auto;
+    flex: none;
+    margin-inline-start: 0;
+    padding-inline-start: 0;
+  }
+}
