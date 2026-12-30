@@ -48,6 +48,8 @@ interface ApprovalCardProps {
   onBusyChange?: (busy: boolean) => void;
 }
 
+const APPROVAL_LOADING_DELAY_MS = 150;
+
 function formatApprovalAge(iso: string | null | undefined): { label: string; isStale: boolean } | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
@@ -73,24 +75,37 @@ export function ApprovalCard({
   const [note, setNote] = useState('');
   const [emptyNoteHint, setEmptyNoteHint] = useState(false);
   const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | null>(null);
+  const [showLoadingDecision, setShowLoadingDecision] = useState<ApprovalDecisionKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
   const cardRef = useRef<HTMLElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const focusTimerRef = useRef<number | null>(null);
+  const loadingTimerRef = useRef<number | null>(null);
+  const inFlightRef = useRef(false);
   const cmdCopy = useCopyFeedback(1600);
   const rawCopy = useCopyFeedback(1600);
   const busy = activeDecision !== null;
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
+  const clearLoadingTimer = () => {
+    if (loadingTimerRef.current !== null) {
+      window.clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+  };
+
   // Reset local state if card instance is ever reused for a different approval ID without keying
   useEffect(() => {
+    clearLoadingTimer();
+    inFlightRef.current = false;
     setShowNote(false);
     setShowRawJson(false);
     setNote('');
     setEmptyNoteHint(false);
     setActiveDecision(null);
+    setShowLoadingDecision(null);
     setError(null);
     setAlreadyResolvedHint(false);
   }, [approval.id]);
@@ -103,6 +118,7 @@ export function ApprovalCard({
     () => () => {
       onBusyChangeRef.current?.(false);
       if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+      if (loadingTimerRef.current !== null) window.clearTimeout(loadingTimerRef.current);
     },
     [],
   );
@@ -122,18 +138,26 @@ export function ApprovalCard({
   }, [approval.rawInputJson]);
 
   async function act(decision: ApprovalDecisionKind) {
-    if (busy) return;
+    if (busy || inFlightRef.current) return;
     if (decision === 'deny_with_note' && !note.trim()) {
       setEmptyNoteHint(true);
       noteInputRef.current?.focus();
       return;
     }
+    const noteSnapshot = decision === 'deny_with_note' ? note.trim() : undefined;
+    inFlightRef.current = true;
     setActiveDecision(decision);
+    setShowLoadingDecision(null);
+    clearLoadingTimer();
+    loadingTimerRef.current = window.setTimeout(() => {
+      loadingTimerRef.current = null;
+      if (inFlightRef.current) setShowLoadingDecision(decision);
+    }, APPROVAL_LOADING_DELAY_MS);
     setError(null);
     setAlreadyResolvedHint(false);
     setEmptyNoteHint(false);
     try {
-      await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
+      await onDecide(approval.id, decision, noteSnapshot);
       setShowNote(false);
       setNote('');
     } catch (err) {
@@ -148,6 +172,9 @@ export function ApprovalCard({
         ),
       );
     } finally {
+      clearLoadingTimer();
+      inFlightRef.current = false;
+      setShowLoadingDecision(null);
       setActiveDecision(null);
     }
   }
@@ -291,7 +318,10 @@ export function ApprovalCard({
             <button
               type="button"
               className="cc-md-file-chip mono"
-              onClick={() => onOpenFilePath(approval.filePath!)}
+              disabled={busy}
+              onClick={() => {
+                if (!busy && !inFlightRef.current) onOpenFilePath(approval.filePath!);
+              }}
             >
               <FileTextIcon size={11} /> {approval.filePath}
             </button>
@@ -375,7 +405,7 @@ export function ApprovalCard({
                 type="button"
                 variant="danger"
                 size="sm"
-                loading={activeDecision === 'deny'}
+                loading={showLoadingDecision === 'deny'}
                 loadingLabel={isOptimizationMergeReview ? '驳回中…' : '拒绝中…'}
                 disabled={busy}
                 onClick={() => void act('deny')}
@@ -389,6 +419,7 @@ export function ApprovalCard({
                 aria-expanded={showNote}
                 disabled={busy}
                 onClick={() => {
+                  if (busy || inFlightRef.current) return;
                   if (showNote) {
                     setShowNote(false);
                     setEmptyNoteHint(false);
@@ -406,7 +437,7 @@ export function ApprovalCard({
               type="button"
               variant="primary"
               size="sm"
-              loading={activeDecision === 'allow_once'}
+              loading={showLoadingDecision === 'allow_once'}
               loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
               disabled={busy}
               onClick={() => void act('allow_once')}
@@ -423,7 +454,9 @@ export function ApprovalCard({
                   className="cc-input"
                   aria-label={isOptimizationMergeReview ? '驳回原因' : '拒绝原因'}
                   value={note}
+                  disabled={busy}
                   onChange={(e) => {
+                    if (busy || inFlightRef.current) return;
                     setNote(e.target.value);
                     if (emptyNoteHint && e.target.value.trim()) setEmptyNoteHint(false);
                   }}
@@ -451,7 +484,7 @@ export function ApprovalCard({
                   type="button"
                   variant="danger"
                   size="sm"
-                  loading={activeDecision === 'deny_with_note'}
+                  loading={showLoadingDecision === 'deny_with_note'}
                   loadingLabel="发送中…"
                   disabled={busy || !note.trim()}
                   onClick={() => void act('deny_with_note')}

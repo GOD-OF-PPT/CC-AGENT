@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import {
   BrainIcon,
   CheckIcon,
@@ -73,6 +73,8 @@ export interface SettingsModalProps {
   onOpenSubscriptionBoard?: () => void;
   onLogout?: () => Promise<void> | void;
   onToast?: (msg: string) => void;
+  /** Lets global shortcuts delegate close requests through the dirty-state guard. */
+  closeRequestRef?: MutableRefObject<(() => void) | null>;
 }
 
 const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
@@ -126,6 +128,7 @@ export function SettingsModal({
   onOpenSubscriptionBoard,
   onLogout,
   onToast,
+  closeRequestRef,
 }: SettingsModalProps) {
   const isMobileTouch = useIsMobileTouch();
   const [wtProjId, setWtProjId] = useState<string>('');
@@ -172,6 +175,20 @@ export function SettingsModal({
   const requestClose = useCallback(() => {
     requestActionWithDirtyGuard(onClose);
   }, [requestActionWithDirtyGuard, onClose]);
+
+  useEffect(() => {
+    if (!closeRequestRef) return;
+    if (!open) {
+      closeRequestRef.current = null;
+      return;
+    }
+    closeRequestRef.current = requestClose;
+    return () => {
+      if (closeRequestRef.current === requestClose) {
+        closeRequestRef.current = null;
+      }
+    };
+  }, [open, requestClose, closeRequestRef]);
 
   useBackDismiss(open, requestClose, 'settings-modal');
 
@@ -903,6 +920,8 @@ export function SettingsModal({
                             setRefreshingCatalogKey('all');
                             try {
                               await onRefreshModels();
+                            } catch {
+                              // App handler already surfaced a friendly toast for the failure.
                             } finally {
                               setRefreshingCatalogKey(null);
                             }
@@ -953,6 +972,8 @@ export function SettingsModal({
                                         setRefreshingCatalogKey(key);
                                         try {
                                           await onRefreshModels(cat.hostId, cat.harness);
+                                        } catch {
+                                          // App handler already surfaced a friendly toast for the failure.
                                         } finally {
                                           setRefreshingCatalogKey((cur) => (cur === key ? null : cur));
                                         }

@@ -1010,6 +1010,21 @@ export class LearningAndEvolutionService {
     string,
     Promise<{ syncedCount: number; syncedPaths: string[]; skillsRefreshed: boolean }>
   >();
+  private readonly pendingDerivedSyncRepairs = new Set<string>();
+  private readonly recentAiDistillBatches = new Map<
+    string,
+    {
+      state: {
+        sessionId: string;
+        taskId: string;
+        episodeIds: string[];
+        triagedEpisodeIds: Set<string>;
+        mcpWriteCount: number;
+      };
+      settling: boolean;
+      settledAt: number;
+    }
+  >();
   private readonly distillTimers = new Map<string, NodeJS.Timeout>();
   private readonly autoBootstrappedProjectIds = new Set<string>();
   private foundationLoopTimer: NodeJS.Timeout | null = null;
@@ -4752,14 +4767,14 @@ export class LearningAndEvolutionService {
       .filter((l) => l.scope === 'global' && l.status !== 'archived')
       .map(
         (l) =>
-          `- [global/${l.category}/${l.kind}] \`${l.slug}\` (id=${l.id}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
+          `- [global/${cleanText(l.category, 32)}/${cleanText(l.kind, 16)}] \`${cleanText(l.slug, 80)}\` (id=${cleanText(l.id, 64)}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
       )
       .join('\n');
     const existingProject = opts.existingLearnings
       .filter((l) => l.scope === 'project' && l.status !== 'archived')
       .map(
         (l) =>
-          `- [project/${l.category}/${l.kind}] \`${l.slug}\` (id=${l.id}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
+          `- [project/${cleanText(l.category, 32)}/${cleanText(l.kind, 16)}] \`${cleanText(l.slug, 80)}\` (id=${cleanText(l.id, 64)}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
       )
       .join('\n');
 
@@ -4769,7 +4784,11 @@ export class LearningAndEvolutionService {
           string,
           unknown
         >;
-        const proj = typeof arc.projectName === 'string' && arc.projectName ? arc.projectName : ep.projectId || 'unknown';
+        const rawProject =
+          typeof arc.projectName === 'string' && arc.projectName
+            ? arc.projectName
+            : ep.projectId || 'unknown';
+        const proj = cleanText(rawProject, 120);
         const initialGoal = cleanText(
           typeof arc.initialGoal === 'string' ? arc.initialGoal : ep.userExcerpt,
           180,
@@ -4786,7 +4805,10 @@ export class LearningAndEvolutionService {
               .slice(0, 2)
           : [];
         const files = Array.isArray(arc.touchedFiles)
-          ? (arc.touchedFiles as unknown[]).map((x) => String(x)).slice(0, 4)
+          ? (arc.touchedFiles as unknown[])
+              .map((x) => cleanText(String(x), 180))
+              .filter(Boolean)
+              .slice(0, 4)
           : [];
         const candObj =
           arc.candidateLesson && typeof arc.candidateLesson === 'object'
@@ -4794,11 +4816,15 @@ export class LearningAndEvolutionService {
             : null;
         const candRule =
           typeof candObj?.strippedRule === 'string' ? cleanText(candObj.strippedRule, 160) : '';
+        const boundaryDimension =
+          typeof candObj?.boundaryDimension === 'string'
+            ? cleanText(candObj.boundaryDimension, 60)
+            : '';
         return [
-          `### Episode ${idx + 1}: \`${ep.id}\` (project=${proj}, scopeHint=${ep.scopeHint}, signal=${ep.signalType}, weight=${ep.signalWeight}, depth=${ep.iterationDepth})`,
+          `### Episode ${idx + 1}: \`${cleanText(ep.id, 64)}\` (project=${proj}, scopeHint=${cleanText(String(ep.scopeHint ?? ''), 32)}, signal=${cleanText(String(ep.signalType ?? ''), 32)}, weight=${ep.signalWeight}, depth=${ep.iterationDepth})`,
           `- 初始诉求/摘录: ${initialGoal}`,
           ...(interventions.length > 0 ? [`- 用户纠偏/追问: ${interventions.join(' ｜ ')}`] : []),
-          ...(candRule ? [`- Solver 轨迹末微反思候选: [${String(candObj?.boundaryDimension ?? '')}] ${candRule}`] : []),
+          ...(candRule ? [`- Solver 轨迹末微反思候选: [${boundaryDimension}] ${candRule}`] : []),
           ...(resolution ? [`- 收尾状态: ${resolution}`] : []),
           ...(commits.length > 0 ? [`- 关联提交: ${commits.join('; ')}`] : []),
           ...(files.length > 0 ? [`- 涉及文件: ${files.join(', ')}`] : []),
@@ -5033,6 +5059,59 @@ export class LearningAndEvolutionService {
       : null;
   }
 
+  private aiDistillBatchKey(taskId?: string | null, sessionId?: string | null): string | null {
+    if (!taskId || !sessionId) return null;
+    return `${taskId}::${sessionId}`;
+  }
+
+  private rememberAiDistillBatch(
+    state: {
+      sessionId: string;
+      taskId: string;
+      episodeIds: string[];
+      triagedEpisodeIds: Set<string>;
+      mcpWriteCount: number;
+    },
+    settling: boolean,
+  ): void {
+    const key = this.aiDistillBatchKey(state.taskId, state.sessionId);
+    if (!key) return;
+    const existing = this.recentAiDistillBatches.get(key);
+    if (existing && existing.state === state) {
+      existing.settling = settling;
+      existing.settledAt = Date.now();
+      this.recentAiDistillBatches.delete(key);
+      this.recentAiDistillBatches.set(key, existing);
+    } else {
+      this.recentAiDistillBatches.set(key, { state, settling, settledAt: Date.now() });
+    }
+    while (this.recentAiDistillBatches.size > 16) {
+      const oldest = this.recentAiDistillBatches.keys().next().value;
+      if (!oldest) break;
+      this.recentAiDistillBatches.delete(oldest);
+    }
+  }
+
+  private findAiDistillBatchFor(
+    source: Pick<RecordLearningInput, 'sourceTaskId' | 'sourceSessionId'>,
+  ): {
+    state: {
+      sessionId: string;
+      taskId: string;
+      episodeIds: string[];
+      triagedEpisodeIds: Set<string>;
+      mcpWriteCount: number;
+    };
+    phase: 'active' | 'settling' | 'settled';
+  } | null {
+    const active = this.activeDistillFor(source);
+    if (active) return { state: active, phase: 'active' };
+    const key = this.aiDistillBatchKey(source.sourceTaskId, source.sourceSessionId);
+    const recent = key ? this.recentAiDistillBatches.get(key) : undefined;
+    if (!recent) return null;
+    return { state: recent.state, phase: recent.settling ? 'settling' : 'settled' };
+  }
+
   private async handleAiDistillTurnSettled(info: {
     hostId: string;
     taskId: string;
@@ -5044,20 +5123,25 @@ export class LearningAndEvolutionService {
     if (!state || state.sessionId !== info.sessionId || state.taskId !== info.taskId) return;
 
     this.activeAiDistillState = null;
+    // Keep recognizing this batch while settlement is running (and briefly after) so late
+    // same-session MCP marks remain pending-gated, batch-scoped and idempotent.
+    this.rememberAiDistillBatch(state, true);
     const now = new Date();
 
-    // Only this session's MCP writes establish progress. Other callers may also change the queue.
-    const explicitlyTriaged = state.triagedEpisodeIds.size;
     const pending = await this.db
       .select({ id: learningEpisodes.id })
       .from(learningEpisodes)
       .where(and(inArray(learningEpisodes.id, state.episodeIds), eq(learningEpisodes.status, 'pending')));
+    // Re-read progress after the pending query so late same-batch marks accepted during the
+    // settlement window still count toward this batch's receipt.
+    const explicitlyTriaged = state.triagedEpisodeIds.size;
+    const mcpWriteCount = state.mcpWriteCount;
     const progress = `已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料，保留待炼 ${pending.length} 条`;
     const detail = {
       episodeCount: state.episodeIds.length,
       explicitlyTriaged,
       remainingPending: pending.length,
-      mcpWriteCount: state.mcpWriteCount,
+      mcpWriteCount,
       executor: state.actualExecutor,
     };
 
@@ -5065,7 +5149,7 @@ export class LearningAndEvolutionService {
       info.status === 'idle' &&
       state.episodeIds.length > 0 &&
       explicitlyTriaged === 0 &&
-      state.mcpWriteCount === 0;
+      mcpWriteCount === 0;
 
     if ((info.status === 'failed' || isZeroToolNoOp) && state.retryCount < state.maxRetries) {
       const failedHostKey = state.actualExecutor.channelId
@@ -5130,6 +5214,7 @@ export class LearningAndEvolutionService {
           retryCount: state.retryCount + 1,
           actor: state.actor,
         }).catch(() => {});
+        this.rememberAiDistillBatch(state, false);
         return;
       }
     }
@@ -5158,6 +5243,7 @@ export class LearningAndEvolutionService {
         targetId: state.sessionId,
         detail: { ...detail, preservedPending: true },
       });
+      this.rememberAiDistillBatch(state, false);
       return;
     }
 
@@ -5196,6 +5282,7 @@ export class LearningAndEvolutionService {
         actor: state.actor,
       }).catch(() => {});
     }
+    this.rememberAiDistillBatch(state, false);
   }
 
   private async countLearnings(projectId: string | null) {
@@ -6224,27 +6311,39 @@ export class LearningAndEvolutionService {
       }
     }
 
-    const state = this.activeDistillFor(opts);
-    const episodeRows = await this.db
-      .update(learningEpisodes)
-      .set({
-        status: nextStatus,
-        ...(Array.isArray(opts.learningItemIds) ? { learningItemIdsJson: canonicalLearningIds } : {}),
-        distilledAt: now,
-      })
-      .where(
-        and(
-          inArray(learningEpisodes.id, ids),
-          state ? eq(learningEpisodes.status, 'pending') : undefined,
-        ),
-      )
-      .returning();
-
-    if (state && state === this.activeAiDistillState) {
-      const triaged = episodeRows.filter((ep) => state.episodeIds.includes(ep.id));
-      for (const ep of triaged) state.triagedEpisodeIds.add(ep.id);
-      if (triaged.length > 0) state.mcpWriteCount += 1;
+    const batchMatch = this.findAiDistillBatchFor(opts);
+    const batchState = batchMatch?.state ?? null;
+    const batchEpisodeIds = batchState ? new Set(batchState.episodeIds) : null;
+    const scopedIds = batchEpisodeIds ? ids.filter((id) => batchEpisodeIds.has(id)) : ids;
+    const ignoredOutOfBatchCount = batchEpisodeIds ? ids.length - scopedIds.length : 0;
+    let episodeRows: LearningEpisodeRow[] = [];
+    if (scopedIds.length > 0) {
+      episodeRows = await this.db
+        .update(learningEpisodes)
+        .set({
+          status: nextStatus,
+          ...(Array.isArray(opts.learningItemIds)
+            ? { learningItemIdsJson: canonicalLearningIds }
+            : {}),
+          distilledAt: now,
+        })
+        .where(
+          and(
+            inArray(learningEpisodes.id, scopedIds),
+            batchState ? eq(learningEpisodes.status, 'pending') : undefined,
+          ),
+        )
+        .returning();
     }
+
+    if (batchState && (batchMatch?.phase === 'active' || batchMatch?.phase === 'settling')) {
+      const triaged = episodeRows.filter((ep) => batchState.episodeIds.includes(ep.id));
+      for (const ep of triaged) batchState.triagedEpisodeIds.add(ep.id);
+      if (triaged.length > 0) batchState.mcpWriteCount += 1;
+    }
+
+    const idempotentNoOp =
+      Boolean(batchState) && scopedIds.length > 0 && episodeRows.length === 0;
 
     if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && episodeRows.length > 0) {
       const incomingEvidence: LearningEvidenceItem[] = episodeRows.map((ep) => {
@@ -6279,11 +6378,25 @@ export class LearningAndEvolutionService {
       action: 'learning.episodes_consumed',
       targetType: 'learning_episode',
       targetId: ids[0] ?? 'batch',
-      detail: { count: episodeRows.length, status: nextStatus, learningItemIds: canonicalLearningIds },
+      detail: {
+        count: episodeRows.length,
+        status: nextStatus,
+        learningItemIds: canonicalLearningIds,
+        ...(ignoredOutOfBatchCount > 0 ? { ignoredOutOfBatchCount } : {}),
+        ...(idempotentNoOp ? { idempotent: true } : {}),
+      },
     });
 
     const counts = await this.countEpisodes();
-    return { ok: true, updatedCount: episodeRows.length, status: nextStatus, counts };
+    return {
+      ok: true,
+      updatedCount: episodeRows.length,
+      status: nextStatus,
+      counts,
+      ...(batchState ? { batchScoped: true } : {}),
+      ...(ignoredOutOfBatchCount > 0 ? { ignoredOutOfBatchCount } : {}),
+      ...(idempotentNoOp ? { idempotent: true } : {}),
+    };
   }
 
   private buildPersonalProjectAgentsMd(projectName: string, globalItems: LearningItemView[]): string {
@@ -6295,7 +6408,7 @@ export class LearningAndEvolutionService {
     const lines: string[] = [
       PERSONAL_AUTO_BOOTSTRAP_MARKER,
       '',
-      `# ${projectName} — Personal Engineering Rules & Assistant Profile`,
+      `# ${neutralizeEmbeddedSlashCommands(projectName)} — Personal Engineering Rules & Assistant Profile`,
       '',
       'Bootstrapped automatically by CC-AGENT Self-Evolution Foundation (`AGENTS.md` is Single Source of Truth; synced automatically to `CLAUDE.md` and `GEMINI.md`).',
       '',
@@ -6727,7 +6840,7 @@ export class LearningAndEvolutionService {
     const totalDims = SELF_EVOLUTION_AUDIT_DIMENSIONS.length;
     const lines: string[] = [
       `### CC-AGENT 自优化遥测摘要（System 2 · 基于自进化底座驱动 · 窗口 72 小时 · 第 #${automationRunCount + 1} 轮巡检）`,
-      `- **目标项目**: ${signals.projectName ?? 'CC-AGENT'} (\`${signals.projectId ?? 'auto'}\`)`,
+      `- **目标项目**: ${neutralizeEmbeddedSlashCommands(signals.projectName ?? 'CC-AGENT')} (\`${neutralizeEmbeddedSlashCommands(signals.projectId ?? 'auto')}\`)`,
       `- **本轮轮换审计维度 [${signals.auditDimension.index + 1}/${totalDims}]**: ${neutralizeEmbeddedSlashCommands(signals.auditDimension.title)}`,
       `  - ${neutralizeEmbeddedSlashCommands(signals.auditDimension.focusHint)}`,
       `- **自进化底座统计 (System 1)**: 全局记忆 ${signals.globalCounts.total} 条（个人风格 ${signals.globalCounts.personaStyle} · 人类表达转译 ${signals.globalCounts.expressionDefect} · 工程盲区护栏 ${signals.globalCounts.defectGuardrail} · 跨项目技能 ${signals.globalCounts.portableSkill}）· 待洗炼物料 ${signals.episodeCounts.pending} 条`,
@@ -6811,6 +6924,13 @@ export class LearningAndEvolutionService {
     return lines.join('\n');
   }
 
+  private derivedSyncRepairKey(
+    project: Pick<ProjectRow, 'hostId' | 'id' | 'repoPath'>,
+    targetPath: string,
+  ): string {
+    return `${project.hostId}::${project.id}::${project.repoPath}::${targetPath}`;
+  }
+
   private async syncLearningToHost(
     project: ProjectRow,
     targetPath: string,
@@ -6876,15 +6996,22 @@ export class LearningAndEvolutionService {
         }
         const merged = mergeLearningFragmentIntoAgentsMd(existingOnDisk, normalizedInput);
         if (!merged.changed) {
-          return {
-            writtenToHost: false,
-            syncedFiles: [],
-            skillsRefreshed: false,
-            diskContentSnapshot: existingOnDisk,
-            note: 'AGENTS.md already contains this fragment; no write performed',
-          };
+          const repairKey = this.derivedSyncRepairKey(project, targetPath);
+          if (!this.pendingDerivedSyncRepairs.has(repairKey)) {
+            return {
+              writtenToHost: false,
+              syncedFiles: [],
+              skillsRefreshed: false,
+              diskContentSnapshot: existingOnDisk,
+              note: 'AGENTS.md already contains this fragment; no write performed',
+            };
+          }
+          // Retry after a partial derived-sync failure: AGENTS.md is already converged, so
+          // resend it and let the host fill only missing/stale CLAUDE.md/GEMINI.md targets.
+          contentToWrite = merged.content;
+        } else {
+          contentToWrite = merged.content;
         }
-        contentToWrite = merged.content;
       } else if (isPointerStub || (isSkillTarget && !hasValidSkillFrontmatter(normalizedInput))) {
         // Never overwrite a curated `.agents/rules/*.md` or `.agents/skills/*/SKILL.md` file with
         // a 1-line pointer stub or a frontmatter-less skill fragment.
@@ -6942,25 +7069,33 @@ export class LearningAndEvolutionService {
           diskContentSnapshot = mergedSkill.content;
         }
       }
-      const writeRes = await this.hub.requestHost<{
-        path: string;
-        relPath: string;
-        size: number;
-        syncedFiles?: string[];
-      }>(
-        project.hostId,
-        createWSFrame<GitLearningWriteCommand>('git.learning.write', {
-          scope: 'project',
-          repoPath: project.repoPath,
-          relPath: targetPath,
-          content: contentToWrite,
-          ...(targetPath === 'AGENTS.md' ? { syncRuleTargets: ['CLAUDE.md', 'GEMINI.md'] } : {}),
-        }),
-        15_000,
-      );
-      writtenToHost = true;
-      if (Array.isArray(writeRes?.syncedFiles)) {
-        syncedFiles.push(...writeRes.syncedFiles);
+      const repairKey =
+        targetPath === 'AGENTS.md' ? this.derivedSyncRepairKey(project, targetPath) : null;
+      try {
+        const writeRes = await this.hub.requestHost<{
+          path: string;
+          relPath: string;
+          size: number;
+          syncedFiles?: string[];
+        }>(
+          project.hostId,
+          createWSFrame<GitLearningWriteCommand>('git.learning.write', {
+            scope: 'project',
+            repoPath: project.repoPath,
+            relPath: targetPath,
+            content: contentToWrite,
+            ...(targetPath === 'AGENTS.md' ? { syncRuleTargets: ['CLAUDE.md', 'GEMINI.md'] } : {}),
+          }),
+          15_000,
+        );
+        writtenToHost = true;
+        if (repairKey) this.pendingDerivedSyncRepairs.delete(repairKey);
+        if (Array.isArray(writeRes?.syncedFiles)) {
+          syncedFiles.push(...writeRes.syncedFiles);
+        }
+      } catch (err) {
+        if (repairKey) this.pendingDerivedSyncRepairs.add(repairKey);
+        throw err;
       }
     } else {
       const readRes = await this.hub
@@ -7425,6 +7560,9 @@ export class LearningAndEvolutionService {
           updatedAt: now,
         })
         .where(eq(learningItems.id, id));
+      // Approving a proposed global rule must enforce the 4/5/5 Turn-1 core slot budget,
+      // demoting overflow items to domain_triggered before syncing/status reporting.
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
       this.hostGlobalSyncDigest.clear();
       const res = await this.syncGlobalLearningsToAllOnlineHosts({ force: true });
       syncOutcome = {
@@ -7516,6 +7654,9 @@ export class LearningAndEvolutionService {
       .where(eq(learningItems.id, id));
 
     const isGlobal = existing.scope === 'global' || !existing.projectId;
+    if (isGlobal && status === 'applied') {
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
+    }
     const cleanedHosts: string[] = [];
     if (isGlobal) {
       this.hostGlobalSyncDigest.clear();

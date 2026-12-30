@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { ContextService } from '../src/context/service.js';
-import { hostEvents, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
+import { hostEvents, projects, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
 import { PushService } from '../src/push/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { SessionService } from '../src/sessions/service.js';
@@ -374,11 +374,17 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     });
     projectId = p1.data.id;
 
-    const p2 = await apiJson<{ id: string }>('/api/projects', {
-      method: 'POST',
-      body: { hostId: offlineHostId, name: 'offline-app', repoPath: 'E:/repos/offline-app', defaultBranch: 'main' },
+    // Offline project fixture: POST /api/projects now rejects offline hosts with 503,
+    // so seed the row directly to exercise offline workflow/supervisor guards.
+    const db = server.dbHandle.db;
+    offlineProjectId = 'prj_wf_offline_app';
+    await db.insert(projects).values({
+      id: offlineProjectId,
+      hostId: offlineHostId,
+      name: 'offline-app',
+      repoPath: 'E:/repos/offline-app',
+      defaultBranch: 'main',
     });
-    offlineProjectId = p2.data.id;
   });
 
   afterAll(async () => {

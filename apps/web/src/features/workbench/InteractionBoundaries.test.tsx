@@ -264,6 +264,127 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     act(() => root.unmount());
   });
 
+  it('WS1: ApprovalCard locks note/file interactions during submit, delays loading UI 150ms, and never loses the draft on failure', async () => {
+    vi.useFakeTimers();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    const onDecide = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_res, rej) => {
+            rejectFirst = rej;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((res) => {
+            resolveSecond = res;
+          }),
+      );
+    const onOpenFile = vi.fn();
+    const setInputValue = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    try {
+      act(() => {
+        root.render(
+          <ApprovalCard
+            approval={makeApproval({
+              id: 'apr_busy_draft',
+              title: '高危迁移脚本',
+              filePath: 'src/migrate.ts',
+            })}
+            onDecide={onDecide}
+            onOpenFilePath={onOpenFile}
+          />,
+        );
+      });
+      const noteToggle = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes('附说明拒绝'),
+      )!;
+      act(() => noteToggle.click());
+      const noteInput = container.querySelector<HTMLInputElement>('input.cc-input')!;
+      act(() => setInputValue(noteInput, '先备份再执行'));
+      const fileBtn = container.querySelector<HTMLButtonElement>('button.cc-md-file-chip')!;
+      const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes('发送拒绝'),
+      )!;
+
+      act(() => {
+        sendBtn.click();
+      });
+      expect(onDecide).toHaveBeenCalledTimes(1);
+      expect(onDecide).toHaveBeenLastCalledWith('apr_busy_draft', 'deny_with_note', '先备份再执行');
+      expect(noteInput.disabled).toBe(true);
+      expect(fileBtn.disabled).toBe(true);
+      // Immediate lock, but 0-150ms silent window must not flash loading text/spinner.
+      expect(container.textContent).not.toContain('发送中…');
+      expect(container.querySelector('.cc-btn-spinner')).toBeNull();
+
+      act(() => {
+        fileBtn.click();
+        setInputValue(noteInput, '提交中篡改');
+      });
+      expect(onOpenFile).not.toHaveBeenCalled();
+      expect(noteInput.value).toBe('先备份再执行');
+
+      act(() => {
+        vi.advanceTimersByTime(149);
+      });
+      expect(container.textContent).not.toContain('发送中…');
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(container.textContent).toContain('发送中…');
+      expect(container.querySelector('.cc-btn-spinner')).toBeTruthy();
+
+      // 504 failure unlocks in place and preserves the original draft.
+      await act(async () => {
+        rejectFirst(
+          new ApiError(504, '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。'),
+        );
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain('超时');
+      expect(noteInput.disabled).toBe(false);
+      expect(fileBtn.disabled).toBe(false);
+      expect(noteInput.value).toBe('先备份再执行');
+
+      // Quick retry succeeds in 50ms: loading UI never appears or resurrects after settle.
+      act(() => {
+        sendBtn.click();
+      });
+      expect(onDecide).toHaveBeenCalledTimes(2);
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      await act(async () => {
+        resolveSecond();
+        await Promise.resolve();
+      });
+      expect(container.textContent).not.toContain('发送中…');
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(container.textContent).not.toContain('发送中…');
+      expect(container.querySelector('input.cc-input')).toBeNull();
+
+      act(() => {
+        fileBtn.click();
+      });
+      expect(onOpenFile).toHaveBeenCalledWith('src/migrate.ts');
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
   it('WS1: QuestionCard distinguishes skipped, readonly_pending, expired_unanswered, and real answered receipts', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1351,6 +1472,51 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       act(() => prompt()!.querySelector<HTMLButtonElement>('.cc-btn-danger')!.click());
       expect(modal().textContent).not.toContain('经理执行计划');
       expect(modal().querySelector('textarea')).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('routes the global ⌘, shortcut through SettingsModal dirty-state protection instead of dropping edits', async () => {
+    const App = await mockWorkbench([]);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const dialog = () => container.querySelector<HTMLElement>('[aria-label="设置与宿主机控制"]');
+    const pressSettingsShortcut = () =>
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: ',',
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    try {
+      await act(async () => { root.render(<App />); });
+      // Clean open -> shortcut toggles open; clean close -> shortcut closes normally.
+      act(() => { pressSettingsShortcut(); });
+      expect(dialog()).toBeTruthy();
+      act(() => { pressSettingsShortcut(); });
+      expect(dialog()).toBeNull();
+
+      // Re-open, edit a preference, then press ⌘, -> must surface discard confirmation, keeping modal mounted.
+      act(() => { pressSettingsShortcut(); });
+      const dndCheckbox = container.querySelector<HTMLInputElement>('#dnd-toggle')!;
+      expect(dndCheckbox).toBeTruthy();
+      act(() => { dndCheckbox.click(); });
+      act(() => { pressSettingsShortcut(); });
+      expect(dialog()).toBeTruthy();
+      expect(document.body.querySelector('.v3-confirm-modal-backdrop')?.textContent).toContain(
+        '放弃当前未保存的设置？',
+      );
+      const stayBtn = Array.from(
+        document.body.querySelectorAll<HTMLButtonElement>('.v3-confirm-modal-backdrop button'),
+      ).find((b) => b.textContent?.includes('留在此页'))!;
+      act(() => { stayBtn.click(); });
+      expect(document.body.querySelector('.v3-confirm-modal-backdrop')).toBeNull();
+      expect(dialog()).toBeTruthy();
+      expect(container.querySelector<HTMLInputElement>('#dnd-toggle')!.checked).toBe(true);
     } finally {
       act(() => root.unmount());
       vi.unstubAllGlobals();

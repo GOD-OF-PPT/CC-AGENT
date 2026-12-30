@@ -382,6 +382,110 @@ describe('Custom Model Channels Web UI & Quota Isolation', () => {
     vi.restoreAllMocks();
   });
 
+  it('maps channel probe, toggle, save, and delete failures through formatUiError friendly Chinese guidance', async () => {
+    const probeSpy = vi.spyOn(modelChannelsApi, 'probe').mockResolvedValue({
+      ok: false,
+      latencyMs: 88,
+      discoveredModels: [],
+      error: 'Host offline',
+      executedVia: 'host:hst_mac',
+    });
+    const updateSpy = vi.spyOn(modelChannelsApi, 'update').mockRejectedValue(new Error('Internal Server Error'));
+    const createSpy = vi.spyOn(modelChannelsApi, 'create').mockRejectedValue(new Error('raw backend failure'));
+    const removeSpy = vi.spyOn(modelChannelsApi, 'remove').mockRejectedValue(new Error('delete exploded'));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <ModelChannelsPanel
+          hosts={[SAMPLE_HOST]}
+          channels={[...SAMPLE_CHANNELS]}
+          onChanged={vi.fn(async () => {})}
+        />,
+      );
+    });
+
+    const errorText = () => container.querySelector('.cc-banner-error')?.textContent ?? '';
+    const openRouterCard = () => container.querySelector('[data-testid="channel-card-openrouter"]')!;
+
+    // 1. Quick probe rejected by host response -> friendly localized cause instead of raw res.error.
+    const probeBtn = Array.from(openRouterCard().querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('测试连通'),
+    )!;
+    await act(async () => {
+      probeBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(probeSpy).toHaveBeenCalled();
+    expect(errorText()).toContain('渠道「OpenRouter」探测未通过');
+    expect(errorText()).toContain('离线');
+    expect(errorText()).not.toContain('Host offline');
+
+    // 2. Toggle failure -> friendly fallback rather than raw Error.message.
+    const toggleBtn = Array.from(openRouterCard().querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('停用'),
+    )!;
+    await act(async () => {
+      toggleBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateSpy).toHaveBeenCalled();
+    expect(errorText()).toContain('更新渠道「OpenRouter」状态失败');
+    expect(errorText()).toContain('请稍后重试');
+    expect(errorText()).not.toContain('Internal Server Error');
+
+    // 3. Delete failure -> friendly localized guidance.
+    const deleteBtn = Array.from(openRouterCard().querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === '删除',
+    )!;
+    act(() => {
+      deleteBtn.click();
+    });
+    expect(deleteBtn.textContent?.trim()).toBe('确认删除？');
+    await act(async () => {
+      deleteBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(removeSpy).toHaveBeenCalled();
+    expect(errorText()).toContain('删除渠道「OpenRouter」失败');
+    expect(errorText()).toContain('请确认宿主机在线与权限后重试');
+    expect(errorText()).not.toContain('delete exploded');
+
+    // 4. Save failure -> friendly fallback with recovery guidance.
+    const addBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('+ 添加自定义渠道'),
+    )!;
+    act(() => {
+      addBtn.click();
+    });
+    const ollamaPreset = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-channel-preset-chips button'),
+    ).find((b) => b.textContent?.includes('本地 Ollama'))!;
+    act(() => {
+      ollamaPreset.click();
+    });
+    const submitBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('创建并启用渠道'),
+    )!;
+    await act(async () => {
+      submitBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(createSpy).toHaveBeenCalled();
+    expect(errorText()).toContain('保存模型渠道失败');
+    expect(errorText()).toContain('请检查必填项与网络连接后重试');
+    expect(errorText()).not.toContain('raw backend failure');
+
+    act(() => root.unmount());
+  });
+
   it('renders Factory Droid subscription account dual-pool quotas in ModelChannelsPanel and ModelPicker', () => {
     const droidAcc1: ModelChannelItem = {
       id: 'ch_droid_acc1',

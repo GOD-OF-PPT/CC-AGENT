@@ -681,5 +681,67 @@ describe('Backward History Pagination (External Byte-Range, Managed Tasks & Resu
       expect(histPage.data.events.map((e) => e.id)).toEqual(expectedPrev20.map((e) => e.id));
       expect(histPage.data.hasMore).toBe(true);
     });
+
+    it('paginates extreme single-message delta runs with bounded windows instead of scanning all host events', async () => {
+      await server.dbHandle.db.insert(tasks).values({
+        id: 't_extreme_delta_run',
+        projectId: 'prj_hist_test',
+        hostId: liveHostId,
+        title: 'Extreme Single Message Delta Run',
+        description: '10k delta chunks',
+        status: 'running',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'high',
+      });
+      const baseMs = Date.parse('2026-12-24T00:00:00Z');
+      const deltaRows: Array<typeof hostEvents.$inferInsert> = Array.from({ length: 10_000 }, (_, idx) => ({
+        id: `ev_dr_${idx + 1}`,
+        hostId: liveHostId,
+        seq: 800_000 + idx + 1,
+        sessionId: 'ses_dr_1',
+        taskId: 't_extreme_delta_run',
+        eventType: 'message',
+        payloadJson: { role: 'assistant', text: 'x', delta: true },
+        createdAt: new Date(baseMs + idx),
+      }));
+      for (let i = 0; i < deltaRows.length; i += 500) {
+        await server.dbHandle.db.insert(hostEvents).values(deltaRows.slice(i, i + 500));
+      }
+
+      const firstRes = await apiJson<{
+        events: Array<{ id: string; payload: { text?: string } }>;
+        eventsPagination: { hasMore: boolean; nextCursor: string | null };
+      }>('/api/tasks/t_extreme_delta_run?eventsLimit=10');
+      expect(firstRes.status).toBe(200);
+      expect(firstRes.data.events.length).toBeLessThanOrEqual(10);
+      expect(firstRes.data.events.length).toBeGreaterThan(0);
+      expect(firstRes.data.eventsPagination.hasMore).toBe(true);
+      expect(firstRes.data.eventsPagination.nextCursor).toBeTruthy();
+
+      const collected: Array<{ id: string; payload: { text?: string } }> = [...firstRes.data.events];
+      let cursor = firstRes.data.eventsPagination.nextCursor;
+      let hops = 0;
+      while (cursor && hops < 20) {
+        hops += 1;
+        const page = await apiJson<{
+          kind: 'events';
+          events: Array<{ id: string; payload: { text?: string } }>;
+          hasMore: boolean;
+          nextCursor: string | null;
+        }>(
+          `/api/tasks/t_extreme_delta_run/history?before=${encodeURIComponent(cursor)}&limit=10`,
+        );
+        expect(page.status).toBe(200);
+        expect(page.data.kind).toBe('events');
+        expect(page.data.events.length).toBeLessThanOrEqual(10);
+        collected.unshift(...page.data.events);
+        cursor = page.data.hasMore ? page.data.nextCursor : null;
+      }
+      expect(cursor).toBeNull();
+      expect(hops).toBeLessThanOrEqual(20);
+      expect(new Set(collected.map((e) => e.id)).size).toBe(collected.length);
+      expect(collected.map((e) => e.payload.text ?? '').join('')).toBe('x'.repeat(10_000));
+    });
   });
 });

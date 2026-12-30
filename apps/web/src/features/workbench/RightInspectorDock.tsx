@@ -945,6 +945,8 @@ export function RightInspectorDock({
     setLedgerNotesOpen(false);
     setLedgerNotesDraft('');
     setLedgerNotesLoadedForTask(null);
+    setLedgerGoalOpen(false);
+    setLedgerGoalDraft('');
     setRootPathLabel(defaultRootLabel);
     if (activeTab === 'files') {
       void loadDirectory('');
@@ -1167,9 +1169,15 @@ export function RightInspectorDock({
       !isFinePointerDevice() &&
       draftRange &&
       draftRange.filePath === filePath &&
+      draftRange.side === side &&
       !draftRange.endLine &&
       draftRange.startLine !== lineNum;
-    if ((shiftKey || touchRangeExtend) && draftRange && draftRange.filePath === filePath) {
+    if (
+      (shiftKey || touchRangeExtend) &&
+      draftRange &&
+      draftRange.filePath === filePath &&
+      draftRange.side === side
+    ) {
       const norm = normalizeLineRange(draftRange.startLine, lineNum);
       setDraftRange({ filePath, startLine: norm.startLine, endLine: norm.endLine, side });
     } else if (
@@ -3003,17 +3011,23 @@ export function RightInspectorDock({
                               const lineNum = ln.newLine || ln.oldLine || 0;
                               const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
                               const lineNotes = lineNum
-                                ? fileComments.filter((c) => (c.endLine ?? c.lineNumber) === lineNum)
+                                ? fileComments.filter(
+                                    (c) =>
+                                      (c.side === 'old' ? 'old' : 'new') === side &&
+                                      (c.endLine ?? c.lineNumber) === lineNum,
+                                  )
                                 : [];
                               const inSelectedRange = Boolean(
                                 draftRange &&
                                   draftRange.filePath === f.path &&
+                                  draftRange.side === side &&
                                   lineNum >= draftRange.startLine &&
                                   lineNum <= (draftRange.endLine ?? draftRange.startLine),
                               );
                               const isDraftAnchorEnd = Boolean(
                                 draftRange &&
                                   draftRange.filePath === f.path &&
+                                  draftRange.side === side &&
                                   lineNum === (draftRange.endLine ?? draftRange.startLine) &&
                                   lineNum > 0,
                               );

@@ -7,7 +7,7 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, inArray, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -549,12 +549,27 @@ export function computeFindingFingerprint(
   return crypto.createHash('sha256').update(basis).digest('hex').slice(0, 20);
 }
 
-export function extractStructuredFindingsFromText(
+export type StructuredFindingsParseStatus =
+  | 'parsed'
+  | 'empty_output'
+  | 'missing_block'
+  | 'invalid_json'
+  | 'no_valid_entries';
+
+export interface StructuredFindingsParseResult {
+  status: StructuredFindingsParseStatus;
+  items: ParsedOptimizationFindingInput[];
+  rawEntryCount: number;
+}
+
+export function parseStructuredFindingsFromText(
   rawText: string,
   tagName: 'OPTIMIZATION_FINDINGS_JSON' | 'DEFERRED_FINDINGS_JSON',
   defaultDimension = 'detail-and-boundary-completeness',
-): ParsedOptimizationFindingInput[] {
-  if (!rawText) return [];
+): StructuredFindingsParseResult {
+  if (!rawText || !rawText.trim()) {
+    return { status: 'empty_output', items: [], rawEntryCount: 0 };
+  }
   const tryParseJsonArray = (rawBody: string): unknown[] | null => {
     let jsonBody = rawBody.trim();
     const fenceMatch = jsonBody.match(/```(?:[a-z0-9_-]+)?\s*([\s\S]*?)```/i);
@@ -580,10 +595,12 @@ export function extractStructuredFindingsFromText(
   };
 
   let parsed: unknown[] | null = null;
+  let sawBlock = false;
   const openTag = `<${tagName}>`;
   const closeTag = `</${tagName}>`;
   const openIdx = rawText.toUpperCase().indexOf(openTag.toUpperCase());
   if (openIdx >= 0) {
+    sawBlock = true;
     const bodyStart = openIdx + openTag.length;
     const closeIdx = rawText.toUpperCase().indexOf(closeTag.toUpperCase(), bodyStart);
     parsed = tryParseJsonArray(
@@ -600,9 +617,12 @@ export function extractStructuredFindingsFromText(
     ];
     for (const re of fencePatterns) {
       const m = rawText.match(re);
-      if (m?.[1]) {
-        parsed = tryParseJsonArray(m[1]);
-        if (parsed) break;
+      if (m) {
+        sawBlock = true;
+        if (m[1]) {
+          parsed = tryParseJsonArray(m[1]);
+          if (parsed) break;
+        }
       }
     }
   }
@@ -626,7 +646,13 @@ export function extractStructuredFindingsFromText(
       }
     }
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) {
+    return {
+      status: sawBlock ? 'invalid_json' : 'missing_block',
+      items: [],
+      rawEntryCount: 0,
+    };
+  }
 
   const validSurfaces = new Set<OptimizationFindingSurface>([
     'ui_ux',
@@ -731,7 +757,22 @@ export function extractStructuredFindingsFromText(
       filePaths,
     });
   }
-  return out;
+  if (parsed.length > 0 && out.length === 0) {
+    return {
+      status: 'no_valid_entries',
+      items: [],
+      rawEntryCount: parsed.length,
+    };
+  }
+  return { status: 'parsed', items: out, rawEntryCount: parsed.length };
+}
+
+export function extractStructuredFindingsFromText(
+  rawText: string,
+  tagName: 'OPTIMIZATION_FINDINGS_JSON' | 'DEFERRED_FINDINGS_JSON',
+  defaultDimension = 'detail-and-boundary-completeness',
+): ParsedOptimizationFindingInput[] {
+  return parseStructuredFindingsFromText(rawText, tagName, defaultDimension).items;
 }
 
 function convertScanFindingToParsedInput(
@@ -1449,6 +1490,66 @@ export class ProjectSelfOptimizationEngine {
     }
   }
 
+  /**
+   * Discards a candidate worktree task using the `finishTask` cleanup receipt.
+   * Only writes `cancelled` when cleanup succeeds; otherwise keeps the task out of the
+   * cancelled state, marks it failed and persists the cleanup diagnostics for operators.
+   */
+  private async discardCandidateTaskForCleanup(
+    task: TaskRow,
+    reasonTag: string,
+  ): Promise<{ ok: boolean; error: string | null }> {
+    const now = new Date();
+    let cleanupError: string | null = null;
+    if (this.taskService && task.mode === 'worktree') {
+      try {
+        const finishRes = await this.taskService.finishTask(
+          task,
+          'discard',
+          undefined,
+          'system:project-optimizer',
+        );
+        if (finishRes && finishRes.ok === false) {
+          cleanupError = 'TaskService.finishTask returned ok=false';
+        } else if (finishRes?.result?.cleaned === false) {
+          cleanupError = 'Host did not confirm worktree cleanup (cleaned=false)';
+        }
+      } catch (err) {
+        cleanupError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (cleanupError) {
+      const prevSourceRef =
+        task.sourceRefJson && typeof task.sourceRefJson === 'object'
+          ? (task.sourceRefJson as Record<string, unknown>)
+          : {};
+      await this.db
+        .update(tasks)
+        .set({
+          status: 'failed',
+          sourceRefJson: sanitizePgValue({
+            ...prevSourceRef,
+            cleanupFailed: true,
+            cleanupFailureTag: reasonTag,
+            cleanupError: cleanupError.slice(0, 300),
+            cleanupFailedAt: now.toISOString(),
+          }) as Record<string, unknown>,
+          updatedAt: now,
+        })
+        .where(eq(tasks.id, task.id))
+        .catch(() => {});
+      return { ok: false, error: cleanupError };
+    }
+
+    await this.db
+      .update(tasks)
+      .set({ status: 'cancelled', updatedAt: now })
+      .where(eq(tasks.id, task.id))
+      .catch(() => {});
+    return { ok: true, error: null };
+  }
+
   private serializeConfig(
     row: ProjectOptimizationConfigRow,
     project: ProjectRow,
@@ -1940,6 +2041,7 @@ export class ProjectSelfOptimizationEngine {
           continue;
         }
 
+        let cleanupFailure: string | null = null;
         if (run.candidateTaskId) {
           const [candTask] = await this.db
             .select()
@@ -1948,20 +2050,19 @@ export class ProjectSelfOptimizationEngine {
             .limit(1);
           if (candTask) {
             await this.releaseCandidateSessions(candTask, 'optimizer_stale_reconcile');
-            if (
-              this.taskService &&
-              candTask.mode === 'worktree' &&
-              this.hub.isHostOnline(candTask.hostId)
-            ) {
-              await this.taskService
-                .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+            if (this.taskService && candTask.mode === 'worktree') {
+              const cleanup = await this.discardCandidateTaskForCleanup(
+                candTask,
+                'optimizer_stale_reconcile',
+              );
+              if (!cleanup.ok) cleanupFailure = cleanup.error;
+            } else {
+              await this.db
+                .update(tasks)
+                .set({ status: 'cancelled', updatedAt: new Date() })
+                .where(eq(tasks.id, candTask.id))
                 .catch(() => {});
             }
-            await this.db
-              .update(tasks)
-              .set({ status: 'cancelled', updatedAt: new Date() })
-              .where(eq(tasks.id, candTask.id))
-              .catch(() => {});
           }
         }
 
@@ -2035,20 +2136,30 @@ export class ProjectSelfOptimizationEngine {
             ...(settledStages.length > 0
               ? { stagesJson: sanitizePgValue(settledStages) as OptimizationStageRecord[] }
               : {}),
-            summary: isDiscoveryRun
-              ? sessionDead
-                ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
-                : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
-              : sessionDead
-                ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
-                : isMultiAgent
-                  ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
-                  : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
+            summary: `${
+              isDiscoveryRun
+                ? sessionDead
+                  ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
+                  : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
+                : sessionDead
+                  ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
+                  : isMultiAgent
+                    ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
+                    : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁'
+            }${cleanupFailure ? `；沙箱回收失败（${cleanupFailure.slice(0, 160)}），任务未标记取消并已保留诊断` : ''}`,
             gateReportJson: sanitizePgValue(
               stripEphemeralGateFields({
                 ...gateReportObj,
                 interrupted: true,
                 sessionStatus: ses?.status ?? 'missing',
+                ...(cleanupFailure
+                  ? {
+                      cleanupFailure: {
+                        at: nowDate.toISOString(),
+                        error: cleanupFailure.slice(0, 300),
+                      },
+                    }
+                  : {}),
               }),
             ) as Record<string, unknown>,
             completedAt: nowDate,
@@ -2346,10 +2457,10 @@ export class ProjectSelfOptimizationEngine {
         .where(
           and(
             eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
-            inArray(projectOptimizationFindings.status, ['open', 'in_progress']),
+            eq(projectOptimizationFindings.status, 'open'),
+            lt(projectOptimizationFindings.attemptCount, 3),
           ),
-        )
-        .limit(300),
+        ),
       this.db
         .select({
           id: projectOptimizationRuns.id,
@@ -2971,20 +3082,19 @@ export class ProjectSelfOptimizationEngine {
         );
       candidates = rows.slice(0, 3);
     } else {
-      const openRows = await this.db
+      // Apply the actionable condition (attemptCount < 3) in SQL BEFORE any candidate cap so
+      // paused findings can never push claimable findings out of the candidate window.
+      const eligible = await this.db
         .select()
         .from(projectOptimizationFindings)
         .where(
           and(
             eq(projectOptimizationFindings.canonicalRepoKey, opts.canonicalRepoKey),
             eq(projectOptimizationFindings.status, 'open'),
+            lt(projectOptimizationFindings.attemptCount, 3),
           ),
         )
-        .orderBy(asc(projectOptimizationFindings.createdAt))
-        .limit(80);
-
-      // Anti-poison guard: skip findings that already failed >= 3 unattended gate attempts
-      const eligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3);
+        .orderBy(asc(projectOptimizationFindings.createdAt));
       const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
 
       if (opts.featureNode) {
@@ -3789,18 +3899,28 @@ export class ProjectSelfOptimizationEngine {
         .limit(1);
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
+      let cleanupFailure: string | null = null;
       if (!createdRunRow && createdTask) {
         await this.releaseCandidateSessions(createdTask, 'discovery_launch_failed');
         if (this.taskService && createdTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(createdTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            createdTask,
+            'discovery_launch_failed',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, createdTask.id))
             .catch(() => {});
         }
-        await this.db
-          .update(tasks)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(tasks.id, createdTask.id))
-          .catch(() => {});
+      }
+      if (cleanupFailure) {
+        const baseMsg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+        throw new Error(
+          `隔离沙箱启动失败且工作树回收失败（${cleanupFailure.slice(0, 200)}）：${baseMsg}`,
+        );
       }
       throw launchErr;
     } finally {
@@ -3866,19 +3986,54 @@ export class ProjectSelfOptimizationEngine {
           ? prevReport.discoveryPrompt
           : null;
 
-      const fullText =
+      let fullText = '';
+      let textExtractionFailed = false;
+      if (info.status !== 'failed') {
+        try {
+          fullText = await this.extractSessionFullAssistantText(
+            info.taskId,
+            info.sessionId ?? run.sessionId ?? null,
+          );
+        } catch {
+          textExtractionFailed = true;
+        }
+      }
+      const parsedOutcome =
+        info.status === 'failed' || textExtractionFailed
+          ? null
+          : parseStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
+      const discoveryOutcomeStatus:
+        | 'parsed'
+        | 'session_failed'
+        | 'text_extraction_failed'
+        | StructuredFindingsParseStatus =
         info.status === 'failed'
-          ? ''
-          : await this.extractSessionFullAssistantText(
-              info.taskId,
-              info.sessionId ?? run.sessionId ?? null,
-            ).catch(() => '');
+          ? 'session_failed'
+          : textExtractionFailed
+            ? 'text_extraction_failed'
+            : (parsedOutcome?.status ?? 'empty_output');
 
-      // 1-time fallback retry when broad discovery fails or emits 0-byte empty output
+      const discoveryOutcomeLabel =
+        discoveryOutcomeStatus === 'session_failed'
+          ? '执行异常'
+          : discoveryOutcomeStatus === 'empty_output'
+            ? '空输出'
+            : discoveryOutcomeStatus === 'text_extraction_failed'
+              ? '输出文本提取失败'
+              : discoveryOutcomeStatus === 'missing_block'
+                ? '缺少结构化问题块'
+                : discoveryOutcomeStatus === 'invalid_json'
+                  ? '结构化问题块 JSON 无法解析'
+                  : discoveryOutcomeStatus === 'no_valid_entries'
+                    ? '结构化问题块无可解析条目'
+                    : '输出异常';
+
+      // 1-time fallback retry when broad discovery fails, emits empty output, or has no
+      // extractable structured findings block (a valid empty array `[]` is NOT retried)
       const shouldRetryDiscovery =
         Boolean(project && execProject && candTask && savedPrompt) &&
         retryCount < 1 &&
-        (info.status === 'failed' || fullText.trim().length === 0) &&
+        discoveryOutcomeStatus !== 'parsed' &&
         this.hub.isHostOnline(candTask!.hostId);
 
       if (shouldRetryDiscovery && project && execProject && candTask && savedPrompt) {
@@ -3898,8 +4053,8 @@ export class ProjectSelfOptimizationEngine {
           const nextSlotKey = nextExec
             ? `${execProject.hostId}::${nextExec.harness.toLowerCase()}::${nextExec.channelId || 'native'}::${nextExec.model.toLowerCase()}`
             : null;
-          const allowSameSlotOnEmpty = info.status !== 'failed' && fullText.trim().length === 0;
-          if ((!nextExec || nextSlotKey === failedSlotKey) && allowSameSlotOnEmpty) {
+          const allowSameSlotRetry = info.status !== 'failed';
+          if ((!nextExec || nextSlotKey === failedSlotKey) && allowSameSlotRetry) {
             nextExec = await this.resolveExecutorForRole({
               role: 'scanner',
               cfg,
@@ -3907,7 +4062,7 @@ export class ProjectSelfOptimizationEngine {
               explicitCrossHostIds: new Set<string>(),
             }).catch(() => null);
           }
-          if (nextExec && (allowSameSlotOnEmpty || nextSlotKey !== failedSlotKey)) {
+          if (nextExec && (allowSameSlotRetry || nextSlotKey !== failedSlotKey)) {
             await this.releaseCandidateSessions(candTask, 'discovery_retry');
             const retryStarted = await this.sessionService.startSessionForTask(
               candTask,
@@ -3938,8 +4093,9 @@ export class ProjectSelfOptimizationEngine {
                   ...prevReport,
                   runKind: 'broad_discovery',
                   discoveryRetryCount: retryCount + 1,
+                  lastDiscoveryOutcome: discoveryOutcomeStatus,
                 }) as Record<string, unknown>,
-                summary: `全仓深度扫描遭遇${info.status === 'failed' ? '执行异常' : '空输出'}，已自动切换 ${nextExec.harness}/${nextExec.model} 重试…`,
+                summary: `全仓深度扫描遭遇${discoveryOutcomeLabel}，已自动切换 ${nextExec.harness}/${nextExec.model} 重试…`,
               })
               .where(eq(projectOptimizationRuns.id, run.id));
             return;
@@ -3947,28 +4103,62 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      let cleanupFailure: string | null = null;
       if (candTask) {
         await this.releaseCandidateSessions(candTask, 'discovery_turn_settled');
         if (this.taskService && candTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            candTask,
+            'discovery_turn_settled',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, candTask.id))
             .catch(() => {});
         }
       }
 
       const now = new Date();
+      const aiSummary = this.compactAssistantExcerpt(fullText);
 
-      if (info.status === 'failed' || !project) {
+      if (discoveryOutcomeStatus !== 'parsed' || !project) {
+        const finalFailureKind =
+          discoveryOutcomeStatus !== 'parsed'
+            ? discoveryOutcomeStatus
+            : 'project_missing';
+        const failureSummary =
+          finalFailureKind === 'session_failed'
+            ? '全仓深度扫描会话异常失败，既有问题池未受影响'
+            : finalFailureKind === 'project_missing'
+              ? '全仓深度扫描对应项目已不存在，既有问题池未受影响'
+              : finalFailureKind === 'empty_output'
+                ? `全仓深度扫描未完成：连续输出为空${retryCount > 0 ? `（已重试 ${retryCount} 次仍未取得有效结果）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                : finalFailureKind === 'text_extraction_failed'
+                  ? `全仓深度扫描未完成：输出文本提取失败${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，既有问题池保持完好`
+                  : finalFailureKind === 'missing_block'
+                    ? `全仓深度扫描未完成：未输出 <OPTIMIZATION_FINDINGS_JSON> 结构化问题块${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                    : finalFailureKind === 'invalid_json'
+                      ? `全仓深度扫描未完成：结构化问题块 JSON 无法解析${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                      : `全仓深度扫描未完成：结构化问题块无可解析条目${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`;
         await this.db
           .update(projectOptimizationRuns)
           .set({
             status: 'gate_failed',
-            summary: '全仓深度扫描会话异常失败，既有问题池未受影响',
+            summary: failureSummary,
             gateReportJson: sanitizePgValue({
               runKind: 'broad_discovery',
-              sessionFailed: true,
+              sessionFailed: finalFailureKind === 'session_failed',
+              discoveryFailureKind: finalFailureKind,
+              discoveryFailureReason: failureSummary,
               discoveredFindingsCount: 0,
               discoveryRetryCount: retryCount,
+              ...(aiSummary ? { aiSummary } : {}),
+              ...(cleanupFailure
+                ? { cleanupFailure: { at: now.toISOString(), error: cleanupFailure.slice(0, 300) } }
+                : {}),
             }) as Record<string, unknown>,
             completedAt: now,
           })
@@ -3976,8 +4166,7 @@ export class ProjectSelfOptimizationEngine {
         return;
       }
 
-      const aiSummary = this.compactAssistantExcerpt(fullText);
-      const parsed = extractStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
+      const parsed = parsedOutcome?.items ?? [];
       const repoKey = canonicalProjectRepoKey(project);
       const ingested = await this.ingestParsedFindings({
         projectId: project.id,
@@ -4002,7 +4191,7 @@ export class ProjectSelfOptimizationEngine {
           ? `全仓深度扫描完成：新入池 ${ingested.insertedCount} 项待优化问题（${surfaceDesc || '多维度'}）${ingested.skippedDuplicates > 0 ? `，自动去重 ${ingested.skippedDuplicates} 项` : ''}`
           : ingested.skippedDuplicates > 0
             ? `全仓深度扫描完成：识别 ${ingested.skippedDuplicates} 项问题均已在问题池或近期已解决（零重复入池）`
-            : '全仓深度扫描完成：未解析出新的结构化问题条目（既有问题池保持完好）';
+            : '全仓深度扫描完成：本次检查未发现需入池的问题（合法零发现，既有问题池保持完好）';
 
       await this.db
         .update(projectOptimizationRuns)
@@ -4010,12 +4199,17 @@ export class ProjectSelfOptimizationEngine {
           status: 'clean_noop',
           gateReportJson: sanitizePgValue({
             runKind: 'broad_discovery',
+            discoveryOutcome: 'parsed',
+            parsedEntryCount: parsedOutcome?.rawEntryCount ?? 0,
             discoveredFindingsCount: ingested.insertedCount,
             skippedDuplicates: ingested.skippedDuplicates,
             bySurface: ingested.bySurface,
             insertedFindingIds: ingested.insertedIds,
             discoveryRetryCount: retryCount,
             ...(aiSummary ? { aiSummary } : {}),
+            ...(cleanupFailure
+              ? { cleanupFailure: { at: now.toISOString(), error: cleanupFailure.slice(0, 300) } }
+              : {}),
           }) as Record<string, unknown>,
           summary,
           completedAt: now,
@@ -4064,18 +4258,20 @@ export class ProjectSelfOptimizationEngine {
     if (activeRun) return false;
 
     const repoKey = canonicalProjectRepoKey(project);
-    const openRows = await this.db
-      .select({ attemptCount: projectOptimizationFindings.attemptCount })
+    // Filter attemptCount < 3 in SQL BEFORE the low-watermark cap; otherwise a prefix of
+    // paused attemptCount >= 3 rows could hide later actionable findings and cause extra refills.
+    const actionableOpenRows = await this.db
+      .select({ id: projectOptimizationFindings.id })
       .from(projectOptimizationFindings)
       .where(
         and(
           eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
           eq(projectOptimizationFindings.status, 'open'),
+          lt(projectOptimizationFindings.attemptCount, 3),
         ),
       )
-      .limit(20);
-    const actionableOpen = openRows.filter((r) => (r.attemptCount ?? 0) < 3).length;
-    if (actionableOpen >= BACKLOG_LOW_WATERMARK) return false;
+      .limit(BACKLOG_LOW_WATERMARK);
+    if (actionableOpenRows.length >= BACKLOG_LOW_WATERMARK) return false;
 
     const [latestDiscovery] = await this.db
       .select({ createdAt: projectOptimizationRuns.createdAt })
@@ -4771,18 +4967,28 @@ export class ProjectSelfOptimizationEngine {
       if (!createdRunRow && claimedFindings.length > 0) {
         await this.releaseClaimedFindings(runId, '隔离沙箱启动失败，已释放认领问题').catch(() => {});
       }
+      let cleanupFailure: string | null = null;
       if (!createdRunRow && createdCandidateTask) {
         await this.releaseCandidateSessions(createdCandidateTask, 'optimizer_launch_failed');
         if (this.taskService && createdCandidateTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(createdCandidateTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            createdCandidateTask,
+            'optimizer_launch_failed',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, createdCandidateTask.id))
             .catch(() => {});
         }
-        await this.db
-          .update(tasks)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(tasks.id, createdCandidateTask.id))
-          .catch(() => {});
+      }
+      if (cleanupFailure) {
+        const baseMsg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+        throw new Error(
+          `隔离沙箱启动失败且工作树回收失败（${cleanupFailure.slice(0, 200)}）：${baseMsg}`,
+        );
       }
       throw launchErr;
     } finally {

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -16,6 +16,7 @@ import {
   hostEvents,
   projects,
   sessions,
+  taskHandoffContracts,
   tasks,
   type PreparedHandoffRecord,
   type StagedSwitchState,
@@ -26,6 +27,7 @@ import type { ContextService } from '../context/service.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { GithubService } from '../github/routes.js';
 import { buildRawImageResponse } from '../lib/workspaceFilePath.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { handoffContractInputSchema, mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import {
@@ -54,6 +56,163 @@ import {
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
+type HostEventRow = typeof hostEvents.$inferSelect;
+interface TaskEventCursorKey {
+  createdAt: Date | string;
+  seq: number | bigint;
+}
+
+const WIRE_TAIL_MIN_RAW_ROWS = 4000;
+const WIRE_HISTORY_MIN_RAW_ROWS = 4000;
+const WIRE_HISTORY_MAX_RAW_ROWS = 12000;
+const WIRE_FULL_TOTAL_COALESCE_LIMIT = 4000;
+
+function hostEventTsMs(value: Date | string): number {
+  if (value instanceof Date) return value.getTime();
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Keyset predicate matching wireProjection's `(createdAt ms, seq)` chronological key.
+ * Uses an inclusive ms range because JS Date truncates PostgreSQL microseconds down
+ * to milliseconds, then breaks ties by seq inside that millisecond.
+ */
+function buildTaskEventBeforeCondition(taskId: string, anchor: TaskEventCursorKey) {
+  const anchorMs = hostEventTsMs(anchor.createdAt);
+  const floorDate = new Date(anchorMs);
+  const ceilDate = new Date(anchorMs + 1);
+  return and(
+    eq(hostEvents.taskId, taskId),
+    lt(hostEvents.createdAt, ceilDate),
+    or(lt(hostEvents.createdAt, floorDate), lt(hostEvents.seq, Number(anchor.seq))),
+  );
+}
+
+async function fetchTaskEventRowsBefore(
+  db: AppDb,
+  taskId: string,
+  anchor: TaskEventCursorKey | null,
+  limit: number,
+): Promise<HostEventRow[]> {
+  if (limit <= 0) return [];
+  const where = anchor ? buildTaskEventBeforeCondition(taskId, anchor) : eq(hostEvents.taskId, taskId);
+  return db
+    .select()
+    .from(hostEvents)
+    .where(where)
+    .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+    .limit(limit);
+}
+
+/**
+ * Resolves the earliest `status: ready` seq per ACP session via a bounded aggregate
+ * query scoped to the sessions present in the current window, instead of loading every
+ * status row for the whole task.
+ */
+async function loadReadySeqBySession(
+  db: AppDb,
+  taskId: string,
+  sessionIds: readonly string[],
+  harness: string,
+): Promise<Map<string, number>> {
+  const readySeqBySession = new Map<string, number>();
+  if (sessionIds.length === 0) return readySeqBySession;
+  for (let i = 0; i < sessionIds.length; i += 200) {
+    const batch = sessionIds.slice(i, i + 200);
+    const rows = await db
+      .select({
+        sessionId: hostEvents.sessionId,
+        readySeq: sql<number | string>`min(${hostEvents.seq})`,
+      })
+      .from(hostEvents)
+      .where(
+        and(
+          eq(hostEvents.taskId, taskId),
+          inArray(hostEvents.sessionId, batch),
+          eq(hostEvents.eventType, 'status'),
+          sql`${hostEvents.seq} > 0`,
+          sql`${hostEvents.payloadJson}->>'status' = 'ready'`,
+          sql`lower(case when jsonb_typeof(${hostEvents.payloadJson}->'harness') = 'string' then ${hostEvents.payloadJson}->>'harness' else ${harness} end) in ('droid', 'antigravity', 'dsh')`,
+        ),
+      )
+      .groupBy(hostEvents.sessionId)
+      .limit(batch.length);
+    for (const row of rows) {
+      if (!row.sessionId) continue;
+      const seqNum = Number(row.readySeq);
+      if (!Number.isFinite(seqNum) || seqNum <= 0) continue;
+      const prev = readySeqBySession.get(row.sessionId);
+      if (prev === undefined || seqNum < prev) {
+        readySeqBySession.set(row.sessionId, seqNum);
+      }
+    }
+  }
+  return readySeqBySession;
+}
+
+function filterRowsByReadySeq<T extends { seq: number | bigint; sessionId?: string | null }>(
+  rows: readonly T[],
+  readySeqBySession: ReadonlyMap<string, number>,
+): T[] {
+  if (readySeqBySession.size === 0) return [...rows];
+  return rows.filter((row) => {
+    const seqNum = Number(row.seq);
+    if (seqNum <= 0 || !row.sessionId) return true;
+    const readySeq = readySeqBySession.get(row.sessionId);
+    return readySeq === undefined || seqNum >= readySeq;
+  });
+}
+
+async function coalesceTaskRawWindow(
+  db: AppDb,
+  taskId: string,
+  rowsAsc: readonly HostEventRow[],
+  harness: string,
+): Promise<WireTaskEvent[]> {
+  if (rowsAsc.length === 0) return [];
+  const sessionIds = Array.from(
+    new Set(
+      rowsAsc
+        .map((row) => row.sessionId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ),
+  );
+  const readySeqBySession = await loadReadySeqBySession(db, taskId, sessionIds, harness);
+  const filtered = filterRowsByReadySeq(rowsAsc, readySeqBySession);
+  const ordered = sortAndFilterTaskEvents(filtered, harness);
+  return coalesceTaskEventsForWire(ordered);
+}
+
+/**
+ * Exact coalesced wire-event count for small tasks (bounded read); returns null for
+ * large tasks so callers never scan the full task to report a total.
+ */
+async function getBoundedTotalWireEvents(
+  db: AppDb,
+  taskId: string,
+  harness: string,
+  fullScanLimit = WIRE_FULL_TOTAL_COALESCE_LIMIT,
+): Promise<number | null> {
+  const [countRow] = await db
+    .select({ count: sql<number | string>`count(*)` })
+    .from(hostEvents)
+    .where(eq(hostEvents.taskId, taskId))
+    .limit(1);
+  const rawCount = Number(countRow?.count ?? 0);
+  if (!Number.isFinite(rawCount)) return null;
+  if (rawCount === 0) return 0;
+  if (rawCount > fullScanLimit) return null;
+  const rows = await db
+    .select()
+    .from(hostEvents)
+    .where(eq(hostEvents.taskId, taskId))
+    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq))
+    .limit(fullScanLimit);
+  const coalesced = await coalesceTaskRawWindow(db, taskId, rows, harness);
+  return coalesced.length;
+}
+
 async function loadTaskDetailWireEvents(
   db: AppDb,
   taskId: string,
@@ -70,8 +229,7 @@ async function loadTaskDetailWireEvents(
       .from(hostEvents)
       .where(eq(hostEvents.taskId, taskId))
       .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-    const orderedEvents = sortAndFilterTaskEvents(events, harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const allWireEvents = await coalesceTaskRawWindow(db, taskId, events, harness);
     return {
       pageEvents: allWireEvents,
       hasMoreEvents: false,
@@ -79,18 +237,12 @@ async function loadTaskDetailWireEvents(
     };
   }
 
-  const tailCap = Math.max(4000, eventsLimit * 60);
-  const tailDesc = await db
-    .select()
-    .from(hostEvents)
-    .where(eq(hostEvents.taskId, taskId))
-    .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
-    .limit(tailCap);
+  const tailCap = Math.max(WIRE_TAIL_MIN_RAW_ROWS, eventsLimit * 60);
+  const maxRawRows = tailCap * 2;
+  const tailDesc = await fetchTaskEventRowsBefore(db, taskId, null, tailCap);
 
   if (tailDesc.length < tailCap) {
-    const eventsAsc = tailDesc.reverse();
-    const orderedEvents = sortAndFilterTaskEvents(eventsAsc, harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const allWireEvents = await coalesceTaskRawWindow(db, taskId, [...tailDesc].reverse(), harness);
     const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
     return {
       pageEvents: allWireEvents.slice(startIdx),
@@ -99,70 +251,56 @@ async function loadTaskDetailWireEvents(
     };
   }
 
-  // Tail window reached cap: fetch lightweight status events across the task for exact ACP pre-ready filtering
-  const statusRows = await db
-    .select({
-      sessionId: hostEvents.sessionId,
-      seq: hostEvents.seq,
-      payloadJson: hostEvents.payloadJson,
-    })
-    .from(hostEvents)
-    .where(and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'status')));
-
-  const readySeqBySession = new Map<string, number>();
-  for (const row of statusRows) {
-    const seqNum = Number(row.seq);
-    if (seqNum <= 0 || !row.sessionId) continue;
-    const p =
-      row.payloadJson && typeof row.payloadJson === 'object'
-        ? (row.payloadJson as Record<string, unknown>)
-        : null;
-    if (!p || p.status !== 'ready') continue;
-    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : harness.toLowerCase();
-    if (h !== 'droid' && h !== 'antigravity' && h !== 'dsh') continue;
-    const prev = readySeqBySession.get(row.sessionId);
-    if (prev === undefined || seqNum < prev) {
-      readySeqBySession.set(row.sessionId, seqNum);
+  let rowsAsc = [...tailDesc].reverse();
+  let reachedBeginning = false;
+  while (true) {
+    const coalesced = await coalesceTaskRawWindow(db, taskId, rowsAsc, harness);
+    if (coalesced.length > eventsLimit) {
+      const startIdx = coalesced.length - eventsLimit;
+      return {
+        pageEvents: coalesced.slice(startIdx),
+        hasMoreEvents: true,
+        totalEvents: coalesced.length,
+      };
     }
+    if (reachedBeginning) {
+      const startIdx = Math.max(0, coalesced.length - eventsLimit);
+      return {
+        pageEvents: coalesced.slice(startIdx),
+        hasMoreEvents: startIdx > 0,
+        totalEvents: coalesced.length,
+      };
+    }
+    const oldest = rowsAsc[0];
+    if (!oldest) {
+      reachedBeginning = true;
+      continue;
+    }
+    const remainingBudget = maxRawRows - rowsAsc.length;
+    if (remainingBudget <= 0) {
+      // Bounded fallback for extreme single-message delta runs: never scan the whole task.
+      const older = await fetchTaskEventRowsBefore(db, taskId, oldest, 1);
+      const startIdx = Math.max(0, coalesced.length - eventsLimit);
+      return {
+        pageEvents: coalesced.slice(startIdx),
+        hasMoreEvents: older.length > 0 || startIdx > 0,
+        totalEvents: coalesced.length,
+      };
+    }
+    const chunkLimit = Math.min(
+      remainingBudget,
+      Math.max(1000, Math.min(tailCap, eventsLimit * 20)),
+    );
+    const olderDesc = await fetchTaskEventRowsBefore(db, taskId, oldest, chunkLimit);
+    if (olderDesc.length === 0) {
+      reachedBeginning = true;
+      continue;
+    }
+    if (olderDesc.length < chunkLimit) {
+      reachedBeginning = true;
+    }
+    rowsAsc = [...olderDesc.reverse(), ...rowsAsc];
   }
-
-  const tailAsc = tailDesc.reverse();
-  const filteredTail =
-    readySeqBySession.size === 0
-      ? tailAsc
-      : tailAsc.filter((row) => {
-          const seqNum = Number(row.seq);
-          if (seqNum <= 0 || !row.sessionId) return true;
-          const readySeq = readySeqBySession.get(row.sessionId);
-          return readySeq === undefined || seqNum >= readySeq;
-        });
-
-  const orderedTail = sortAndFilterTaskEvents(filteredTail, harness);
-  const coalescedTail = coalesceTaskEventsForWire(orderedTail);
-
-  if (coalescedTail.length > eventsLimit) {
-    const startIdx = coalescedTail.length - eventsLimit;
-    return {
-      pageEvents: coalescedTail.slice(startIdx),
-      hasMoreEvents: true,
-      totalEvents: coalescedTail.length,
-    };
-  }
-
-  // Fallback for extreme single-message delta runs exceeding tailCap
-  const events = await db
-    .select()
-    .from(hostEvents)
-    .where(eq(hostEvents.taskId, taskId))
-    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-  const orderedEvents = sortAndFilterTaskEvents(events, harness);
-  const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
-  const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
-  return {
-    pageEvents: allWireEvents.slice(startIdx),
-    hasMoreEvents: startIdx > 0,
-    totalEvents: allWireEvents.length,
-  };
 }
 
 const composerChipSchema = z.object({
@@ -630,19 +768,101 @@ export function createTaskRoutes(
       }
 
       if (parsed.data.handoffContract && mcpService) {
-        await mcpService.requestTaskAcceptance({
-          sourceTaskId: task.id,
-          reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
-          reviewerHarness: parsed.data.handoffContract.reviewerHarness,
-          reviewerModel: parsed.data.handoffContract.reviewerModel,
-          summary: parsed.data.handoffContract.summary,
-          criteria: parsed.data.handoffContract.criteria,
-          disposalPolicy: parsed.data.handoffContract.disposalPolicy,
-          deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
-          maxRounds: parsed.data.handoffContract.maxRounds,
-          triggerMode: 'on_turn_settle',
-          actor: auth.user.username,
-        });
+        try {
+          await mcpService.requestTaskAcceptance({
+            sourceTaskId: task.id,
+            reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
+            reviewerHarness: parsed.data.handoffContract.reviewerHarness,
+            reviewerModel: parsed.data.handoffContract.reviewerModel,
+            summary: parsed.data.handoffContract.summary,
+            criteria: parsed.data.handoffContract.criteria,
+            disposalPolicy: parsed.data.handoffContract.disposalPolicy,
+            deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
+            maxRounds: parsed.data.handoffContract.maxRounds,
+            triggerMode: 'on_turn_settle',
+            actor: auth.user.username,
+          });
+        } catch (contractErr) {
+          const contractError =
+            contractErr instanceof Error ? contractErr.message : String(contractErr ?? '契约登记失败');
+          const [current] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+          const prevSourceRef =
+            current?.sourceRefJson && typeof current.sourceRefJson === 'object'
+              ? (current.sourceRefJson as Record<string, unknown>)
+              : task.sourceRefJson && typeof task.sourceRefJson === 'object'
+                ? (task.sourceRefJson as Record<string, unknown>)
+                : {};
+          const failedAt = new Date().toISOString();
+          const contractFailure = {
+            error: contractError.slice(0, 500),
+            message: contractError.slice(0, 500),
+            reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? null,
+            reviewerHarness: parsed.data.handoffContract.reviewerHarness ?? null,
+            reviewerModel: parsed.data.handoffContract.reviewerModel ?? null,
+            failedAt,
+          };
+          if (
+            sessionService &&
+            current &&
+            (current.status === 'running' || current.status === 'waiting_approval')
+          ) {
+            // interruptTask may flip the row back to `review`; mark it failed afterwards.
+            await sessionService.interruptTask(current, auth.user.username).catch(() => {});
+          }
+          // Remove the freshly inserted task from the dispatchable queue so a reconnect or
+          // freed concurrency slot can never auto-dispatch a task whose contract failed.
+          await db
+            .update(tasks)
+            .set({
+              status: 'failed',
+              queuedOffline: false,
+              sourceRefJson: sanitizePgValue({
+                ...prevSourceRef,
+                contractRegistrationError: contractFailure,
+              }) as Record<string, unknown>,
+              updatedAt: new Date(),
+            })
+            .where(eq(tasks.id, task.id));
+          if (sessionService && current) {
+            void sessionService
+              .releaseTaskSession(
+                current,
+                auth.user.username,
+                'task_cancelled',
+                getClientIp(c),
+                c.req.header('user-agent'),
+              )
+              .catch(() => {});
+          }
+          await recordAudit(db, {
+            actor: auth.user.username,
+            action: 'task.handoff_contract.registration_failed',
+            targetType: 'task',
+            targetId: task.id,
+            detail: {
+              ...contractFailure,
+              previousStatus: current?.status ?? task.status,
+              status: 'failed',
+            },
+            ip: getClientIp(c),
+            userAgent: c.req.header('user-agent'),
+          }).catch(() => {});
+          taskService.notifyTaskUpdated(task.id, {
+            status: 'failed',
+            queuedOffline: false,
+            contractRegistrationFailed: true,
+            contractRegistrationError: contractError.slice(0, 500),
+          });
+          return c.json(
+            {
+              error: contractError,
+              taskId: task.id,
+              status: 'failed',
+              contractRegistrationFailed: true,
+            },
+            400,
+          );
+        }
       }
 
       if (shouldDeferAutoStart && sessionService && task.worktreePath && task.status !== 'queued') {
@@ -811,60 +1031,135 @@ export function createTaskRoutes(
       });
     }
 
-    const events = await db
-      .select()
-      .from(hostEvents)
-      .where(eq(hostEvents.taskId, id))
-      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
+    const loadExternalInitial = async () => {
+      const extRes = await externalService!.getTaskPreTakeoverHistory(task, {
+        before: 'initial',
+        limit,
+        maxBytes,
+      });
+      return c.json({
+        kind: 'imported' as const,
+        messages: extRes.messages,
+        hasMore: extRes.hasMore,
+        nextCursor: extRes.nextCursor ? `ext:${extRes.nextCursor}` : null,
+        historyTruncatedByHost: extRes.historyTruncatedByHost,
+      });
+    };
 
     const anchorId = before.startsWith('ev:') ? before.slice(3) : '';
-    const anchorIdx = anchorId
-      ? allWireEvents.findIndex((e) => e.id === anchorId)
-      : allWireEvents.length;
+    let anchorRow: TaskEventCursorKey & { id: string } | null = null;
+    if (anchorId) {
+      const [found] = await db
+        .select({
+          id: hostEvents.id,
+          createdAt: hostEvents.createdAt,
+          seq: hostEvents.seq,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.id, anchorId)))
+        .limit(1);
+      if (found) anchorRow = found;
+    }
 
-    if (anchorIdx <= 0) {
+    if (anchorId && !anchorRow) {
       if (canLoadExternalHistory && externalService) {
-        const extRes = await externalService.getTaskPreTakeoverHistory(task, {
-          before: 'initial',
-          limit,
-          maxBytes,
-        });
-        return c.json({
-          kind: 'imported' as const,
-          messages: extRes.messages,
-          hasMore: extRes.hasMore,
-          nextCursor: extRes.nextCursor ? `ext:${extRes.nextCursor}` : null,
-          historyTruncatedByHost: extRes.historyTruncatedByHost,
-        });
+        return await loadExternalInitial();
       }
+      const totalEvents = await getBoundedTotalWireEvents(db, id, task.harness);
       return c.json({
         kind: 'events' as const,
         events: [],
         hasMore: false,
         nextCursor: null,
-        totalEvents: allWireEvents.length,
+        totalEvents: totalEvents ?? 0,
         historyTruncatedByHost: false,
       });
     }
 
-    const sliceStart = Math.max(0, anchorIdx - limit);
-    const page = allWireEvents.slice(sliceStart, anchorIdx);
-    const hasMoreLive = sliceStart > 0;
-    const nextCursor = hasMoreLive
-      ? `ev:${page[0]!.id}`
-      : canLoadExternalHistory
-        ? 'ext:initial'
-        : null;
+    if (!anchorRow) {
+      const tailRes = await loadTaskDetailWireEvents(db, id, task.harness, limit);
+      const nextCursor = tailRes.hasMoreEvents
+        ? `ev:${tailRes.pageEvents[0]!.id}`
+        : canLoadExternalHistory
+          ? 'ext:initial'
+          : null;
+      return c.json({
+        kind: 'events' as const,
+        events: tailRes.pageEvents,
+        hasMore: tailRes.hasMoreEvents || canLoadExternalHistory,
+        nextCursor,
+        totalEvents: tailRes.totalEvents,
+        historyTruncatedByHost: false,
+      });
+    }
+
+    // Bounded keyset pagination: fetch raw rows preceding the anchor in bounded chunks,
+    // coalesce/project only that window, and never read the whole task's host events.
+    const rawBudget = Math.min(
+      WIRE_HISTORY_MAX_RAW_ROWS,
+      Math.max(WIRE_HISTORY_MIN_RAW_ROWS, limit * 60),
+    );
+    let rawRowsAsc: HostEventRow[] = [];
+    let cursorKey: TaskEventCursorKey = anchorRow;
+    let reachedBeginning = false;
+    let coalesced: WireTaskEvent[] = [];
+    while (rawRowsAsc.length < rawBudget) {
+      const chunkLimit = Math.min(
+        rawBudget - rawRowsAsc.length,
+        Math.max(1000, limit * 20),
+      );
+      const fetchedDesc = await fetchTaskEventRowsBefore(db, id, cursorKey, chunkLimit);
+      if (fetchedDesc.length === 0) {
+        reachedBeginning = true;
+        break;
+      }
+      const fetchedAsc = [...fetchedDesc].reverse();
+      rawRowsAsc = [...fetchedAsc, ...rawRowsAsc];
+      cursorKey = fetchedAsc[0]!;
+      if (fetchedDesc.length < chunkLimit) {
+        reachedBeginning = true;
+      }
+      coalesced = await coalesceTaskRawWindow(db, id, rawRowsAsc, task.harness);
+      if (coalesced.length > limit || reachedBeginning) break;
+    }
+    if (rawRowsAsc.length > 0 && coalesced.length === 0) {
+      coalesced = await coalesceTaskRawWindow(db, id, rawRowsAsc, task.harness);
+    }
+
+    let page: WireTaskEvent[] = [];
+    let hasMoreLive = false;
+    if (coalesced.length > limit) {
+      page = coalesced.slice(coalesced.length - limit);
+      hasMoreLive = true;
+    } else {
+      page = coalesced;
+      if (!reachedBeginning) {
+        const oldest = rawRowsAsc[0];
+        if (oldest) {
+          const older = await fetchTaskEventRowsBefore(db, id, oldest, 1);
+          hasMoreLive = older.length > 0;
+        }
+      }
+    }
+
+    const nextCursorEventId =
+      page.length > 0 ? page[0]!.id : hasMoreLive ? (rawRowsAsc[0]?.id ?? null) : null;
+    const hasMore = (hasMoreLive && Boolean(nextCursorEventId)) || canLoadExternalHistory;
+    const nextCursor =
+      hasMoreLive && nextCursorEventId
+        ? `ev:${nextCursorEventId}`
+        : canLoadExternalHistory
+          ? 'ext:initial'
+          : null;
+    const exactTotal = await getBoundedTotalWireEvents(db, id, task.harness);
 
     return c.json({
       kind: 'events' as const,
       events: page,
-      hasMore: hasMoreLive || canLoadExternalHistory,
+      hasMore,
       nextCursor,
-      totalEvents: allWireEvents.length,
+      totalEvents: exactTotal ?? coalesced.length,
       historyTruncatedByHost: false,
     });
   });
@@ -1527,10 +1822,67 @@ export function createTaskRoutes(
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
     const broadcastPatch: Record<string, unknown> = {};
-    if (parsed.data.title) broadcastPatch.title = parsed.data.title;
+    const changedProfileFields: string[] = [];
+    if (parsed.data.title) {
+      broadcastPatch.title = parsed.data.title;
+      if (parsed.data.title !== task.title) changedProfileFields.push('title');
+    }
     if (parsed.data.description !== undefined) broadcastPatch.description = updates.description;
+    if (parsed.data.harness) {
+      broadcastPatch.harness = parsed.data.harness;
+      if (parsed.data.harness !== task.harness) changedProfileFields.push('harness');
+    }
+    if (parsed.data.channelId !== undefined) broadcastPatch.channelId = parsed.data.channelId;
+    if (parsed.data.model) {
+      broadcastPatch.model = parsed.data.model;
+      if (parsed.data.model !== task.model) changedProfileFields.push('model');
+    }
+    if (parsed.data.effort) broadcastPatch.effort = parsed.data.effort;
+    if (parsed.data.permissionLevel) broadcastPatch.permissionLevel = parsed.data.permissionLevel;
+    if (parsed.data.autoSwitchEnabled !== undefined) {
+      broadcastPatch.autoSwitchEnabled = parsed.data.autoSwitchEnabled;
+    }
+    if (parsed.data.safeReturnEnabled !== undefined) {
+      broadcastPatch.safeReturnEnabled = parsed.data.safeReturnEnabled;
+    }
+    if (parsed.data.imageBudgetLimit !== undefined) {
+      broadcastPatch.imageBudgetLimit = parsed.data.imageBudgetLimit;
+    }
+    if (updates.stagedSwitchJson !== undefined) {
+      broadcastPatch.stagedSwitch = updates.stagedSwitchJson;
+    }
     if (Object.keys(broadcastPatch).length > 0) {
       taskService.notifyTaskUpdated(id, broadcastPatch);
+    }
+
+    if (changedProfileFields.length > 0) {
+      // Handoff overview summaries are re-aggregated from peer task rows; notify every peer
+      // linked through task_handoff_contracts so open source/reviewer views refresh promptly.
+      const linkedContracts = await db
+        .select({
+          sourceTaskId: taskHandoffContracts.sourceTaskId,
+          reviewerTaskId: taskHandoffContracts.reviewerTaskId,
+        })
+        .from(taskHandoffContracts)
+        .where(
+          or(
+            eq(taskHandoffContracts.sourceTaskId, id),
+            eq(taskHandoffContracts.reviewerTaskId, id),
+          ),
+        );
+      const peerTaskIds = new Set<string>();
+      for (const contract of linkedContracts) {
+        if (contract.sourceTaskId === id) peerTaskIds.add(contract.reviewerTaskId);
+        if (contract.reviewerTaskId === id) peerTaskIds.add(contract.sourceTaskId);
+      }
+      peerTaskIds.delete(id);
+      for (const peerTaskId of peerTaskIds) {
+        taskService.notifyTaskUpdated(peerTaskId, {
+          relatedTaskId: id,
+          handoffPeerUpdated: true,
+          handoffPeerChangedFields: changedProfileFields,
+        });
+      }
     }
 
     if (parsed.data.description !== undefined) {
@@ -1573,12 +1925,16 @@ export function createTaskRoutes(
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
+    const handoffOverview = mcpService
+      ? await mcpService.getTaskHandoffOverview(id).catch(() => null)
+      : null;
     return c.json({
       ok: true,
       id,
       forwarded,
       ...parsed.data,
       ...(parsed.data.description !== undefined ? { description: updates.description } : {}),
+      ...(handoffOverview ? { handoffOverview } : {}),
     });
   });
 

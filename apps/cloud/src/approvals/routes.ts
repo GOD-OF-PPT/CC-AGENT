@@ -8,7 +8,7 @@ import {
 import { and, desc, eq, inArray, isNotNull, ne, notExists, notLike, or, type SQL } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { recordAudit } from '../audit/service.js';
+import { recordAudit, recordAuditBestEffort } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
@@ -539,10 +539,26 @@ export class ApprovalService {
     }
 
     if (!handledByCustom) {
-      await settleWaitingApprovalTask(this.db, this.hub, row.taskId, 'running', now);
+      await settleWaitingApprovalTask(this.db, this.hub, row.taskId, 'running', now).catch((err) => {
+        console.error('[cc-cloud] settle waiting approval task failed after approval commit', {
+          approvalId,
+          taskId: row.taskId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
 
-    await recordAudit(this.db, {
+    this.hub.broadcastToClients(
+      createWSFrame('approval.updated', {
+        approvalId,
+        taskId: row.taskId,
+        status: nextStatus,
+        decision,
+        note: storedNote,
+      }),
+    );
+
+    await recordAuditBestEffort(this.db, {
       actor,
       action: 'approval.decided',
       targetType: 'approval',
@@ -570,16 +586,6 @@ export class ApprovalService {
         })
         .catch(() => {});
     }
-
-    this.hub.broadcastToClients(
-      createWSFrame('approval.updated', {
-        approvalId,
-        taskId: row.taskId,
-        status: nextStatus,
-        decision,
-        note: storedNote,
-      }),
-    );
 
     return { ok: true, id: approvalId, status: nextStatus, decision };
   }

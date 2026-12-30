@@ -1384,4 +1384,137 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     const overviewAfterAbort = await apiJson<{ asSource: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}/handoff-contracts`);
     expect(overviewAfterAbort.data.asSource.find((c) => c.id === escContractId)?.status).toBe('cancelled');
   });
+
+  it('broadcasts task.updated to contract-linked peers and re-aggregates reviewer summaries after PATCH settings', async () => {
+    const mkTask = async (title: string, harness: string, model: string) => {
+      const res = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title, description: title, harness, model, autoStart: false },
+      });
+      expect(res.status).toBe(201);
+      return res.data.id;
+    };
+    const sourceId = await mkTask('W4 源任务摘要联动', 'codex', 'gpt-6.2-sol');
+    const reviewerId = await mkTask('W4 审查者旧标题', 'claude', 'claude-opus-4-6');
+
+    await callHostMcp(
+      'request_task_acceptance',
+      { reviewerTaskId: reviewerId, summary: 'W4 摘要联动契约', triggerMode: 'on_turn_settle' },
+      { taskId: sourceId },
+    );
+
+    const clientWs = new WebSocket(`${server.wsUrl}/ws/client`, {
+      headers: { cookie: sessionCookie },
+    });
+    const frames: WSFrame[] = [];
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once('open', () => resolve());
+      clientWs.once('error', reject);
+    });
+    clientWs.on('message', (raw) => {
+      try {
+        frames.push(JSON.parse(raw.toString()) as WSFrame);
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+
+    try {
+      const patchRes = await apiJson<{
+        ok: boolean;
+        handoffOverview?: { asReviewer?: Array<{ sourceTaskId: string }> };
+      }>(`/api/tasks/${reviewerId}/settings`, {
+        method: 'PATCH',
+        body: {
+          title: 'W4 审查者新标题',
+          harness: 'droid',
+          model: 'w4-reviewer-model-v2',
+        },
+      });
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.data.handoffOverview?.asReviewer?.some((c) => c.sourceTaskId === sourceId)).toBe(true);
+
+      const peerFrame = await waitFor(async () => {
+        return (
+          frames.find((f) => {
+            if (f.type !== 'task.updated') return false;
+            const p = (f.payload ?? {}) as Record<string, unknown>;
+            return (
+              p.taskId === sourceId &&
+              p.relatedTaskId === reviewerId &&
+              p.handoffPeerUpdated === true
+            );
+          }) ?? null
+        );
+      }, 3_000);
+      expect((peerFrame.payload as Record<string, unknown>).handoffPeerChangedFields).toEqual(
+        expect.arrayContaining(['title', 'harness', 'model']),
+      );
+
+      const sourceDetail = await apiJson<{
+        handoffOverview?: {
+          asSource: Array<{
+            reviewerTaskId: string;
+            reviewerTitle: string | null;
+            reviewerHarness: string | null;
+            reviewerModel: string | null;
+          }>;
+        };
+      }>(`/api/tasks/${sourceId}`);
+      const contract = sourceDetail.data.handoffOverview?.asSource.find(
+        (c) => c.reviewerTaskId === reviewerId,
+      );
+      expect(contract?.reviewerTitle).toBe('W4 审查者新标题');
+      expect(contract?.reviewerHarness).toBe('droid');
+      expect(contract?.reviewerModel).toBe('w4-reviewer-model-v2');
+    } finally {
+      clientWs.close();
+    }
+  });
+
+  it('quarantines a newly created task as failed with audit when handoff contract registration fails', async () => {
+    const startedBefore = startedSessions.length;
+    const res = await apiJson<{
+      error: string;
+      taskId?: string;
+      status?: string;
+      contractRegistrationFailed?: boolean;
+    }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'W4 契约登记失败隔离',
+        description: '需要登记契约但审查者不存在',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        handoffContract: {
+          reviewerTaskId: 't_missing_reviewer_w4',
+          triggerMode: 'on_turn_settle',
+        },
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(res.data.error).toBeTruthy();
+    expect(res.data.contractRegistrationFailed).toBe(true);
+    expect(res.data.status).toBe('failed');
+    const taskId = res.data.taskId!;
+    expect(taskId).toBeTruthy();
+
+    const detail = await apiJson<{
+      task: { id: string; status: string; queuedOffline: boolean };
+    }>(`/api/tasks/${taskId}`);
+    expect(detail.status).toBe(200);
+    expect(detail.data.task.status).toBe('failed');
+    expect(detail.data.task.queuedOffline).toBe(false);
+    expect(startedSessions.length).toBe(startedBefore);
+
+    const auditRes = await apiJson<{
+      items: Array<{ action: string; targetId: string }>;
+    }>('/api/audit-logs?action=task.handoff_contract.registration_failed&limit=20');
+    expect(
+      auditRes.data.items.some(
+        (item) => item.action === 'task.handoff_contract.registration_failed' && item.targetId === taskId,
+      ),
+    ).toBe(true);
+  });
 });

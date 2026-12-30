@@ -2862,6 +2862,8 @@ export interface ConversationTimelineProps {
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   activeDockedQuestionBlockId?: string | null;
+  /** Question blocks the user explicitly skipped from the docked tray; rendered as skipped receipts. */
+  skippedQuestionBlockIds?: readonly string[];
   onFocusDockedQuestion?: () => void;
   findOpen?: boolean;
   onFindOpenChange?: (open: boolean) => void;
@@ -2996,6 +2998,7 @@ export function ConversationTimeline({
   onRunCommandInTerminal,
   onJumpToBlock,
   activeDockedQuestionBlockId = null,
+  skippedQuestionBlockIds = [],
   onFocusDockedQuestion,
   findOpen: controlledFindOpen,
   onFindOpenChange,
@@ -3017,6 +3020,7 @@ export function ConversationTimeline({
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const innerRef = useRef<HTMLDivElement | null>(null);
   const suspendFollowRef = useRef(false);
+  const releaseFollowRafRef = useRef<number | null>(null);
   const loadLockRef = useRef(false);
   const lastLoadDoneAtRef = useRef(0);
   const hasSettledThreadRef = useRef(false);
@@ -3042,6 +3046,10 @@ export function ConversationTimeline({
   );
   const visibleBlocksRef = useRef(visibleBlocks);
   visibleBlocksRef.current = visibleBlocks;
+  const skippedQuestionBlockIdSet = useMemo(
+    () => new Set(skippedQuestionBlockIds),
+    [skippedQuestionBlockIds],
+  );
 
   const firstBlockId = visibleBlocks[0]?.id ?? null;
   const lastBlockId = visibleBlocks[visibleBlocks.length - 1]?.id ?? null;
@@ -3095,10 +3103,24 @@ export function ConversationTimeline({
     setTappedActionBlockId(null);
     hasSettledThreadRef.current = false;
     prependSnapshotRef.current = null;
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+      releaseFollowRafRef.current = null;
+    }
     suspendFollowRef.current = false;
     loadLockRef.current = false;
     lastLoadDoneAtRef.current = 0;
   }, [threadKey]);
+
+  useEffect(
+    () => () => {
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (loading || hasSettledThreadRef.current) return;
@@ -3188,11 +3210,17 @@ export function ConversationTimeline({
     if (!snap) return;
     if (snap.threadKey !== threadKey) {
       prependSnapshotRef.current = null;
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
       suspendFollowRef.current = false;
       return;
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
-    if (visibleBlocks.length <= snap.prevBlockCount && curFirstId === snap.prevFirstBlockId) {
+    // Only consume the reading anchor when the visible head actually changed due to prepended
+    // history. Streaming tail growth changes only the tail/count and must not burn the anchor.
+    if (curFirstId === snap.prevFirstBlockId) {
       return;
     }
     prependSnapshotRef.current = null;
@@ -3224,10 +3252,15 @@ export function ConversationTimeline({
         }
       }
     }
-    const frame = window.requestAnimationFrame(() => {
+    // Keep the release RAF outside React's effect cleanup: a streaming commit in the same frame
+    // re-runs this effect with snapshot already cleared and must not cancel the follow release.
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+    }
+    releaseFollowRafRef.current = window.requestAnimationFrame(() => {
+      releaseFollowRafRef.current = null;
       suspendFollowRef.current = false;
     });
-    return () => window.cancelAnimationFrame(frame);
   }, [visibleBlocks, threadKey, scrollRef]);
 
   // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
@@ -3422,12 +3455,13 @@ export function ConversationTimeline({
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') return null;
       if (b.type === 'question') {
+        if (skippedQuestionBlockIdSet.has(b.id)) continue;
         if (b.resolvedAnswers && b.resolvedAnswers.length > 0) return null;
         return b.id;
       }
     }
     return null;
-  }, [visibleBlocks, onSendDirect]);
+  }, [visibleBlocks, onSendDirect, skippedQuestionBlockIdSet]);
 
   const scrollBlockToTop = useCallback(
     (blockId: string) => {
@@ -3766,7 +3800,8 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'question') {
-                const isDocked = block.id === activeDockedQuestionBlockId;
+                const isSkipped = skippedQuestionBlockIdSet.has(block.id);
+                const isDocked = !isSkipped && block.id === activeDockedQuestionBlockId;
                 if (isDocked) {
                   const previewLabel = (
                     block.questions[0]?.header ||
@@ -3793,19 +3828,22 @@ export function ConversationTimeline({
                     </div>
                   );
                 }
-                const isActiveQuestion = block.id === interactiveQuestionBlockId;
+                const isActiveQuestion = !isSkipped && block.id === interactiveQuestionBlockId;
                 return (
                   <div data-block-id={block.id}>
                     <QuestionCard
                       questions={block.questions}
                       interactive={isActiveQuestion}
                       resolvedStatus={
-                        isActiveQuestion
-                          ? 'pending'
-                          : block.resolvedAnswers && block.resolvedAnswers.length > 0
-                            ? 'allowed'
-                            : 'expired'
+                        isSkipped
+                          ? 'denied'
+                          : isActiveQuestion
+                            ? 'pending'
+                            : block.resolvedAnswers && block.resolvedAnswers.length > 0
+                              ? 'allowed'
+                              : 'expired'
                       }
+                      resolvedNote={isSkipped ? '用户跳过提问' : undefined}
                       resolvedAnswers={block.resolvedAnswers}
                       disabledReason={
                         isRunning && isActiveQuestion && block.questionDelivery !== 'async'

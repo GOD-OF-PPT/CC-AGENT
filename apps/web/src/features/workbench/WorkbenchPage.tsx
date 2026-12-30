@@ -3159,57 +3159,42 @@ export function WorkbenchPage({
   }, [activeTask, olderTaskImportedByTaskId]);
 
   const handleLoadMoreTaskHistory = useCallback(async (): Promise<boolean> => {
-    if (!activeTask || !matchedDetail?.eventsPagination?.hasMore || !matchedDetail.eventsPagination.nextCursor) {
+    const pagination = matchedDetail?.eventsPagination;
+    if (!activeTask || !pagination?.hasMore || !pagination.nextCursor) {
       return false;
     }
     const taskId = activeTask.id;
+    const cursor = pagination.nextCursor;
     const reqSeq = ++taskHistoryReqSeqRef.current;
     setTaskLoadingMore(true);
     setTaskHistoryError(null);
     try {
-      let cursor: string | null = matchedDetail.eventsPagination.nextCursor;
-      let hasMore = Boolean(matchedDetail.eventsPagination.hasMore);
+      // One user load operation performs exactly one bounded history page request.
+      const page = await tasksApi.history(taskId, { before: cursor, limit: 80 });
+      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+      onPrependTaskHistory?.(taskId, page);
+
       let addedAny = false;
       let sawVisible = false;
-
-      for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
-        const page = await tasksApi.history(taskId, { before: cursor, limit: 80 });
-        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
-        hasMore = Boolean(page.hasMore);
-        cursor = page.nextCursor ?? null;
-
-        if (page.kind === 'events') {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.events.length > 0) {
-            addedAny = true;
-            if (batchHasVisibleItemsForMode(page.events, timelineMode)) {
-              sawVisible = true;
-            }
-          }
-        } else {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.messages.length > 0) {
-            addedAny = true;
-            setOlderTaskImportedByTaskId((prev) => ({
-              ...prev,
-              [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
-            }));
-            if (batchHasVisibleItemsForMode(page.messages, timelineMode)) {
-              sawVisible = true;
-            }
-          }
+      if (page.kind === 'events') {
+        if (page.events.length > 0) {
+          addedAny = true;
+          sawVisible = batchHasVisibleItemsForMode(page.events, timelineMode);
         }
-        if (sawVisible || !hasMore || !cursor) {
-          break;
-        }
+      } else if (page.messages.length > 0) {
+        addedAny = true;
+        setOlderTaskImportedByTaskId((prev) => ({
+          ...prev,
+          [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+        }));
+        sawVisible = batchHasVisibleItemsForMode(page.messages, timelineMode);
       }
 
-      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
       setTaskLoadedOlderByTaskId((prev) => ({
         ...prev,
         [taskId]: (prev[taskId] ?? 0) + 1,
       }));
-      return addedAny;
+      return addedAny && sawVisible;
     } catch (err) {
       if (taskHistoryReqSeqRef.current === reqSeq) {
         setTaskHistoryError(err instanceof Error ? err.message : '加载更早的历史消息失败');
@@ -3415,6 +3400,31 @@ export function WorkbenchPage({
     dismissedQuestionKeys,
   ]);
 
+  const skippedQuestionBlockIds = useMemo<readonly string[]>(() => {
+    const ids: string[] = [];
+    if (composerMode === 'task' && activeTask) {
+      const prefix = `taskq:${activeTask.id}:`;
+      for (const b of taskTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+      }
+    } else if (composerMode === 'external' && selectedExternal) {
+      const prefix = `extq:${selectedExternal.id}:`;
+      for (const b of externalTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+      }
+    }
+    return ids;
+  }, [
+    composerMode,
+    activeTask,
+    selectedExternal,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
+    dismissedQuestionKeys,
+  ]);
+
   const handleSubmitDockedQuestion = useCallback(
     async (desc: DockedQuestionDescriptor, payload: StructuredQuestionAnswerPayload) => {
       if (desc.source === 'approval' && desc.approvalId) {
@@ -3523,7 +3533,7 @@ export function WorkbenchPage({
         return;
       }
       setDismissedQuestionKeys((prev) => ({ ...prev, [desc.key]: true }));
-      showTransientNotice('已忽略该提问（仍可在对话流中查看）');
+      showTransientNotice('已跳过该提问（对话流中显示为已跳过）');
     },
     [onDecideApproval, showTransientNotice],
   );
@@ -5171,6 +5181,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
@@ -5564,6 +5575,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}

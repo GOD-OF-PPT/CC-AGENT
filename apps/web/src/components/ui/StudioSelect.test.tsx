@@ -133,6 +133,89 @@ describe('UI Polish Regressions (StudioSelect, Model Labels, Settings Split, Ter
     act(() => root.unmount());
   });
 
+  it('swallows the trailing click after an outside pointerdown dismiss so parent modal backdrops stay open', () => {
+    const onChange = vi.fn();
+    const parentBackdropClick = vi.fn();
+    const outsideButtonClick = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <div>
+          <div
+            data-testid="modal-backdrop"
+            className="v3-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) parentBackdropClick();
+            }}
+          >
+            <div className="v3-modal-card">
+              <StudioSelect
+                ariaLabel="弹窗内下拉"
+                value="a"
+                onChange={onChange}
+                options={[
+                  { value: 'a', label: '选项 A' },
+                  { value: 'b', label: '选项 B' },
+                ]}
+              />
+            </div>
+          </div>
+          <button data-testid="outside-button" type="button" onClick={outsideButtonClick}>
+            外部按钮
+          </button>
+        </div>,
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('button.cc-studio-select')!;
+    const backdrop = container.querySelector<HTMLElement>('[data-testid="modal-backdrop"]')!;
+    const outsideButton = container.querySelector<HTMLButtonElement>('[data-testid="outside-button"]')!;
+
+    // Open dropdown, then dismiss by clicking the parent modal backdrop scrim.
+    act(() => {
+      trigger.click();
+    });
+    expect(document.body.querySelector('[role="listbox"]')).toBeTruthy();
+    act(() => {
+      backdrop.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    });
+    // React commits open=false (and cleans up the [open] effect) before pointerup/click.
+    expect(document.body.querySelector('[role="listbox"]')).toBeNull();
+    act(() => {
+      backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(parentBackdropClick).not.toHaveBeenCalled();
+
+    // The swallow is exactly one-shot: a subsequent deliberate backdrop click passes through.
+    act(() => {
+      backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(parentBackdropClick).toHaveBeenCalledTimes(1);
+
+    // Clicking another control outside the dropdown only dismisses it without activating that control.
+    act(() => {
+      trigger.click();
+    });
+    expect(document.body.querySelector('[role="listbox"]')).toBeTruthy();
+    act(() => {
+      outsideButton.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('[role="listbox"]')).toBeNull();
+    act(() => {
+      outsideButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(outsideButtonClick).not.toHaveBeenCalled();
+    act(() => {
+      outsideButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(outsideButtonClick).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+  });
+
   it('deduplicates model IDs in formatModelOptionLabel and sanitizes raw JSON CLI versions', () => {
     expect(formatModelOptionLabel({ id: 'gpt-6.2-sol', displayName: 'gpt-6.2-sol (待拉取)' })).toBe(
       '◎ gpt-6.2-sol (待拉取)',

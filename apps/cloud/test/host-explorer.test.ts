@@ -356,6 +356,16 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
                 ),
               ),
             );
+          } else if (p.worktreePath?.toLowerCase().includes('missing-dir')) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: false, error: 'directory not found: no such file or directory' },
+                  { id: frame.id },
+                ),
+              ),
+            );
           } else {
             hostWs!.send(
               JSON.stringify(
@@ -529,18 +539,51 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       expect(alphaEntry?.projectId).toBe(alphaProject.id);
       expect(hiddenEntry?.hidden).toBe(true);
 
-      // Registering an already-registered path on the same host (different slash style / case on Windows) is idempotent
-      const dupCreate = await apiJson<{ id: string; alreadyExisted?: boolean }>('/api/projects', {
+      // Registering an already-registered path on the same host (different slash style / case on Windows)
+      // is rejected with 409 conflict semantics and preserves the existing project id.
+      const dupCreate = await apiJson<{ id?: string; error?: string; existingProjectId?: string }>(
+        '/api/projects',
+        {
+          method: 'POST',
+          body: {
+            hostId,
+            name: 'alpha-repo-duplicate',
+            repoPath: 'e:/githome/alpha-repo/',
+          },
+        },
+      );
+      expect(dupCreate.status).toBe(409);
+      expect(dupCreate.data.existingProjectId).toBe(alphaProject.id);
+      expect(dupCreate.data.error).toContain('已');
+    });
+
+    it('rejects invalid directories with 400 and offline hosts with 503', async () => {
+      const invalid = await apiJson<{ error?: string; code?: string }>('/api/projects', {
         method: 'POST',
         body: {
           hostId,
-          name: 'alpha-repo-duplicate',
-          repoPath: 'e:/githome/alpha-repo/',
+          name: 'missing-dir',
+          repoPath: 'E:/githome/missing-dir',
         },
       });
-      expect(dupCreate.status).toBe(200);
-      expect(dupCreate.data.id).toBe(alphaProject.id);
-      expect(dupCreate.data.alreadyExisted).toBe(true);
+      expect(invalid.status).toBe(400);
+      expect(invalid.data.code).toBe('invalid_repo_path');
+      expect(invalid.data.error).toContain('目录');
+
+      hostWs!.close();
+      const offline = await waitFor(async () => {
+        const res = await apiJson<{ error?: string; code?: string }>('/api/projects', {
+          method: 'POST',
+          body: {
+            hostId,
+            name: 'beta-tool',
+            repoPath: 'E:/githome/beta-tool',
+          },
+        });
+        return res.status === 503 ? res : null;
+      });
+      expect(offline.data.code).toBe('host_offline');
+      expect(offline.data.error).toContain('离线');
     });
   });
 });

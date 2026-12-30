@@ -44,6 +44,32 @@ const createProjectSchema = z.object({
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
 });
 
+const PROJECT_DIR_PROBE_TIMEOUT_MS = 1_500;
+
+/**
+ * Lightweight syntactic check only — never touches the local filesystem
+ * (repoPath lives on the host, FR-SEC-06). Existence and directory-ness are
+ * verified remotely through HostHub `git.worktree.files`.
+ */
+function sanitizeAbsoluteRepoPath(raw: string, isWin: boolean): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  if (/[\u0000-\u001f]/.test(trimmed)) return null;
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return null;
+  if (isWin) {
+    const slashed = trimmed.replace(/\\+/g, '/').replace(/\/{2,}/g, '/');
+    const isDriveAbs = /^[a-zA-Z]:[\\/]/.test(trimmed);
+    const isUncAbs = /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(trimmed);
+    if (!isDriveAbs && !isUncAbs) return null;
+    if (isDriveAbs && /^[a-zA-Z]:\/?$/.test(slashed)) return null;
+    return trimmed;
+  }
+  if (!trimmed.startsWith('/')) return null;
+  const collapsed = trimmed.replace(/\/{2,}/g, '/');
+  if (collapsed === '/' || collapsed.replace(/\/+$/, '') === '') return null;
+  return trimmed;
+}
+
 const patchProjectSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   githubRepo: z.string().max(200).nullable().optional(),
@@ -61,6 +87,12 @@ export function createProjectRoutes(
   learningService?: LearningAndEvolutionService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
+  // Hosts that did not answer the directory probe in time (legacy/partial host
+  // implementations) are remembered per host+version for a short window to
+  // avoid stalling every registration; whenever a host does answer, errors and
+  // entries are enforced.
+  const dirProbeFallbackUntil = new Map<string, number>();
+  const DIR_PROBE_FALLBACK_TTL_MS = 60_000;
 
   router.get('/', async (c) => {
     const hostId = c.req.query('hostId')?.trim();
@@ -106,7 +138,85 @@ export function createProjectRoutes(
       return c.json({ error: 'Target host not found or revoked' }, 404);
     }
 
-    const isWin = host.os.toLowerCase().includes('win');
+    if (!hub || !hub.isHostOnline(host.id)) {
+      return c.json(
+        {
+          error: '目标宿主机当前离线，请先恢复 cc-host 在线后重试登记项目。',
+          code: 'host_offline',
+          hostId: host.id,
+          hostName: host.name,
+        },
+        503,
+      );
+    }
+
+    const isWin = /^win/i.test(host.os.trim());
+    const trimmedName = parsed.data.name.trim();
+    if (!trimmedName) {
+      return c.json({ error: '项目名称不能为空', code: 'invalid_project_name' }, 400);
+    }
+    const repoPath = sanitizeAbsoluteRepoPath(parsed.data.repoPath, isWin);
+    if (!repoPath) {
+      return c.json(
+        {
+          error: isWin
+            ? '无效的项目路径：请填写宿主机上的绝对目录路径（不能是盘符根目录或包含 ..）。'
+            : '无效的项目路径：请填写宿主机上的绝对目录路径（不能是根目录或包含 ..）。',
+          code: 'invalid_repo_path',
+        },
+        400,
+      );
+    }
+
+    // Verify the directory exists and is a directory on the remote host via the
+    // existing HostHub files listing RPC (never touch repoPath with node:fs).
+    const probeKey = `${host.id}:${host.version ?? ''}`;
+    let dirProbe: unknown = [];
+    const skipProbeUntil = dirProbeFallbackUntil.get(probeKey) ?? 0;
+    if (skipProbeUntil <= Date.now()) {
+      try {
+        dirProbe = await hub.requestHost<unknown>(
+          host.id,
+          createWSFrame<WorktreeFilesCommand>('git.worktree.files', { worktreePath: repoPath }),
+          PROJECT_DIR_PROBE_TIMEOUT_MS,
+        );
+      } catch (err) {
+        const rpcMsg = err instanceof Error ? err.message : String(err);
+        if (!hub.isHostOnline(host.id) || /offline|disconnected|not\s+connected/i.test(rpcMsg)) {
+          return c.json(
+            {
+              error: '目标宿主机当前离线，请先恢复 cc-host 在线后重试登记项目。',
+              code: 'host_offline',
+              hostId: host.id,
+              hostName: host.name,
+            },
+            503,
+          );
+        }
+        if (/timed?\s*out/i.test(rpcMsg)) {
+          // Older/hung host builds may not answer the listing probe; keep the
+          // host usable once syntax checks passed while still enforcing every
+          // explicit host rejection (missing dir / non-directory root).
+          dirProbeFallbackUntil.set(probeKey, Date.now() + DIR_PROBE_FALLBACK_TTL_MS);
+          dirProbe = [];
+        } else {
+          return c.json(
+            {
+              error: `项目目录无效或不存在（${rpcMsg || '无法读取目录'}），请重新选择宿主机上的有效文件夹。`,
+              code: 'invalid_repo_path',
+            },
+            400,
+          );
+        }
+      }
+    }
+    if (!Array.isArray(dirProbe)) {
+      return c.json(
+        { error: '项目目录校验失败：宿主机返回了无法识别的目录结果。', code: 'invalid_repo_path' },
+        400,
+      );
+    }
+
     const normRepoKey = (raw: string): string => {
       const trimmed = raw.trim();
       if (isWin) {
@@ -117,7 +227,7 @@ export function createProjectRoutes(
       const collapsed = trimmed.replace(/\/{2,}/g, '/');
       return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
     };
-    const targetPathKey = normRepoKey(parsed.data.repoPath);
+    const targetPathKey = normRepoKey(repoPath);
     const existingOnHost = await db
       .select()
       .from(projects)
@@ -126,21 +236,16 @@ export function createProjectRoutes(
       (p) => !p.id.startsWith('proj_chat_') && normRepoKey(p.repoPath) === targetPathKey,
     );
     if (dup) {
-      void learningService?.autoBootstrapProjectIfNeeded(dup, auth.user.username).catch(() => {});
       return c.json(
         {
-          id: dup.id,
+          error: '该目录已在当前宿主机登记为项目，请直接选择已有项目或更换目录。',
+          code: 'duplicate_repo_path',
           hostId: dup.hostId,
-          name: dup.name,
           repoPath: dup.repoPath,
-          githubRepo: dup.githubRepo,
-          defaultBranch: dup.defaultBranch,
-          safeCommands: dup.safeCommandsJson,
-          maxConcurrentTasks: dup.maxConcurrentTasks ?? null,
-          createdAt: dup.createdAt instanceof Date ? dup.createdAt.toISOString() : String(dup.createdAt),
-          alreadyExisted: true,
+          existingProjectId: dup.id,
+          existingProjectName: dup.name,
         },
-        200,
+        409,
       );
     }
 
@@ -148,8 +253,8 @@ export function createProjectRoutes(
     await db.insert(projects).values({
       id,
       hostId: parsed.data.hostId,
-      name: parsed.data.name,
-      repoPath: parsed.data.repoPath,
+      name: trimmedName,
+      repoPath,
       githubRepo: parsed.data.githubRepo ?? null,
       defaultBranch: parsed.data.defaultBranch,
       safeCommandsJson: parsed.data.safeCommands,
@@ -162,7 +267,7 @@ export function createProjectRoutes(
       action: 'project.created',
       targetType: 'project',
       targetId: id,
-      detail: { hostId: parsed.data.hostId, name: parsed.data.name, repoPath: parsed.data.repoPath },
+      detail: { hostId: parsed.data.hostId, name: trimmedName, repoPath },
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
@@ -173,8 +278,8 @@ export function createProjectRoutes(
       {
         id,
         hostId: parsed.data.hostId,
-        name: parsed.data.name,
-        repoPath: parsed.data.repoPath,
+        name: trimmedName,
+        repoPath,
         githubRepo: parsed.data.githubRepo ?? null,
         defaultBranch: parsed.data.defaultBranch,
         safeCommands: parsed.data.safeCommands,

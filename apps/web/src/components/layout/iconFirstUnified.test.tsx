@@ -291,6 +291,35 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
     expect(tail).toContain('.v3-msg-actions.v5-icon-actions:not(.always-visible):not(.is-revealed):not(.open)');
   });
 
+  it('keeps exactly 5 direct children in .v5-mobile-icon-dock when optional theme-preset callbacks are omitted', () => {
+    mockViewport(390, true);
+    const base = makeBaseShellProps();
+    const { onSelectThemePreset: omitPresetCallback, ...propsWithoutPreset } = base;
+    void omitPresetCallback;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(
+        <AppShell {...propsWithoutPreset} sidebarCollapsed={false}>
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+    const dock = container.querySelector('.v5-mobile-icon-dock')!;
+    expect(dock).toBeTruthy();
+    expect(dock.children).toHaveLength(5);
+    const themeBtn = dock.querySelector<HTMLButtonElement>(
+      'button[aria-label="切换视觉主题风格"]',
+    );
+    expect(themeBtn).toBeTruthy();
+    act(() => {
+      themeBtn!.click();
+    });
+    expect(propsWithoutPreset.onToggleTheme).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+  });
+
   it('prevents zero-contrast inverted text/icons across all themes including Monochrome Light and Dark', () => {
     const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
 

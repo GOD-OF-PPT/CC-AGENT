@@ -16,6 +16,7 @@ import {
 import { ConfirmModal } from '../../components/ui/ConfirmArm';
 import { Banner, Button, FieldHint } from '../../components/ui/primitives';
 import {
+  ApiError,
   formatHostOsShort,
   githubApi,
   hostsApi,
@@ -142,7 +143,7 @@ export function AddProjectModal({
   onWorkspaceDiscovered,
 }: AddProjectModalProps) {
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
-  const [hostId, setHostId] = useState<string>('');
+  const [hostId, setHostId] = useState<string>(() => defaultHostId ?? '');
   const [tab, setTab] = useState<AddProjectTab>('browse');
 
   // Browse tab state
@@ -171,14 +172,22 @@ export function AddProjectModal({
   // Shared submit/error state
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fieldError, setFieldError] = useState<'path' | 'name' | null>(null);
+  const [errorNonce, setErrorNonce] = useState(0);
   const [discardOpen, setDiscardOpen] = useState(false);
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const errorFocusRef = useRef<'path' | 'name' | 'banner' | null>(null);
   const browseReqSeqRef = useRef(0);
   const ghReqSeqRef = useRef(0);
   const discoverReqSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
+  const loadedHostKeyRef = useRef<string | null>(null);
+  const lastHostOnlineRef = useRef<boolean | null>(null);
 
   const isDirty = Boolean(nameTouched || manualCloneInput.trim());
   const requestClose = useCallback(() => {
@@ -213,6 +222,9 @@ export function AddProjectModal({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      loadedHostKeyRef.current = null;
+      lastHostOnlineRef.current = null;
+      setHostId('');
       return;
     }
     if (wasOpenRef.current) return;
@@ -225,6 +237,7 @@ export function AddProjectModal({
     setHostId(nextHost);
     setTab('browse');
     setError(null);
+    setFieldError(null);
     setBrowseError(null);
     setGhError(null);
     setDiscoverNotice(null);
@@ -253,9 +266,17 @@ export function AddProjectModal({
     };
   }, [open]);
 
+  const offlineBrowseMessage = (hostName: string) =>
+    `宿主机 ${hostName} 当前离线，无法校验远程目录；请先恢复宿主机在线后再提交登记（已保留当前路径与项目名草稿）。`;
+
   const loadDirectory = useCallback(
-    async (targetHostId: string, targetPath?: string) => {
+    async (
+      targetHostId: string,
+      targetPath?: string,
+      options?: { preserveDrafts?: boolean },
+    ) => {
       if (!targetHostId) return;
+      const preserveDrafts = Boolean(options?.preserveDrafts);
       const reqSeq = ++browseReqSeqRef.current;
       setBrowseLoading(true);
       setBrowseError(null);
@@ -264,10 +285,13 @@ export function AddProjectModal({
         const res = await hostsApi.listDirs(targetHostId, targetPath);
         if (browseReqSeqRef.current !== reqSeq) return;
         setBrowseData(res);
-        setPathInput(res.currentPath);
-        setDirFilter('');
-        setNameTouched(false);
-        setNameInput(deriveProjectNameFromPath(res.currentPath));
+        if (!preserveDrafts) {
+          setPathInput(res.currentPath);
+          setDirFilter('');
+          setNameTouched(false);
+          setNameInput(deriveProjectNameFromPath(res.currentPath));
+        }
+        setFieldError(null);
       } catch (err) {
         if (browseReqSeqRef.current !== reqSeq) return;
         const msg = formatUiError(err, '无法读取宿主机目录');
@@ -284,14 +308,21 @@ export function AddProjectModal({
     [],
   );
 
-  // Auto-load root directory whenever modal opens or selected host changes
+  // Explicit reset only when the modal opens or the selected host changes.
+  // Host online/name/cloneRoot refreshes must never wipe in-progress drafts.
   useEffect(() => {
     if (!open || !selectedHost?.id) return;
+    if (!hostId || selectedHost.id !== hostId) return;
+    if (loadedHostKeyRef.current === selectedHost.id) return;
+    loadedHostKeyRef.current = selectedHost.id;
+    lastHostOnlineRef.current = selectedHost.online;
     ghReqSeqRef.current += 1;
     discoverReqSeqRef.current += 1;
+    browseReqSeqRef.current += 1;
     setBrowseData(null);
     setBrowseError(null);
     setError(null);
+    setFieldError(null);
     setGhRepos([]);
     setGhLoadedHostId(null);
     setGhError(null);
@@ -300,12 +331,56 @@ export function AddProjectModal({
     setNameInput(deriveProjectNameFromPath(selectedHost.cloneRoot ?? ''));
     setNameTouched(false);
     setDiscoverNotice(null);
+    setDirFilter('');
     if (selectedHost.online) {
       void loadDirectory(selectedHost.id);
     } else {
-      setBrowseError(`宿主机 ${selectedHost.name} 当前离线，无法实时浏览文件夹；你仍可手动输入路径登记。`);
+      setBrowseError(offlineBrowseMessage(selectedHost.name));
     }
-  }, [open, selectedHost?.id, selectedHost?.online, selectedHost?.name, selectedHost?.cloneRoot, loadDirectory]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, hostId, selectedHost?.id, loadDirectory]);
+
+  // Same-host online/offline transitions keep every path/name draft intact.
+  useEffect(() => {
+    if (!open || !selectedHost?.id) return;
+    if (!hostId || selectedHost.id !== hostId) return;
+    if (loadedHostKeyRef.current !== selectedHost.id) return;
+    if (lastHostOnlineRef.current === selectedHost.online) return;
+    lastHostOnlineRef.current = selectedHost.online;
+    if (!selectedHost.online) {
+      browseReqSeqRef.current += 1;
+      setBrowseLoading(false);
+      setBrowseError(offlineBrowseMessage(selectedHost.name));
+      return;
+    }
+    setBrowseError((prev) => (prev && prev.includes('当前离线') ? null : prev));
+    const draftPath = pathInput.trim();
+    void loadDirectory(selectedHost.id, draftPath || undefined, { preserveDrafts: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, hostId, selectedHost?.id, selectedHost?.online, loadDirectory]);
+
+  // Scroll/focus the offending field or sticky error banner after a registration failure.
+  useEffect(() => {
+    if (!error) return;
+    const target = errorFocusRef.current;
+    if (!target) return;
+    errorFocusRef.current = null;
+    const el =
+      target === 'path'
+        ? pathInputRef.current
+        : target === 'name'
+          ? nameInputRef.current
+          : errorBannerRef.current;
+    if (!el) return;
+    const run = () => {
+      el.focus?.();
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    };
+    run();
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    }
+  }, [error, errorNonce, fieldError]);
 
   const loadGithubRepos = useCallback(
     async (targetHostId: string, force = false) => {
@@ -374,18 +449,95 @@ export function AddProjectModal({
     );
   }, [ghRepos, ghQuery]);
 
+  const trimmedPath = pathInput.trim();
+  const trimmedName = nameInput.trim();
+  const pathMatchesLoadedDir = Boolean(browseData && trimmedPath && trimmedPath === browseData.currentPath);
+  const currentDirValid = Boolean(
+    selectedHost?.online && browseData && !browseLoading && !browseError && pathMatchesLoadedDir,
+  );
+
   if (!open) return null;
+
+  function setRegistrationError(message: string, field: 'path' | 'name' | 'banner') {
+    errorFocusRef.current = field;
+    setFieldError(field === 'banner' ? null : field);
+    setError(message);
+    setErrorNonce((n) => n + 1);
+  }
+
+  function setBannerError(message: string) {
+    errorFocusRef.current = 'banner';
+    setFieldError(null);
+    setError(message);
+    setErrorNonce((n) => n + 1);
+  }
+
+  function describeRegistrationError(err: unknown): {
+    message: string;
+    field: 'path' | 'name' | 'banner';
+  } {
+    const status = err instanceof ApiError ? err.status : 0;
+    const raw = err instanceof Error ? err.message.trim() : '';
+    const rawHasCjk = /[\u4e00-\u9fff]/.test(raw);
+    if (status === 409) {
+      return {
+        message:
+          raw && rawHasCjk
+            ? raw
+            : '该目录已在当前宿主机登记为项目，请更换路径或直接选择已有项目。',
+        field: 'path',
+      };
+    }
+    if (status === 400) {
+      const mentionsName =
+        /项目名称|项目名|name/i.test(raw) && !/路径|目录|path|repo/i.test(raw);
+      return {
+        message:
+          raw && rawHasCjk
+            ? raw
+            : mentionsName
+              ? '请输入有效的项目名称。'
+              : '目录路径无效或不存在，请重新选择宿主机上的有效文件夹。',
+        field: mentionsName ? 'name' : 'path',
+      };
+    }
+    if (status === 503) {
+      return {
+        message:
+          raw && rawHasCjk
+            ? raw
+            : '目标宿主机当前离线，请先恢复宿主机在线后再提交登记。',
+        field: 'banner',
+      };
+    }
+    return {
+      message: formatUiError(err, '添加项目失败'),
+      field: 'banner',
+    };
+  }
 
   async function registerPath(targetPath: string, customName?: string, key = 'submit') {
     if (!selectedHost) return;
     const cleanPath = targetPath.trim();
     const cleanName = (customName ?? deriveProjectNameFromPath(cleanPath)).trim();
-    if (!cleanPath || !cleanName) {
-      setError('请先选择或输入有效的本地项目路径与项目名称。');
+    if (!cleanPath) {
+      setRegistrationError('请先选择或输入有效的本地项目路径。', 'path');
+      return;
+    }
+    if (!cleanName) {
+      setRegistrationError('请输入有效的项目名称。', 'name');
+      return;
+    }
+    if (!selectedHost.online) {
+      setRegistrationError(
+        `宿主机 ${selectedHost.name} 当前离线，请先恢复宿主机在线后再提交登记。`,
+        'banner',
+      );
       return;
     }
     setBusyKey(key);
     setError(null);
+    setFieldError(null);
     try {
       const created = await projectsApi.create({
         hostId: selectedHost.id,
@@ -396,7 +548,8 @@ export function AddProjectModal({
       onProjectAdded(created, { openNewChat: openNewChatAfter });
       onClose();
     } catch (err) {
-      setError(formatUiError(err, '添加项目失败'));
+      const { message, field } = describeRegistrationError(err);
+      setRegistrationError(message, field);
     } finally {
       setBusyKey(null);
     }
@@ -404,10 +557,27 @@ export function AddProjectModal({
 
   async function handleConfirmCurrent(e: FormEvent) {
     e.preventDefault();
-    if (
-      browseData?.currentRegisteredProjectId &&
-      pathInput.trim() === browseData.currentPath
-    ) {
+    if (!selectedHost) return;
+    if (!selectedHost.online) {
+      setRegistrationError(
+        `宿主机 ${selectedHost.name} 当前离线，请先恢复宿主机在线后再提交登记。`,
+        'banner',
+      );
+      return;
+    }
+    if (browseLoading) {
+      setRegistrationError('正在校验远程目录，请稍候再提交。', 'banner');
+      return;
+    }
+    if (browseError) {
+      setRegistrationError('当前目录未通过远程校验，请修正路径并点击「前往」重新验证。', 'path');
+      return;
+    }
+    if (!browseData || trimmedPath !== browseData.currentPath) {
+      setRegistrationError('请先点击「前往」校验当前输入的目录路径后再提交。', 'path');
+      return;
+    }
+    if (browseData.currentRegisteredProjectId) {
       const existing = hostProjects.find((p) => p.id === browseData.currentRegisteredProjectId);
       if (existing) {
         onSelectHost?.(existing.hostId);
@@ -416,7 +586,7 @@ export function AddProjectModal({
         return;
       }
     }
-    await registerPath(pathInput, nameInput, 'submit-current');
+    await registerPath(trimmedPath, trimmedName || undefined, 'submit-current');
   }
 
   async function handleOpenExistingEntry(entry: HostBrowseDirEntry) {
@@ -458,7 +628,7 @@ export function AddProjectModal({
       }
     } catch (err) {
       if (discoverReqSeqRef.current !== reqSeq) return;
-      setError(formatUiError(err, '扫描宿主机项目失败'));
+      setBannerError(formatUiError(err, '扫描宿主机项目失败'));
     } finally {
       if (discoverReqSeqRef.current === reqSeq) {
         setDiscoverBusy(false);
@@ -481,7 +651,7 @@ export function AddProjectModal({
       onProjectAdded(created, { openNewChat: openNewChatAfter });
       onClose();
     } catch (err) {
-      setError(formatUiError(err, '克隆 GitHub 仓库失败'));
+      setBannerError(formatUiError(err, '克隆 GitHub 仓库失败'));
     } finally {
       setBusyKey(null);
     }
@@ -491,14 +661,14 @@ export function AddProjectModal({
     e.preventDefault();
     const parsed = parseRepoInputForClone(manualCloneInput);
     if (!parsed) {
-      setError('请输入有效的仓库标识（如 owner/repo 或 https://github.com/owner/repo.git）。');
+      setBannerError('请输入有效的仓库标识（如 owner/repo 或 https://github.com/owner/repo.git）。');
       return;
     }
     await handleCloneRepo(parsed, 'manual-clone');
   }
 
   const currentIsAlreadyRegistered = Boolean(
-    browseData?.currentRegisteredProjectId && pathInput.trim() === browseData.currentPath,
+    browseData?.currentRegisteredProjectId && pathMatchesLoadedDir,
   );
 
   return (
@@ -582,10 +752,12 @@ export function AddProjectModal({
                 e.preventDefault();
                 setTab(order[(idx + 1) % order.length]!);
                 setError(null);
+                setFieldError(null);
               } else if (e.key === 'ArrowLeft') {
                 e.preventDefault();
                 setTab(order[(idx - 1 + order.length) % order.length]!);
                 setError(null);
+                setFieldError(null);
               }
             }}
           >
@@ -597,6 +769,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('browse');
                 setError(null);
+                setFieldError(null);
               }}
             >
               <FolderIcon size={13} />
@@ -610,6 +783,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('discover');
                 setError(null);
+                setFieldError(null);
               }}
             >
               <ZapIcon size={13} />
@@ -623,6 +797,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('github');
                 setError(null);
+                setFieldError(null);
               }}
             >
               <GlobeIcon size={13} />
@@ -632,8 +807,13 @@ export function AddProjectModal({
         </div>
 
         <div className="cc-ap-body">
-          {error && (
-            <div style={{ marginBottom: 10 }}>
+          {error && tab !== 'browse' && (
+            <div
+              ref={errorBannerRef}
+              id="cc-ap-register-error"
+              tabIndex={-1}
+              style={{ marginBottom: 10, outline: 'none' }}
+            >
               <Banner tone="error">{error}</Banner>
             </div>
           )}
@@ -684,11 +864,20 @@ export function AddProjectModal({
                   <span className="cc-ap-btn-txt">上级</span>
                 </button>
                 <input
-                  className="cc-input mono cc-ap-path-input"
+                  ref={pathInputRef}
+                  className={`cc-input mono cc-ap-path-input ${fieldError === 'path' ? 'is-invalid' : ''}`}
+                  aria-invalid={fieldError === 'path' ? true : undefined}
+                  aria-describedby={fieldError === 'path' && error ? 'cc-ap-register-error' : undefined}
+                  style={
+                    fieldError === 'path'
+                      ? { borderColor: 'var(--red)', outline: '2px solid var(--red)', outlineOffset: 1 }
+                      : undefined
+                  }
                   value={pathInput}
                   onChange={(e) => {
                     const next = e.target.value;
                     setPathInput(next);
+                    if (fieldError === 'path') setFieldError(null);
                     if (!nameTouched) {
                       setNameInput(deriveProjectNameFromPath(next));
                     }
@@ -862,7 +1051,7 @@ export function AddProjectModal({
                               type="button"
                               size="sm"
                               variant="primary"
-                              disabled={Boolean(busyKey)}
+                              disabled={Boolean(busyKey) || !selectedHost.online || browseLoading || Boolean(browseError)}
                               onClick={() => void registerPath(entry.path, entry.name, `entry:${entry.path}`)}
                             >
                               {rowBusy ? '添加中…' : '选为项目'}
@@ -1084,18 +1273,47 @@ export function AddProjectModal({
 
         {/* Pinned Footer outside scroll area so mobile never clips confirm CTA */}
         {selectedHost && tab === 'browse' && (
-          <form onSubmit={handleConfirmCurrent} className="cc-ap-confirm-bar cc-ap-pinned-footer">
+          <form
+            onSubmit={handleConfirmCurrent}
+            className="cc-ap-confirm-bar cc-ap-pinned-footer"
+            noValidate
+          >
+            {error && (
+              <div
+                ref={errorBannerRef}
+                id="cc-ap-register-error"
+                tabIndex={-1}
+                className="cc-ap-footer-error"
+                style={{ flexBasis: '100%', marginBottom: 2, outline: 'none' }}
+              >
+                <Banner tone="error">{error}</Banner>
+              </div>
+            )}
             <div className="cc-ap-confirm-fields">
               <label className="cc-ap-name-field">
                 <span className="cc-ap-field-label">项目名称</span>
                 <input
-                  className="cc-input"
-                  style={{ minHeight: 32, fontSize: 12.5 }}
+                  ref={nameInputRef}
+                  className={`cc-input ${fieldError === 'name' ? 'is-invalid' : ''}`}
+                  style={
+                    fieldError === 'name'
+                      ? {
+                          minHeight: 32,
+                          fontSize: 12.5,
+                          borderColor: 'var(--red)',
+                          outline: '2px solid var(--red)',
+                          outlineOffset: 1,
+                        }
+                      : { minHeight: 32, fontSize: 12.5 }
+                  }
+                  aria-invalid={fieldError === 'name' ? true : undefined}
+                  aria-describedby={fieldError === 'name' && error ? 'cc-ap-register-error' : undefined}
                   required
                   value={nameInput}
                   onChange={(e) => {
                     setNameInput(e.target.value);
                     setNameTouched(true);
+                    if (fieldError === 'name') setFieldError(null);
                   }}
                   placeholder="自动取文件夹名，可自定义"
                 />
@@ -1119,7 +1337,15 @@ export function AddProjectModal({
                 type="submit"
                 size="sm"
                 variant="primary"
-                disabled={Boolean(busyKey) || !pathInput.trim() || !nameInput.trim()}
+                disabled={
+                  Boolean(busyKey) ||
+                  !trimmedPath ||
+                  !trimmedName ||
+                  !selectedHost.online ||
+                  browseLoading ||
+                  Boolean(browseError) ||
+                  !currentDirValid
+                }
               >
                 <PlusIcon size={12} />
                 <span>
@@ -1135,9 +1361,17 @@ export function AddProjectModal({
                 </span>
               </Button>
             </div>
-            {(!pathInput.trim() || !nameInput.trim()) && (
+            {!selectedHost.online ? (
+              <FieldHint tone="warn">宿主机离线，请先恢复宿主机在线后再提交登记（已保留当前草稿）</FieldHint>
+            ) : browseLoading ? (
+              <FieldHint>正在校验远程目录…</FieldHint>
+            ) : browseError ? (
+              <FieldHint tone="error">当前目录未通过远程校验，请修正路径并点击「前往」</FieldHint>
+            ) : !trimmedPath || !trimmedName ? (
               <FieldHint>请输入有效的目录路径与项目名称后提交</FieldHint>
-            )}
+            ) : !pathMatchesLoadedDir ? (
+              <FieldHint tone="warn">请先点击「前往」校验当前输入的目录路径</FieldHint>
+            ) : null}
           </form>
         )}
       </div>

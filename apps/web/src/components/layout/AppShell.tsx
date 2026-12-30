@@ -680,27 +680,28 @@ export function AppShell({
     extraCls = '',
     microLabel?: string,
     activeSurface = true,
-  ) =>
-    (onSelectThemePreset || onToggleThemePreset) && (
-      <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
-        <button
-          type="button"
-          className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
-          onClick={() => {
-            if (onSelectThemePreset) {
-              setThemeMenuOpen((v) => !v);
-            } else {
-              onToggleThemePreset?.();
-            }
-          }}
-          aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
-          aria-expanded={onSelectThemePreset ? activeSurface && themeMenuOpen : undefined}
-          data-tip={`视觉风格：${themePresetDef.name}`}
-          aria-label="切换视觉主题风格"
-        >
-          <ContrastIcon size={iconSize} />
-          {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
-        </button>
+  ) => (
+    <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
+      <button
+        type="button"
+        className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
+        onClick={() => {
+          if (onSelectThemePreset) {
+            setThemeMenuOpen((v) => !v);
+          } else if (onToggleThemePreset) {
+            onToggleThemePreset();
+          } else {
+            onToggleTheme();
+          }
+        }}
+        aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
+        aria-expanded={onSelectThemePreset ? activeSurface && themeMenuOpen : undefined}
+        data-tip={`视觉风格：${themePresetDef.name}`}
+        aria-label="切换视觉主题风格"
+      >
+        <ContrastIcon size={iconSize} />
+        {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
+      </button>
         {activeSurface && themeMenuOpen && onSelectThemePreset && (
           <div
             className="v4-theme-preset-popover"

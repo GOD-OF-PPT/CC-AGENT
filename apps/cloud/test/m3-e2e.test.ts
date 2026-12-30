@@ -178,14 +178,16 @@ describe('M3 End-to-End Integration (AGENTS.md Sync, Cross-Review, Loop Workflow
     const hostsList = await apiJson<{ items: Array<{ id: string }> }>('/api/hosts');
     hostId = hostsList.data.items[0].id;
 
+    // Project registration validates the remote directory through the online host.
+    startHost();
+    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null), 10_000);
+
     const projRes = await apiJson<{ id: string }>('/api/projects', {
       method: 'POST',
       body: { hostId, name: 'm3-repo', repoPath: repoDir, defaultBranch: 'main' },
     });
+    expect(projRes.status).toBe(201);
     projectId = projRes.data.id;
-
-    startHost();
-    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null), 10_000);
   });
 
   afterAll(async () => {

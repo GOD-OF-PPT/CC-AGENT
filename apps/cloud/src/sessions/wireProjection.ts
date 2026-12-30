@@ -267,11 +267,15 @@ export function buildLazyEventDetail(row: {
 
 /**
  * Cleans legacy ACP `session/load` pre-`ready` replay noise and guarantees exact
- * chronological turn boundaries (synthetic negative seqs) plus strict monotonic
- * `seq ASC` ordering within each contiguous host-event streaming run.
+ * chronological turn boundaries (synthetic negative seqs) plus strictly monotonic
+ * `seq ASC` ordering for every session's positive host events. Duplicate events
+ * are removed by `id` and `(sessionId, seq)` before ordering, and negative-seq
+ * virtual events never split a positive streaming run into separately sorted
+ * fragments.
  */
 export function sortAndFilterTaskEvents<
   T extends {
+    id?: string | null;
     seq: number | bigint;
     sessionId?: string | null;
     eventType: string;
@@ -318,44 +322,70 @@ export function sortAndFilterTaskEvents<
     return Number.isFinite(parsed) ? parsed : 0;
   };
 
-  // 2. Sort globally by createdAt ASC (tie-break by seq ASC) to position synthetic turn boundaries (< 0)
-  filtered.sort((a, b) => {
-    const dt = tsMs(a.createdAt) - tsMs(b.createdAt);
-    if (dt !== 0) return dt;
-    return Number(a.seq) - Number(b.seq);
+  // 2. Idempotently dedupe by event id and (sessionId, seq) before ordering.
+  const seenIds = new Set<string>();
+  const seenSeqKeys = new Set<string>();
+  const unique: Array<{
+    row: T;
+    index: number;
+    ts: number;
+    seq: number;
+    sessionKey: string;
+  }> = [];
+  filtered.forEach((row, index) => {
+    const rawId = row.id;
+    const id = typeof rawId === 'string' && rawId.length > 0 ? rawId : null;
+    const seq = Number(row.seq);
+    const sessionKey = row.sessionId ?? '';
+    const seqKey = `${sessionKey}\u0000${seq}`;
+    if ((id !== null && seenIds.has(id)) || seenSeqKeys.has(seqKey)) return;
+    if (id !== null) seenIds.add(id);
+    seenSeqKeys.add(seqKey);
+    unique.push({
+      row,
+      index,
+      ts: tsMs(row.createdAt),
+      seq,
+      sessionKey,
+    });
   });
 
-  // 3. Within each contiguous run of positive host seqs between synthetic (< 0) turn boundaries,
-  //    preserve session appearance order and sort strictly by monotonic `seq ASC` so microsecond
-  //    async DB insert jitter never scrambles streaming token chunks.
-  const out: T[] = [];
-  let i = 0;
-  while (i < filtered.length) {
-    if (Number(filtered[i].seq) <= 0) {
-      out.push(filtered[i]);
-      i++;
-      continue;
-    }
-    let j = i;
-    while (j < filtered.length && Number(filtered[j].seq) > 0) {
-      j++;
-    }
-    const run = filtered.slice(i, j);
-    const sessionOrder = new Map<string, number>();
-    for (const item of run) {
-      const sk = item.sessionId ?? '';
-      if (!sessionOrder.has(sk)) sessionOrder.set(sk, sessionOrder.size);
-    }
-    run.sort((a, b) => {
-      const sa = sessionOrder.get(a.sessionId ?? '') ?? 0;
-      const sb = sessionOrder.get(b.sessionId ?? '') ?? 0;
-      if (sa !== sb) return sa - sb;
-      return Number(a.seq) - Number(b.seq);
-    });
-    out.push(...run);
-    i = j;
-  }
+  // 3. Chronological skeleton positions negative virtual events and session appearance order.
+  const chronological = unique.slice().sort((a, b) => {
+    if (a.ts !== b.ts) return a.ts - b.ts;
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    return a.index - b.index;
+  });
 
+  // 4. Sort every positive host event globally per session by monotonic seq.
+  const sessionOrder = new Map<string, number>();
+  for (const item of chronological) {
+    if (item.seq <= 0) continue;
+    if (!sessionOrder.has(item.sessionKey)) {
+      sessionOrder.set(item.sessionKey, sessionOrder.size);
+    }
+  }
+  const positives = chronological
+    .filter((item) => item.seq > 0)
+    .sort((a, b) => {
+      const sa = sessionOrder.get(a.sessionKey) ?? 0;
+      const sb = sessionOrder.get(b.sessionKey) ?? 0;
+      if (sa !== sb) return sa - sb;
+      if (a.seq !== b.seq) return a.seq - b.seq;
+      return a.index - b.index;
+    });
+
+  // 5. Replay the chronological slot skeleton: negative events keep their slot,
+  //    positive slots are filled from the seq-sorted stream.
+  const out: T[] = [];
+  let positiveCursor = 0;
+  for (const item of chronological) {
+    if (item.seq <= 0) {
+      out.push(item.row);
+    } else {
+      out.push(positives[positiveCursor++]!.row);
+    }
+  }
   return out;
 }
 

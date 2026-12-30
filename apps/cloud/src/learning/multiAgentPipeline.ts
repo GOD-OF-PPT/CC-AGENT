@@ -293,11 +293,17 @@ export function repairUnescapedJsonQuotes(input: string): string {
 
 function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>): boolean {
   switch (tagName.toUpperCase()) {
-    case 'SCAN_REPORT_JSON':
+    case 'SCAN_REPORT_JSON': {
+      const verdict = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
+      const hasKnownVerdict =
+        verdict === 'HEALTHY_NOOP' ||
+        verdict === 'NEEDS_OPTIMIZATION' ||
+        verdict === 'NEEDS_ARCH_CONSOLIDATION';
       return (
-        typeof obj.verdict === 'string' &&
+        hasKnownVerdict &&
         (Array.isArray(obj.findings) || typeof obj.healthScore === 'number')
       );
+    }
     case 'PLAN_SPEC_JSON':
       return (
         Array.isArray(obj.allowedFiles) &&
@@ -416,26 +422,24 @@ function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
   if (!raw) return null;
   // 1. XML tags (closed or unclosed at EOF), markdown fenced ```TAG_NAME ... ```, or label + ```json
-  const candidatePatterns: Array<{ re: RegExp; requireSchema: boolean }> = [
-    { re: new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'), requireSchema: false },
-    { re: new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'), requireSchema: false },
-    { re: new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'), requireSchema: true },
-    {
-      re: new RegExp(
-        `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
-        'i',
-      ),
-      requireSchema: false,
-    },
+  const candidatePatterns: RegExp[] = [
+    new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'),
+    new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
+    new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'),
+    new RegExp(
+      `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
+      'i',
+    ),
   ];
-  for (const { re, requireSchema } of candidatePatterns) {
+  for (const re of candidatePatterns) {
     const match = raw.match(re);
     if (!match?.[1]) continue;
     const res = parseJsonObjectBodyWithMeta(match[1]);
     if (!res) continue;
-    // Any trailing-delimiter repair or unclosed-EOF match MUST pass schema validation
-    // so truncated streams can never fabricate false PASS / HEALTHY_NOOP / empty planSpec!
-    if ((requireSchema || res.repairedTrailing) && !matchesTaggedObjectSchema(tagName, res.parsed)) {
+    // Closed tags, quote repairs and trailing-delimiter repairs MUST all pass structural
+    // validation so empty objects like `<SCAN_REPORT_JSON>{}</SCAN_REPORT_JSON>` can never be
+    // defaulted into NEEDS_OPTIMIZATION, and truncated streams can't fabricate PASS/HEALTHY_NOOP.
+    if (!matchesTaggedObjectSchema(tagName, res.parsed)) {
       continue;
     }
     return res.parsed;

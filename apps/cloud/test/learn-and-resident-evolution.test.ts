@@ -2054,6 +2054,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
               );
               return;
             }
+            if (frame.type === 'git.worktree.files') {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id }),
+                ),
+              );
+              return;
+            }
             if (frame.type === 'git.learning.write' || frame.type === 'git.worktree.read_file') {
               ws.send(
                 JSON.stringify(
