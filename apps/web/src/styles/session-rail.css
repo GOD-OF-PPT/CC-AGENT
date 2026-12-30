@@ -147,12 +147,6 @@
   color: var(--text-3, var(--dim));
   font: var(--fs-meta, 12px)/normal var(--font-sans);
 }
-.session-rail .session-modes-leading {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
 .session-rail .session-modes button:is(.cc-desktop-filter-toggle,.v5-filter-toggle-btn,.cc-sidebar-filter-reset) {
   display: block;
   width: auto !important;
@@ -167,19 +161,6 @@
   border-radius: 4px;
   min-height: var(--session-hit) !important;
   font: 600 13px/normal var(--font-sans);
-}
-.session-rail .session-modes .cc-sidebar-inbox-badge {
-  display: inline-flex;
-  align-items: center;
-  min-height: 22px;
-  padding: 2px 7px;
-  border-radius: var(--radius-pill, 12px);
-  border: 0;
-  background: color-mix(in srgb, var(--amber) 16%, var(--raised));
-  color: var(--signal-ask, var(--amber));
-  font: 500 var(--fs-num, 11.5px)/1.2 var(--font-sans);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 .session-rail .session-modes .cc-sidebar-refresh-error-btn {
   display: inline-flex;
@@ -254,7 +235,6 @@
 .session-rail .session-tools .v5-rail-foot-group { justify-content: space-between; }
 .session-rail .session-tools .cc-rail-view-btn { justify-content: center; }
 .session-rail .session-filters button { min-height: var(--session-hit); }
-.session-rail .session-filters .v3-inbox-triage-bar { display: flex; gap: 4px; }
 
 /* The lifecycle list uses plain section counts and a single selected sheet. */
 .session-rail .v3-sidebar-scroll {
@@ -827,21 +807,6 @@
   .session-rail .cc-rail-add-input {
     min-height: var(--hit-touch, 44px);
     font-size: var(--fs-title, 16px);
-  }
-  .session-rail .session-modes .cc-sidebar-inbox-badge {
-    position: relative;
-    isolation: isolate;
-    min-height: var(--hit-touch, 44px);
-    padding-inline: 10px;
-    background: transparent;
-  }
-  .session-rail .session-modes .cc-sidebar-inbox-badge::before {
-    content: '';
-    position: absolute;
-    inset: 11px 2px;
-    border-radius: var(--radius-pill, 12px);
-    background: color-mix(in srgb, var(--amber) 16%, var(--raised));
-    z-index: -1;
   }
 
   .session-rail .session-tools .v5-rail-foot-group { display: flex; flex-wrap: wrap; }

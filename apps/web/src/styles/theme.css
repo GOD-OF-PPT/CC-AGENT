@@ -14993,62 +14993,7 @@ article.cc-kanban-card button:focus-visible {
   color: var(--dim);
 }
 
-/* Sidebar V2: Inbox Triage Bar, Desktop Context Menu & Drag-and-Drop Shelves */
-.v3-inbox-triage-bar {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.v3-inbox-triage-pill {
-  flex: 1;
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--amberline, var(--line));
-  background: var(--amberwash, var(--well));
-  color: var(--ink);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.v3-inbox-triage-pill.active {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: var(--on-primary);
-}
-
-.v3-inbox-next-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--well);
-  color: var(--text);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-@media (hover: hover) {
-  .v3-inbox-next-btn:hover {
-    border-color: var(--accent-border);
-    color: var(--ink);
-  }
-}
-
+/* Sidebar V2: Desktop Context Menu & Drag-and-Drop Shelves */
 .v3-thread-row.is-dragging {
   opacity: 0.55;
 }
@@ -23104,19 +23049,6 @@ html[data-kb-open='1'] .v3-docked-question-tray .v3-question-footer {
   .v5-harness-icon-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   }
-  .v3-inbox-triage-pill {
-    min-height: 44px !important;
-    height: 44px !important;
-    font-size: 12px !important;
-  }
-  .v3-inbox-next-btn.is-icon-only {
-    width: 44px !important;
-    min-width: 44px !important;
-    height: 44px !important;
-    min-height: 44px !important;
-    padding: 0 !important;
-    justify-content: center !important;
-  }
 }
 
 @media (max-width: 359px) {
@@ -27440,8 +27372,6 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
 .v3-host-filter-chip:focus-visible,
 .v4-harness-chip:focus-visible,
 .v4-harness-clear-btn:focus-visible,
-.v3-inbox-triage-pill:focus-visible,
-.v3-inbox-next-btn:focus-visible,
 .v3-rail-section-head:focus-visible,
 .v3-rail-batch-btn:focus-visible,
 .v3-thread-action-btn:focus-visible,

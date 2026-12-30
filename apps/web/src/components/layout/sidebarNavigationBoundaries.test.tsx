@@ -836,12 +836,12 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(list.querySelector('[role="alert"]')).toBeNull();
     });
 
-    it('counts and rotates only through pending sessions matching the host, search and engine', () => {
+    it('filters sessions across host, search and engine without rendering pending inbox triage controls', () => {
       const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
       const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
-      const onSelectSession = vi.fn();
-      const { container, root, props } = renderSidebar({
-        onSelectSession,
+      const onChangeHostFilter = vi.fn();
+      const { container } = renderSidebar({
+        onChangeHostFilter,
         hosts: [makeHost(), makeHost({ id: 'h2' })],
         hostFilterId: 'h1',
         unifiedSessions: [
@@ -861,39 +861,27 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
           input.dispatchEvent(new Event('input', { bubbles: true }));
         });
       };
-      const next = '.v3-inbox-next-btn';
-      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
-      const select = (id: string) => act(() => root.render(
-        <ThreadSidebar {...props} selection={{ kind: 'task', id }} />,
-      ));
+      const visibleRowCount = () => container.querySelectorAll('.v3-thread-row').length;
+      expect(container.querySelector('.cc-sidebar-inbox-badge')).toBeNull();
       click('.cc-desktop-filter-toggle');
+      expect(container.querySelector('.v3-inbox-triage-bar')).toBeNull();
+      expect(container.querySelector('.v3-inbox-triage-pill')).toBeNull();
+      expect(container.querySelector('.v3-inbox-next-btn')).toBeNull();
       click('.v5-h-icon-chip.h-codex, .v5-h-icon-chip.h-co');
       search('合并');
-      expect(count()).toContain('(2)');
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
-      select(first.id);
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'last' });
-      select(last.id);
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
-      click('.v3-inbox-triage-pill');
+      expect(visibleRowCount()).toBe(2);
       search('发布');
-      expect(count()).toContain('(1)');
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'unrelated' });
-      select('unrelated');
-      expect(container.querySelector(next)).toBeNull();
+      expect(visibleRowCount()).toBe(1);
       search('没有匹配');
-      expect(count()).toContain('(0)');
-      expect(container.querySelector(next)).toBeNull();
+      expect(visibleRowCount()).toBe(0);
+      expect(container.querySelector('.session-load')?.textContent).toContain('当前筛选条件下暂无匹配会话');
       click('.v4-search-clear-btn');
-      expect(count()).toContain('(3)');
+      expect(visibleRowCount()).toBe(3);
       click('.cc-desktop-filter-toggle');
       expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
       click('.cc-sidebar-filter-reset');
-      expect(count()).toContain('(4)');
+      expect(visibleRowCount()).toBe(4);
+      expect(onChangeHostFilter).toHaveBeenCalledWith(null);
     });
 
     it('distinguishes the five execution states, unread attention and settlement independently', () => {
@@ -909,8 +897,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         projectLabel: index % 2 ? 'Relay CLI' : 'Atlas Web',
       }));
       const { container, root, props } = renderSidebar({ unifiedSessions: sessions });
-      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
-      expect(count()).toContain('(4)');
+      const attentionRowCount = () => container.querySelectorAll('.v3-thread-row.is-attention').length;
+      expect(attentionRowCount()).toBe(4);
       expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
       for (const [status, label] of states) {
         const row = container.querySelector(`.v3-thread-row[aria-label*="${label}"]`)!;
@@ -921,10 +909,10 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         <ThreadSidebar {...props} unifiedSessions={items} />,
       ));
       update(sessions.map(item => ({ ...item, unread: item.status === 'completed' })));
-      expect(count()).toContain('(5)');
+      expect(attentionRowCount()).toBe(5);
       expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
       update(sessions.map(item => ({ ...item, lifecycleState: item.status === 'review' ? 'settled' : 'active' })));
-      expect(count()).toContain('(3)');
+      expect(attentionRowCount()).toBe(3);
     });
 
     it('updates the leading mark and spoken state together for a live session', () => {

@@ -16,7 +16,6 @@ import { createPortal } from 'react-dom';
 import {
   ActivityIcon,
   AlertCircleIcon,
-  ArrowRightIcon,
   CheckIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -31,7 +30,6 @@ import {
   PlusIcon,
   RefreshIcon,
   ReplyIcon,
-  ShieldAlertIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
 import { Button, DisabledHint } from '../../components/ui/primitives';
@@ -297,7 +295,7 @@ const SNOOZE_PRESET_OPTIONS: ReadonlyArray<{
   },
 ];
 
-export function isInboxAttentionSession(item: UnifiedSessionItem): boolean {
+function isAttentionSession(item: UnifiedSessionItem): boolean {
   if (item.lifecycleState === 'settled') return false;
   return (
     item.status === 'waiting_approval' ||
@@ -363,7 +361,6 @@ export function ThreadSidebar({
   };
   const [query, setQuery] = useState('');
   const [harnessFilter, setHarnessFilter] = useState<HarnessKind | null>(null);
-  const [inboxOnly, setInboxOnly] = useState(false);
   const [menuPosition, setCtxMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const menuItem = menuPosition && unifiedSessions.find((s) => s.key === menuPosition.key);
   const ctxMenu = menuItem && menuPosition ? { ...menuPosition, item: menuItem } : null;
@@ -792,19 +789,10 @@ export function ThreadSidebar({
     [activeBaseFiltered],
   );
 
-  const matchingSessions = useMemo(
+  const filtered = useMemo(
     () => harnessFilter ? baseFiltered.filter((item) => item.harness === harnessFilter) : baseFiltered,
     [baseFiltered, harnessFilter],
   );
-  const inboxItems = useMemo(
-    () => matchingSessions.filter(isInboxAttentionSession),
-    [matchingSessions],
-  );
-  const filtered = inboxOnly ? inboxItems : matchingSessions;
-  const selectedInboxIndex = inboxItems.findIndex(isSelected);
-  const nextInboxItem = !inboxItems.length || (inboxItems.length === 1 && selectedInboxIndex === 0)
-    ? undefined
-    : inboxItems[(selectedInboxIndex + 1) % inboxItems.length];
 
   const draggingItem = useMemo(
     () => (draggingThreadKey ? unifiedSessions.find((s) => s.key === draggingThreadKey) ?? null : null),
@@ -890,7 +878,7 @@ export function ThreadSidebar({
 
     const list = Array.from(map.values()).filter((g) => {
       if (!g.projectId && g.rows.length === 0) return false;
-      if ((harnessFilter || inboxOnly) && g.rows.length === 0) return false;
+      if (harnessFilter && g.rows.length === 0) return false;
       if (!q) return true;
       return g.rows.length > 0 || g.name.toLowerCase().includes(q);
     });
@@ -932,7 +920,7 @@ export function ThreadSidebar({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [projects, filtered, hostFilterId, query, harnessFilter, inboxOnly]);
+  }, [projects, filtered, hostFilterId, query, harnessFilter]);
 
   // Host resource pressure check (>= 88% RAM or < 10 GiB free disk)
   const hostPressure = useMemo(() => {
@@ -1170,7 +1158,7 @@ export function ThreadSidebar({
       ? hostName ?? (hasSource ? null : item.harness.toUpperCase())
       : projectLabel;
     const isRunningRow = state === 'running';
-    const isAttentionRow = !isSettled && (isInboxAttentionSession(item) || Boolean(wtProg?.requiresApproval));
+    const isAttentionRow = !isSettled && (isAttentionSession(item) || Boolean(wtProg?.requiresApproval));
     const isIdleRow = !isRunningRow && !isAttentionRow && !selected;
     const rowTps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id] : undefined;
     const currentTps = rowTps?.currentTps ?? 0;
@@ -1609,10 +1597,9 @@ export function ThreadSidebar({
   const batchArmed = batchSettleConfirm.armedKey === batchKey;
   const hasHostOrHarnessFilter = harnessFilter !== null || Boolean(hostFilterId);
   const hasClearableFilter =
-    hasHostOrHarnessFilter || inboxOnly || query.trim().length > 0;
+    hasHostOrHarnessFilter || query.trim().length > 0;
   function resetFilters() {
     setHarnessFilter(null);
-    setInboxOnly(false);
     setQuery('');
     onChangeHostFilter?.(null);
   }
@@ -1750,37 +1737,17 @@ export function ThreadSidebar({
           </div>
         </div>
         <div className="session-modes">
-          <div className="session-modes-leading">
-            <button
-              ref={filterTriggerRef}
-              type="button"
-              className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
-              aria-expanded={showFilterRows}
-              aria-controls={controlsId}
-              aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
-              onClick={() => setShowFilterRows((open) => !open)}
-            >
-              {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
-            </button>
-            {!showFilterRows && inboxItems.length > 0 && (
-              <button
-                type="button"
-                className="cc-sidebar-inbox-badge"
-                data-tip="展开待处理会话分拣"
-                aria-label={`待处理 ${inboxItems.length} 条，点击展开筛选与分拣`}
-                onClick={() => {
-                  setShowFilterRows(true);
-                  window.requestAnimationFrame(() => {
-                    sidebarAsideRef.current
-                      ?.querySelector<HTMLElement>('.v3-inbox-triage-bar button')
-                      ?.focus({ preventScroll: true });
-                  });
-                }}
-              >
-                待处理 {inboxItems.length}
-              </button>
-            )}
-          </div>
+          <button
+            ref={filterTriggerRef}
+            type="button"
+            className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
+            aria-expanded={showFilterRows}
+            aria-controls={controlsId}
+            aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
+            onClick={() => setShowFilterRows((open) => !open)}
+          >
+            {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
+          </button>
           {viewCount}
         </div>
         {showAddProj && (
@@ -1882,31 +1849,6 @@ export function ThreadSidebar({
               </DisabledHint>
             )}
           </div>
-          {(inboxItems.length > 0 || inboxOnly) && (
-            <div className="v3-inbox-triage-bar" role="region" aria-label="待处理收件箱分拣">
-              <button
-                type="button"
-                className={`v3-inbox-triage-pill ${inboxOnly ? 'active' : ''}`}
-                aria-pressed={inboxOnly}
-                onClick={() => setInboxOnly((v) => !v)}
-              >
-                <ShieldAlertIcon size={13} />
-                <span>{isMobileTouch ? '待处理' : '待处理收件箱'} ({formatSessionCountBadge(inboxItems.length)})</span>
-              </button>
-              {nextInboxItem && (
-                <button
-                  type="button"
-                  className={`v3-inbox-next-btn ${isMobileTouch ? 'is-icon-only' : ''}`}
-                  data-tip={`下一条 · ${nextInboxItem.title}`}
-                  aria-label="跳转到下一条待处理会话"
-                  onClick={() => handleSelect(nextInboxItem)}
-                >
-                  {!isMobileTouch && <span>下一条</span>}
-                  <ArrowRightIcon size={isMobileTouch ? 14 : 11} />
-                </button>
-              )}
-            </div>
-          )}
 
           {showFilterRows && activeHosts.length > 1 && onChangeHostFilter && (
             <div className="v3-sidebar-host-filter" role="group" aria-label="按宿主机筛选">
@@ -2123,9 +2065,7 @@ export function ThreadSidebar({
               <span>
                 {unifiedSessions.length === 0
                   ? '暂无会话。选择「新建会话」开始对话，或同步宿主机历史。'
-                  : inboxOnly
-                    ? '当前筛选范围内没有待处理会话。'
-                    : '当前筛选条件下暂无匹配会话。'}
+                  : '当前筛选条件下暂无匹配会话。'}
               </span>
               {hasClearableFilter && (
                 <div>
