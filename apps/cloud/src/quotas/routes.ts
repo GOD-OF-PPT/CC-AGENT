@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
-import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, isNull, lte, notExists, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -166,6 +166,43 @@ export function isContradictoryFreeCodexRpc(
   const sampledMs = typeof cur.sampledAt === 'string' ? Date.parse(cur.sampledAt) : Number.NaN;
   const evidenceMs = Number.isFinite(sampledMs) ? sampledMs : existingUpdatedAtMs;
   return nowMs - evidenceMs <= PAID_SESSION_GUARD_WINDOW_MS;
+}
+
+function inQuotaCooldown(row: QuotaRow | undefined, nowMs: number): boolean {
+  return row?.status === 'exhausted' &&
+    (row.resetAt?.getTime() ?? row.updatedAt.getTime() + 5 * 60_000) > nowMs;
+}
+
+const quotaSeverity: Record<string, number> = { unknown: 0, normal: 1, warning: 2, exhausted: 3 };
+
+function admitsTranscript(
+  current: QuotaRow,
+  item: QuotaSnapshotItem,
+  detail: Record<string, unknown>,
+  sampledMs: number,
+  resetAt: Date | null,
+  nowMs: number,
+): boolean {
+  if (!Number.isFinite(sampledMs) || sampledMs <= 0) return false;
+  const previous = current.detailJson ?? {};
+  const parsed = typeof previous.sampledAt === 'string' ? Date.parse(previous.sampledAt) : NaN;
+  const updatedMs = current.updatedAt.getTime();
+  // A workflow 429 carries forward the previous snapshot's sampledAt.
+  const previousMs = Number.isFinite(parsed) ? parsed : updatedMs;
+  const evidenceMs = current.source === 'passive_event' ? Math.max(previousMs, updatedMs) : previousMs;
+  const healsFreeRpc = item.harness === 'codex' && current.source === 'active_rpc' &&
+    current.status !== 'exhausted' && typeof previous.planType === 'string' &&
+    previous.planType.trim().toLowerCase() === 'free' && isPaidCodexPlanType(detail.planType) &&
+    nowMs - sampledMs <= PAID_SESSION_GUARD_WINDOW_MS;
+  if (sampledMs < evidenceMs && !healsFreeRpc) return false;
+  if (Math.floor(sampledMs / 1000) === Math.floor(evidenceMs / 1000)) {
+    const used = item.usedPercent ?? current.usedPercent;
+    if (quotaSeverity[item.status] < quotaSeverity[current.status]) return false;
+    if (used != null && current.usedPercent != null && used < current.usedPercent) return false;
+    if (!healsFreeRpc && sampledMs === evidenceMs && item.status === current.status && used === current.usedPercent &&
+        (resetAt ?? current.resetAt)?.getTime() === current.resetAt?.getTime()) return false;
+  }
+  return true;
 }
 
 function unchangedQuota(row: QuotaRow) {
@@ -533,110 +570,65 @@ export class QuotaService {
       }
     }
 
-    // Guard: local `passive_stats` / heuristic `local_transcript_est` fallback (e.g. Claude stats-cache.json
-    // or local JSONL estimate) must NOT clobber a fresh active `exhausted` state (e.g. from a real 429 passive_event) before reset/cooldown.
-    if (current && (item.source === 'passive_stats' || item.source === 'local_transcript_est')) {
-      const cur = current;
-      if (cur.status === 'exhausted') {
-        const resetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : Number.NaN;
-        const curUpdatedMs =
-          cur.updatedAt instanceof Date ? cur.updatedAt.getTime() : Date.parse(String(cur.updatedAt)) || 0;
-        const stillWithinCooldown = Number.isFinite(resetMs)
-          ? resetMs > now.getTime()
-          : now.getTime() - curUpdatedMs < 5 * 60 * 1000;
-        if (stillWithinCooldown) {
-          return;
-        }
-      }
-    }
-
-    if (current && item.source === 'local_transcript' && incomingSampledMs > 0) {
-      const cur = current;
-      const curDetail =
-        cur.detailJson && typeof cur.detailJson === 'object'
-          ? (cur.detailJson as Record<string, unknown>)
-          : {};
-      const parsedExistingSampleMs =
-        typeof curDetail.sampledAt === 'string' ? Date.parse(curDetail.sampledAt) : Number.NaN;
-      const existingSampledMs = Number.isFinite(parsedExistingSampleMs)
-        ? parsedExistingSampleMs
-        : cur.updatedAt instanceof Date
-          ? cur.updatedAt.getTime()
-          : Date.parse(String(cur.updatedAt)) || 0;
-
-      // Allow a fresh paid-tier transcript to heal a row previously overwritten by a Free active_rpc
-      const curPlanLow =
-        typeof curDetail.planType === 'string' ? curDetail.planType.trim().toLowerCase() : '';
-      const healsFreeRpc =
-        item.harness === 'codex' &&
-        cur.source === 'active_rpc' &&
-        curPlanLow === 'free' &&
-        isPaidCodexPlanType(rawDetail.planType) &&
-        now.getTime() - incomingSampledMs <= PAID_SESSION_GUARD_WINDOW_MS;
-
-      if (!healsFreeRpc && incomingSampledMs < existingSampledMs) {
-        return;
-      }
-      const sameUsed =
-        Math.round((item.usedPercent ?? -1) * 10) === Math.round((cur.usedPercent ?? -1) * 10);
-      const curResetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : 0;
-      const nextResetMs = validResetAt ? validResetAt.getTime() : curResetMs;
-      if (
-        !healsFreeRpc &&
-        incomingSampledMs === existingSampledMs &&
-        sameUsed &&
-        item.status === cur.status &&
-        curResetMs === nextResetMs
-      ) {
-        return;
-      }
-    }
-
+    const estimate = item.source === 'passive_stats' || item.source === 'local_transcript_est';
+    const siblingKey = modelKey === 'opus' ? 'claude-account' : 'opus';
+    const siblingPool = item.harness === 'claude' && (modelKey === 'opus' || modelKey === 'claude-account') && and(
+      eq(quotaStates.hostId, hostId),
+      eq(quotaStates.harness, item.harness),
+      eq(quotaStates.modelKey, siblingKey),
+    );
     const freeRpc = isFreeCodexAccountRpc(item, rawDetail);
     const target = [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey];
     let broadcastItem: QuotaSnapshotItem;
+    let sibling: QuotaRow | undefined;
     for (;;) {
+      // Both insert and update conflicts must re-evaluate admission against the winning evidence.
+      if (estimate && siblingPool) {
+        [sibling] = await this.db.select().from(quotaStates).where(siblingPool).limit(1);
+      }
+      const writeTime = new Date();
+      const nowMs = writeTime.getTime();
+      if (estimate && (inQuotaCooldown(current, nowMs) || inQuotaCooldown(sibling, nowMs))) return;
+      if (current && item.source === 'local_transcript' &&
+          !admitsTranscript(current, item, rawDetail, incomingSampledMs, validResetAt, nowMs)) return;
+
+      // Include the other alias in the CAS even when it was absent at admission.
+      const siblingCas = estimate && siblingPool
+        ? sibling
+          ? exists(this.db.select().from(quotaStates).where(and(siblingPool, unchangedQuota(sibling))))
+          : notExists(this.db.select().from(quotaStates).where(siblingPool))
+        : undefined;
       const detailJson = mergeQuotaDetailWithStickyMeta(current?.detailJson, rawDetail, item.source);
+      // A bare 429 starts a new cooldown unless the previous window is still active.
+      let nextResetAt = validResetAt ?? current?.resetAt ?? null;
+      if (item.source === 'passive_event' && item.status === 'exhausted' && !validResetAt &&
+          nextResetAt && nextResetAt.getTime() <= nowMs) {
+        nextResetAt = null;
+      }
       const values = {
         usedPercent: item.usedPercent ?? current?.usedPercent ?? null,
         status: item.status,
-        resetAt: validResetAt ?? current?.resetAt ?? null,
+        resetAt: nextResetAt,
         source: item.source,
         detailJson,
-        updatedAt: now,
+        updatedAt: writeTime,
       };
-      const insert = () => this.db.insert(quotaStates).values({
-        id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        hostId,
-        harness: item.harness,
-        modelKey,
-        ...values,
-      });
-      if (!freeRpc) {
-        const [saved] = current
-          ? await this.db
-              .update(quotaStates)
-              .set(values)
-              .where(and(pool, unchangedQuota(current)))
-              .returning()
-          : await insert().onConflictDoNothing({ target }).returning();
-        if (!saved) {
-          // A concurrent first report won the write; re-read so sticky metadata (e.g. provider_meta)
-          // is merged rather than overwritten by the conflict update.
-          [current] = await readQuota();
-          continue;
-        }
-        broadcastItem = { ...item, detail: detailJson };
-        break;
-      }
-
-      const guarded = current && isContradictoryFreeCodexRpc(
+      const insert = () => {
+        const id = `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const query = this.db.insert(quotaStates);
+        if (!siblingCas) return query.values({ id, hostId, harness: item.harness, modelKey, ...values });
+        return query.select(sql`select ${id}, ${hostId}, ${item.harness}, ${modelKey},
+          ${values.usedPercent}, ${values.status}, ${values.resetAt?.toISOString() ?? null},
+          ${values.source}, ${sql.param(detailJson, quotaStates.detailJson)}, ${writeTime.toISOString()}
+          where ${siblingCas}`);
+      };
+      const guarded = freeRpc && current && isContradictoryFreeCodexRpc(
         current.source,
         current.detailJson,
         current.updatedAt.getTime(),
         item,
         rawDetail,
-        Date.now(),
+        nowMs,
         current,
       );
       const changes = guarded
@@ -645,11 +637,10 @@ export class QuotaService {
       const [saved] = current
         ? await this.db.update(quotaStates)
             .set(changes)
-            .where(and(pool, unchangedQuota(current)))
+            .where(and(pool, unchangedQuota(current), siblingCas))
             .returning()
         : await insert().onConflictDoNothing({ target }).returning();
       if (!saved) {
-        // A concurrent 429 or first report won the write. Re-evaluate against its evidence.
         [current] = await readQuota();
         continue;
       }
@@ -669,33 +660,21 @@ export class QuotaService {
       break;
     }
 
-    // Reconcile official Claude single-pool quota aliases (`claude-account` written by passive 429
-    // vs `opus` reported by local `PollQuota` / manual reset) when recovering to `normal`.
-    if (
-      item.harness === 'claude' &&
-      !modelKey.startsWith('channel:') &&
-      item.status === 'normal' &&
-      (modelKey === 'opus' || modelKey === 'claude-account')
-    ) {
-      const siblingKeys = ['claude-account', 'opus'].filter((k) => k !== modelKey);
-      if (siblingKeys.length > 0) {
-        await this.db
-          .update(quotaStates)
-          .set({
-            status: 'normal',
-            usedPercent: item.usedPercent ?? null,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(quotaStates.hostId, hostId),
-              eq(quotaStates.harness, 'claude'),
-              inArray(quotaStates.modelKey, siblingKeys),
-              eq(quotaStates.status, 'exhausted'),
-              or(isNull(quotaStates.resetAt), lte(quotaStates.resetAt, now)),
-            ),
-          );
-      }
+    // Estimates may reconcile only the expired sibling they observed before the write.
+    if (siblingPool && item.status === 'normal' && (!estimate || sibling?.status === 'exhausted')) {
+      await this.db
+        .update(quotaStates)
+        .set({
+          status: 'normal',
+          usedPercent: item.usedPercent ?? null,
+          updatedAt: new Date(),
+        })
+        .where(and(
+          siblingPool,
+          eq(quotaStates.status, 'exhausted'),
+          estimate && sibling ? unchangedQuota(sibling) : undefined,
+          or(isNull(quotaStates.resetAt), lte(quotaStates.resetAt, new Date())),
+        ));
     }
 
     if ((item.status === 'warning' || item.status === 'exhausted') && current?.status !== item.status) {
