@@ -1,0 +1,536 @@
+{
+  "approved": "A",
+  "component": "FeedbackModal + FeedbackFloatingButton",
+  "base": {
+    "captures": 360,
+    "overflow": 0,
+    "siblingCollision": 0,
+    "verticalImbalance": 0,
+    "verticalTextCrush": 0,
+    "density": 120,
+    "contrast": 0,
+    "smallTouch": 192,
+    "tooltipXor": 0,
+    "interactionLoss": 0,
+    "totalFailures": 312,
+    "passed": false
+  },
+  "after": {
+    "captures": 360,
+    "overflow": 0,
+    "siblingCollision": 0,
+    "verticalImbalance": 0,
+    "verticalTextCrush": 0,
+    "density": 0,
+    "contrast": 0,
+    "smallTouch": 0,
+    "tooltipXor": 0,
+    "interactionLoss": 0,
+    "totalFailures": 0,
+    "passed": true
+  },
+  "frames": [
+    {
+      "id": "empty",
+      "label": "空白草稿 · 提交禁用",
+      "captures": 24,
+      "inventory375": 16,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "ready",
+      "label": "体验优化 · 常驻会话",
+      "captures": 24,
+      "inventory375": 17,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "stress-submit",
+      "label": "长草稿 · 4 张截图 · 30 条回执",
+      "captures": 24,
+      "inventory375": 24,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 4
+    },
+    {
+      "id": "submitting",
+      "label": "提交中 · 忙碌锁",
+      "captures": 24,
+      "inventory375": 17,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "offline",
+      "label": "连接中断 · 保留草稿",
+      "captures": 24,
+      "inventory375": 18,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "recoverable",
+      "label": "图片格式错误 · 可重新选择",
+      "captures": 24,
+      "inventory375": 18,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "queued",
+      "label": "已入队 · 等待处理",
+      "captures": 24,
+      "inventory375": 11,
+      "primary": 0,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "fab",
+      "label": "右侧入口 · 待确认",
+      "captures": 24,
+      "inventory375": 1,
+      "primary": 0,
+      "sizes": 1,
+      "borders": 1,
+      "truncated": 0
+    },
+    {
+      "id": "fab-empty",
+      "label": "右侧入口 · 无消息",
+      "captures": 24,
+      "inventory375": 1,
+      "primary": 0,
+      "sizes": 1,
+      "borders": 1,
+      "truncated": 0
+    },
+    {
+      "id": "fab-running",
+      "label": "右侧入口 · 进行中",
+      "captures": 24,
+      "inventory375": 1,
+      "primary": 0,
+      "sizes": 1,
+      "borders": 1,
+      "truncated": 0
+    },
+    {
+      "id": "fab-unread",
+      "label": "右侧入口 · 未读回执",
+      "captures": 24,
+      "inventory375": 1,
+      "primary": 0,
+      "sizes": 1,
+      "borders": 1,
+      "truncated": 0
+    },
+    {
+      "id": "history-empty",
+      "label": "进度 · 无记录",
+      "captures": 24,
+      "inventory375": 11,
+      "primary": 0,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "history-loading",
+      "label": "进度 · 正在加载",
+      "captures": 24,
+      "inventory375": 10,
+      "primary": 0,
+      "sizes": 3,
+      "borders": 1,
+      "truncated": 0
+    },
+    {
+      "id": "history-error",
+      "label": "进度 · 加载失败",
+      "captures": 24,
+      "inventory375": 11,
+      "primary": 1,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    },
+    {
+      "id": "stress-history",
+      "label": "进度 · 30 条长回执与失败诊断",
+      "captures": 24,
+      "inventory375": 29,
+      "primary": 0,
+      "sizes": 3,
+      "borders": 2,
+      "truncated": 0
+    }
+  ],
+  "comparisons": 360,
+  "removed": 0,
+  "countsByViewport": [
+    [
+      "desktop",
+      90
+    ],
+    [
+      "1024",
+      90
+    ],
+    [
+      "375",
+      90
+    ],
+    [
+      "320",
+      90
+    ]
+  ],
+  "themes": [
+    "song_zen-dark",
+    "song_zen-light",
+    "classic-dark",
+    "classic-light",
+    "monochrome-dark",
+    "monochrome-light"
+  ],
+  "productionGallery": [
+    {
+      "width": 1280,
+      "height": 800,
+      "name": "accepted-1280.png",
+      "sha256": "2ccf7286ee2f02667c3bcb7a48027b3ac956f6c92cc3ba01947f618b24177699",
+      "sameAsApproved": true
+    },
+    {
+      "width": 1024,
+      "height": 800,
+      "name": "accepted-1024.png",
+      "sha256": "a405bf487c98a8551241d198d123a12f5dcc58dbdb58e2af03ed4ff2b361f7ef",
+      "sameAsApproved": null
+    },
+    {
+      "width": 375,
+      "height": 812,
+      "name": "accepted-375.png",
+      "sha256": "384509e79f2f485c2d92a998ac5f79012dd6f76954cf2ebda18bd6bd0cd5ca50",
+      "sameAsApproved": false
+    },
+    {
+      "width": 320,
+      "height": 568,
+      "name": "accepted-320.png",
+      "sha256": "c6e0c7c0c39697b34566293bae152f02ea50aa67bd63a8696ffbcac76114787f",
+      "sameAsApproved": null
+    }
+  ],
+  "coverage": {
+    "boundaries": [
+      {
+        "viewport": 320,
+        "width": 302,
+        "height": 550,
+        "extraScroll": 488,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 507,
+        "editor": 116,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 375,
+        "width": 357,
+        "height": 794,
+        "extraScroll": 214,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 751,
+        "editor": 116,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 640,
+        "width": 622,
+        "height": 732,
+        "extraScroll": 45,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 689,
+        "editor": 108,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 714,
+        "width": 670,
+        "height": 646,
+        "extraScroll": 131,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 631,
+        "editor": 108,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 760,
+        "width": 670,
+        "height": 664,
+        "extraScroll": 113,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 650,
+        "editor": 108,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 1024,
+        "width": 722,
+        "height": 687,
+        "extraScroll": 0,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 700,
+        "editor": 108,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      },
+      {
+        "viewport": 1280,
+        "width": 722,
+        "height": 687,
+        "extraScroll": 0,
+        "targets": 4,
+        "overlap": false,
+        "contextOK": true,
+        "primaryInView": true,
+        "overflow": 0,
+        "focusHidden": [],
+        "barWash": "rgba(0, 0, 0, 0)",
+        "cta": 700,
+        "editor": 108,
+        "collisions": 0,
+        "wrap": 0,
+        "crush": 0,
+        "tabRows": 1
+      }
+    ],
+    "feedbackSmoke": [
+      {
+        "state": "fab-empty",
+        "visited": "feedback-submit-panel",
+        "closed": true,
+        "focusReturned": true
+      },
+      {
+        "state": "fab-running",
+        "visited": "feedback-submit-panel",
+        "closed": true,
+        "focusReturned": true
+      },
+      {
+        "state": "fab-unread",
+        "visited": "feedback-history-panel",
+        "closed": true,
+        "focusReturned": true
+      },
+      {
+        "state": "fab",
+        "visited": "feedback-history-panel",
+        "closed": true,
+        "focusReturned": true
+      },
+      {
+        "state": "offline",
+        "chars": 39,
+        "disabled": false,
+        "error": true,
+        "visited": "feedback-history-panel",
+        "history": 1,
+        "resolve": true
+      },
+      {
+        "state": "submitting",
+        "chars": 39,
+        "disabled": true,
+        "error": false,
+        "locked": true
+      },
+      {
+        "state": "ready",
+        "chars": 39,
+        "disabled": false,
+        "error": false,
+        "visited": "feedback-history-panel",
+        "history": 1,
+        "resolve": true
+      },
+      {
+        "state": "stress-submit",
+        "chars": 632,
+        "disabled": false,
+        "error": false,
+        "zoom": true,
+        "restore": true,
+        "afterRemove": 3,
+        "draftLength": 632
+      }
+    ],
+    "expandedPages": [
+      {
+        "vp": "desktop",
+        "counts": [
+          12,
+          24,
+          30
+        ],
+        "diagnostic": 5,
+        "expanded": 80,
+        "overflow": 0,
+        "before": 57,
+        "after": 57,
+        "lost": []
+      },
+      {
+        "vp": "1024",
+        "counts": [
+          12,
+          24,
+          30
+        ],
+        "diagnostic": 5,
+        "expanded": 80,
+        "overflow": 0,
+        "before": 57,
+        "after": 57,
+        "lost": []
+      },
+      {
+        "vp": "375",
+        "counts": [
+          12,
+          24,
+          30
+        ],
+        "diagnostic": 5,
+        "expanded": 80,
+        "overflow": 0,
+        "before": 57,
+        "after": 57,
+        "lost": []
+      },
+      {
+        "vp": "320",
+        "counts": [
+          12,
+          24,
+          30
+        ],
+        "diagnostic": 5,
+        "expanded": 80,
+        "overflow": 0,
+        "before": 57,
+        "after": 57,
+        "lost": []
+      }
+    ],
+    "navigation": [
+      [
+        1280,
+        {
+          "enterHistory": true,
+          "enterSubmit": true,
+          "ime": true,
+          "thumb4": true,
+          "name": true,
+          "touch": 36,
+          "focusRing": "solid"
+        }
+      ],
+      [
+        375,
+        {
+          "enterHistory": true,
+          "enterSubmit": true,
+          "ime": true,
+          "thumb4": true,
+          "name": true,
+          "touch": 44,
+          "focusRing": "solid"
+        }
+      ],
+      [
+        320,
+        {
+          "enterHistory": true,
+          "enterSubmit": true,
+          "ime": true,
+          "thumb4": true,
+          "name": true,
+          "touch": 44,
+          "focusRing": "solid"
+        }
+      ]
+    ]
+  }
+}

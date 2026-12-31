@@ -497,6 +497,30 @@ describe('Round 14 FeedbackFloatingButton, FeedbackModal & feedbackImageUtils Bo
   /* 2. FeedbackFloatingButton.tsx boundaries (WS2)                          */
   /* ---------------------------------------------------------------------- */
   describe('2. FeedbackFloatingButton.tsx boundaries (WS2)', () => {
+    it('restores a focused floating trigger on reveal without stealing an explicit destination', async () => {
+      const root = mountRoot(document.body.appendChild(document.createElement('div')));
+      const onOpen = vi.fn();
+      const renderButton = (hidden: boolean) => {
+        root.render(<FeedbackFloatingButton summary={null} hidden={hidden} onOpen={onOpen} />);
+      };
+      await act(async () => renderButton(false));
+      const fab = document.querySelector<HTMLButtonElement>('.cc-feedback-fab')!;
+      const destination = document.body.appendChild(document.createElement('button'));
+      for (const nextFocus of [null, destination]) {
+        act(() => {
+          fab.focus();
+          fab.click();
+          renderButton(true);
+        });
+        // Chromium blurs a visibility:hidden element before passive modal effects run.
+        fab.blur();
+        nextFocus?.focus();
+        await act(async () => renderButton(false));
+        expect(document.activeElement).toBe(nextFocus ?? fab);
+      }
+      expect(onOpen).toHaveBeenCalledTimes(2);
+    });
+
     it('aborts active drag, cancels pending rAF, clears inline transform, and resets is-dragging on hidden=true, pointercancel, and lostpointercapture', async () => {
       const rafCallbacks = new Map<number, FrameRequestCallback>();
       let nextRafId = 1;
@@ -813,6 +837,111 @@ describe('Round 14 FeedbackFloatingButton, FeedbackModal & feedbackImageUtils Bo
   /* ---------------------------------------------------------------------- */
   /* 3. FeedbackModal Escape, Back-Gesture, Body Lock & Discard Safety       */
   /* ---------------------------------------------------------------------- */
+  describe('Feedback form and shared navigation', () => {
+    it('keeps explanation Escape local, honors IME and restores the disclosure focus', async () => {
+      const root = mountRoot(document.body.appendChild(document.createElement('div')));
+      const props = makeModalProps();
+      await act(async () => root.render(<FeedbackModal {...props} />));
+      const guide = document.querySelector<HTMLDetailsElement>('.cc-feedback-guide')!;
+      const trigger = guide.querySelector('summary')!;
+      const editor = document.querySelector('textarea')!;
+      const submit = document.querySelector<HTMLButtonElement>('[data-testid="feedback-submit-btn"]')!;
+      expect(submit.disabled).toBe(true);
+      expect(editor.getAttribute('aria-describedby')).toBe(document.querySelector('[id$="-draft-hint"]')?.id);
+      await act(async () => {
+        trigger.focus();
+        trigger.click();
+      });
+      expect(guide.open).toBe(true);
+      act(() => {
+        dispatchKeyDown(trigger, 'Escape', { isComposing: true });
+        dispatchKeyDown(trigger, 'Escape', { keyCode: 229 });
+      });
+      expect(guide.open).toBe(true);
+      act(() => { dispatchKeyDown(trigger, 'Escape'); });
+      expect(guide.open).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      expect(props.onClose).not.toHaveBeenCalled();
+      act(() => { trigger.click(); });
+      act(() => { editor.focus(); });
+      expect(guide.open).toBe(false);
+      act(() => { dispatchKeyDown(editor, 'Escape'); });
+      expect(props.onClose).toHaveBeenCalledOnce();
+    });
+
+    it('retains the draft across a failed submission and locks retries until the delivery receipt', async () => {
+      const root = mountRoot(document.body.appendChild(document.createElement('div')));
+      const pending = createDeferred<Awaited<ReturnType<typeof learningsApi.submitFeedback>>>();
+      const submitFeedback = vi.spyOn(learningsApi, 'submitFeedback')
+        .mockRejectedValueOnce(new Error('网络中断，请重试'))
+        .mockReturnValueOnce(pending.promise);
+      const props = makeModalProps();
+      await act(async () => root.render(<FeedbackModal {...props} />));
+      const editor = document.querySelector('textarea')!;
+      const submit = document.querySelector<HTMLButtonElement>('[data-testid="feedback-submit-btn"]')!;
+      act(() => setNativeValue(editor, '手机切换输入法后无法提交'));
+      await act(async () => submit.click());
+      expect(editor.value).toBe('手机切换输入法后无法提交');
+      expect(submit.disabled).toBe(false);
+      expect(props.onFeedbackChanged).not.toHaveBeenCalled();
+      act(() => {
+        submit.click();
+        submit.click();
+      });
+      expect(submitFeedback).toHaveBeenCalledTimes(2);
+      expect(editor.disabled).toBe(true);
+      act(() => { dispatchKeyDown(editor, 'Escape'); });
+      expect(props.onClose).not.toHaveBeenCalled();
+      const feedback = makeFeedbackItem({ status: 'queued', message: editor.value });
+      await act(async () => {
+        pending.resolve({ feedback, delivery: 'queued' });
+        await pending.promise;
+      });
+      expect(props.onFeedbackChanged).toHaveBeenCalledWith(feedback);
+      expect(document.querySelector('[data-testid="feedback-history-panel"]')).toBeTruthy();
+    });
+
+    it('keeps full messages and diagnostics accessible through pagination, filtering and deep links', async () => {
+      const root = mountRoot(document.body.appendChild(document.createElement('div')));
+      const items = Array.from({ length: 30 }, (_, index) => makeFeedbackItem({
+        id: `entry-${index}`,
+        status: 'failed',
+        message: '工作台按钮被遮挡\n' + '受限视口'.repeat(60),
+        resolutionSummary: '执行失败，可以重试',
+        lastError: 'command_error: 诊断内容保留',
+      }));
+      const props = makeModalProps({ initialTab: 'history', feedbacks: items, summary: makeSummary({ total: 30, failed: 30 }) });
+      const count = () => document.querySelectorAll('article.cc-feedback-item-card').length;
+      await act(async () => root.render(<FeedbackModal {...props} />));
+      expect(count()).toBe(12);
+      const first = document.querySelector('article')!;
+      for (const original of [items[0]!.message, items[0]!.lastError]) {
+        const details = Array.from(first.querySelectorAll('details')).find((node) =>
+          node.querySelector('p')?.textContent === original,
+        )!;
+        expect(details.open).toBe(false);
+        expect(details.querySelector('summary')?.textContent).not.toContain('command_error:');
+        act(() => details.querySelector('summary')!.click());
+        expect(details.open).toBe(true);
+      }
+      const more = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('显示更多'))!;
+      act(() => more.click());
+      expect(count()).toBe(24);
+      expect(document.activeElement).toBe(document.querySelectorAll('article')[12]);
+      act(() => more.click());
+      expect(count()).toBe(30);
+      expect(document.activeElement).toBe(document.querySelectorAll('article')[24]);
+      expect(document.querySelectorAll('.cc-feedback-item-actions .cc-btn-primary')).toHaveLength(0);
+      await act(async () => root.render(<FeedbackModal {...props} highlightFeedbackId="entry-28" />));
+      expect(document.querySelector('[data-testid="feedback-item-entry-28"]')?.classList.contains('is-highlighted')).toBe(true);
+      const filters = document.querySelectorAll<HTMLButtonElement>('.cc-feedback-filter-pill');
+      act(() => filters[1]!.click());
+      expect(count()).toBe(0);
+      act(() => filters[3]!.click());
+      expect(count()).toBeGreaterThanOrEqual(12);
+    });
+  });
+
   describe('3. FeedbackModal Escape, Back-Gesture, Body Lock & Discard Safety (WS3 + B1 + N1-N3)', () => {
     it('acquires body.v3-model-sheet-open while open, releases cleanly on close/unmount, and pins initialFocusSelector across viewport resizes', async () => {
       vi.useFakeTimers();

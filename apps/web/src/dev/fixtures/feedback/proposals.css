@@ -1,0 +1,153 @@
+/* B: compose on the left, choose delivery on the right. The sheet owns the width
+   breakpoint, so the two columns also collapse inside a constrained workbench. */
+[data-feedback-design="b"] {
+  .feedback-options { display: none; }
+  .cc-feedback-modal-card {
+    display: flex;
+    padding-top: 0;
+    .cc-feedback-modal-head { display: flex; }
+    .cc-feedback-head-title { padding-left: 0; }
+    .cc-feedback-modal-head .v3-modal-close-btn { margin-right: 0; }
+  }
+  .cc-feedback-backdrop {
+    justify-content: flex-end;
+    align-items: stretch;
+    padding: 0;
+  }
+  .cc-feedback-modal-card {
+    --feedback-pad: var(--space-6);
+    width: min(860px, 100%);
+    max-height: var(--vvh, 100dvh);
+    border-radius: var(--radius-pill) 0 0 var(--radius-pill);
+    border-block: 0;
+    border-right: 0;
+    padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+  }
+  .cc-feedback-modal-head { padding-block: var(--space-4) var(--space-2); }
+  .cc-feedback-tabs {
+    padding-block: 0 var(--space-3);
+    gap: var(--space-1);
+    border: 0;
+    .cc-feedback-tab {
+      padding-inline: var(--space-3);
+      border-radius: var(--radius-control);
+      min-height: max(var(--feedback-tap), 36px);
+      &.active {
+        background: var(--feedback-focus-wash);
+        box-shadow: inset 0 0 0 1px var(--feedback-focus-line);
+      }
+    }
+  }
+  .cc-feedback-modal-card .cc-feedback-form {
+    .cc-feedback-section:has(.cc-feedback-kind-group) {
+      display: block;
+      > .cc-feedback-label { display: none; }
+    }
+    .cc-feedback-kind-group {
+      padding: 0;
+      gap: var(--space-2);
+      background: transparent;
+    }
+    .cc-feedback-kind-btn {
+      background: var(--well);
+      &.active { background: var(--feedback-focus-wash); }
+    }
+    .cc-feedback-mode-grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-1);
+    }
+    .cc-feedback-context-toggle { padding: var(--space-2); }
+  }
+  @container feedback (min-width: 714px) {
+    .cc-feedback-body:has(.cc-feedback-form) {
+      display: flex;
+      flex-direction: column;
+      background: var(--raised);
+      border-top: 1px solid var(--line);
+    }
+    .cc-feedback-modal-card .cc-feedback-form {
+      display: grid;
+      flex: 1 0 auto;
+      --side: 268px;
+      grid-template-columns: minmax(0, 1fr) var(--side);
+      grid-template-rows: auto auto 1fr auto;
+      gap: var(--space-3) var(--space-6);
+      padding-top: var(--space-5);
+      /* The boundary bisects the column gap for both desktop and inset tablet padding. */
+      background: linear-gradient(
+        to left,
+        var(--well) calc(var(--side) + var(--feedback-pad) + var(--space-3)),
+        var(--raised) 0
+      );
+      > * { grid-column: 1; }
+      > .cc-banner { align-self: start; }
+      &:has(.cc-banner) {
+        grid-template-rows: auto auto auto 1fr auto;
+        .cc-feedback-section:has(.cc-feedback-mode-grid) { grid-row: 1 / span 3; }
+        .cc-feedback-context-toggle { grid-row: 4; }
+        .cc-feedback-textarea { height: 132px; }
+      }
+      .cc-feedback-section:has(.cc-feedback-mode-grid) {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        padding-left: 0;
+      }
+      .cc-feedback-context-toggle {
+        grid-row: 3;
+        grid-column: 2;
+        align-self: end;
+      }
+      .cc-feedback-section:has(.cc-feedback-shot-actions) {
+        min-height: 0;
+        .cc-feedback-thumb-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .cc-feedback-thumb-preview { height: 68px; }
+      }
+      .cc-feedback-textarea { height: clamp(150px, 24dvh, 300px); }
+      .cc-feedback-submit-bar { grid-column: 1 / -1; }
+    }
+  }
+  @container feedback (max-width: 713px) {
+    .cc-feedback-form .cc-feedback-section:has(.feedback-options) {
+      + .cc-feedback-section > .cc-feedback-label { display: none; }
+      .feedback-options {
+        width: 100%;
+        font-weight: 400;
+        margin-top: var(--space-1);
+        display: flex;
+        align-items: center;
+        padding: 0;
+        min-height: var(--hit-touch);
+        gap: var(--space-2);
+        color: var(--text-1);
+        font-size: var(--fs-body);
+        border: 0;
+        border-top: 1px solid var(--line);
+        background: transparent;
+        cursor: pointer;
+        span:first-of-type {
+          margin-left: auto;
+          font-size: var(--fs-meta);
+          color: var(--feedback-muted);
+        }
+      }
+      &:has([aria-expanded="false"]) {
+        + .cc-feedback-section, + .cc-feedback-section + .cc-feedback-context-toggle { display: none; }
+      }
+    }
+  }
+  @media (max-width: 760px) {
+    .cc-feedback-backdrop.v3-modal-backdrop { padding: 0; }
+    .cc-feedback-modal-card {
+      --feedback-pad: var(--space-3);
+      border: 0;
+      border-radius: 0;
+      max-height: var(--vvh, 100dvh);
+    }
+    .cc-feedback-modal-head { padding-block: var(--space-1); flex: none; }
+    .cc-feedback-tabs {
+      padding-bottom: 0;
+      .cc-feedback-tab { padding-inline: var(--space-2); }
+    }
+    .cc-feedback-form .cc-feedback-textarea { height: 160px; }
+  }
+}

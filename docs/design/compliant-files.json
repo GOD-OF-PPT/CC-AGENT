@@ -89,6 +89,24 @@
     },
     {
       "path": "apps/web/src/features/settings/SettingsPage.tsx"
+    },
+    {
+      "path": "apps/web/src/features/feedback/FeedbackModal.tsx"
+    },
+    {
+      "path": "apps/web/src/features/feedback/feedback.css"
+    },
+    {
+      "path": "apps/web/src/features/feedback/FeedbackFloatingButton.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/feedback/Feedback.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/feedback/ProposalControls.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/feedback/proposals.css"
     }
   ]
 }
