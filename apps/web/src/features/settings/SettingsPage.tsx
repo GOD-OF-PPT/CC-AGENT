@@ -1,6 +1,6 @@
 import type { PermissionLevel } from '@cc-agent/protocol';
 import { startRegistration } from '@simplewebauthn/browser';
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import {
   apiFetch,
   authApi,
@@ -102,11 +102,49 @@ function isHostVersionBelow(current: string, target: string): boolean {
   return false;
 }
 
+const CLI_DISPLAY_LABELS: Record<string, string> = {
+  codex: 'Codex',
+  claude: 'Claude',
+  droid: 'Droid',
+  antigravity: 'Antigravity',
+  dsh: 'DSH',
+};
+
+type SecuritySubTab = 'creds' | 'audit';
+type AuditCategoryFilter = 'all' | 'auth' | 'host' | 'other';
+
+function describeCredentialKind(c: CredentialItem): { text: string; warn?: boolean } {
+  if (c.kind === 'passkey') return { text: 'Passkey' };
+  if (c.kind === 'totp') return { text: 'TOTP 动态码' };
+  const rem = c.remainingRecoveryCodes ?? 0;
+  return { text: `恢复码 · 剩余 ${rem} 个`, warn: rem <= 3 };
+}
+
+function getAuditActionTone(action: string): 'ok' | 'warn' | 'alert' | 'soft' {
+  if (/revoke|delete|fail|error|deny|block/i.test(action)) return 'alert';
+  if (/approve|update|clear|stop|reset/i.test(action)) return 'warn';
+  if (/passkey|pair|login|verify|auth/i.test(action)) return 'ok';
+  return 'soft';
+}
+
+function matchesAuditCategory(action: string, category: AuditCategoryFilter): boolean {
+  if (category === 'all') return true;
+  if (category === 'auth') return /^(auth|passkey|totp)\./i.test(action);
+  if (category === 'host') return /^(host|worktree)\./i.test(action);
+  return !/^(auth|passkey|totp|host|worktree)\./i.test(action);
+}
+
 interface SettingsPageProps {
   user: AuthUser;
   hosts: HostItem[];
   section?: 'all' | 'hosts' | 'security';
   embedded?: boolean;
+  hostsSubTab?: 'devices' | 'prefs' | 'worktree';
+  initialSecuritySubTab?: SecuritySubTab;
+  pairingOpenExternal?: boolean;
+  onPairingOpenChange?: (open: boolean) => void;
+  onPairingActiveChange?: (active: boolean) => void;
+  wsBar?: ReactNode;
   onRefreshHosts: () => Promise<void>;
   onUserUpdated: (user: AuthUser) => void;
   onLogout?: () => Promise<void> | void;
@@ -119,6 +157,12 @@ export function SettingsPage({
   hosts,
   section = 'all',
   embedded = false,
+  hostsSubTab,
+  initialSecuritySubTab,
+  pairingOpenExternal,
+  onPairingOpenChange,
+  onPairingActiveChange,
+  wsBar,
   onRefreshHosts,
   onUserUpdated,
   onLogout,
@@ -129,8 +173,19 @@ export function SettingsPage({
   const [pairingCode, setPairingCode] = useState<PairingCodeResponse | null>(null);
   const [pairingStatus, setPairingStatus] = useState<PairingStatus>('ready');
   const [pairingStatusError, setPairingStatusError] = useState(false);
-  const [pairingOpen, setPairingOpen] = useState(() => hosts.length === 0);
+  const [pairingOpenLocal, setPairingOpenLocal] = useState(() => hosts.length === 0);
   const [pairingNowMs, setPairingNowMs] = useState(() => Date.now());
+  const [hostQuery, setHostQuery] = useState('');
+  const [hostStatusFilter, setHostStatusFilter] = useState<'all' | 'online' | 'upgrade' | 'inactive'>('all');
+  const [hostVisibleCount, setHostVisibleCount] = useState(10);
+  const [selectedHostId, setSelectedHostId] = useState<string>(() => hosts[0]?.id ?? '');
+  const hostRailRef = useRef<HTMLDivElement | null>(null);
+  const pairingOpen = pairingOpenExternal !== undefined ? pairingOpenExternal : pairingOpenLocal;
+  const setPairingOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(pairingOpen) : next;
+    setPairingOpenLocal(resolved);
+    onPairingOpenChange?.(resolved);
+  };
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [auditHasMore, setAuditHasMore] = useState(false);
@@ -171,8 +226,19 @@ export function SettingsPage({
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [auditQuery, setAuditQuery] = useState('');
+  const [auditCategory, setAuditCategory] = useState<AuditCategoryFilter>('all');
   const [auditSearchFocused, setAuditSearchFocused] = useState(false);
+  const [securitySubTab, setSecuritySubTab] = useState<SecuritySubTab>(
+    initialSecuritySubTab ?? 'creds',
+  );
+  const securitySubtabsRef = useRef<HTMLDivElement | null>(null);
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
+
+  useEffect(() => {
+    if (initialSecuritySubTab) {
+      setSecuritySubTab(initialSecuritySubTab);
+    }
+  }, [initialSecuritySubTab]);
   const mountedRef = useRef(true);
   const refreshingHostsRef = useRef(false);
   const pairingBusyRef = useRef(false);
@@ -300,6 +366,33 @@ export function SettingsPage({
       (isPrefsDirty || pairingActive);
     onDirtyChange?.(dirty);
   }, [section, isPrefsDirty, pairingActive, onDirtyChange]);
+
+  useEffect(() => {
+    onPairingActiveChange?.(pairingActive);
+  }, [pairingActive, onPairingActiveChange]);
+
+  const filteredHosts = useMemo(() => {
+    const q = hostQuery.trim().toLowerCase();
+    return hosts.filter((h) => {
+      const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
+      if (hostStatusFilter === 'online' && !h.online) return false;
+      if (hostStatusFilter === 'upgrade' && !needsUpgrade) return false;
+      if (hostStatusFilter === 'inactive' && h.online) return false;
+      if (!q) return true;
+      return (
+        h.name.toLowerCase().includes(q) ||
+        h.os.toLowerCase().includes(q) ||
+        (h.cloneRoot ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [hosts, hostQuery, hostStatusFilter]);
+
+  const visibleHosts = filteredHosts.slice(0, hostVisibleCount);
+  const remainingHosts = filteredHosts.length - visibleHosts.length;
+  const selectedHost =
+    visibleHosts.find((h) => h.id === selectedHostId) ?? visibleHosts[0] ?? null;
+
+  const isEmbeddedTabbedHosts = Boolean(embedded && section === 'hosts' && hostsSubTab);
 
   useEffect(() => {
     return () => {
@@ -794,34 +887,55 @@ export function SettingsPage({
   ]);
   const showHostsSection = section === 'all' || section === 'hosts';
   const showSecuritySection = section === 'all' || section === 'security';
+  const isEmbeddedTabbedSecurity = Boolean(embedded && section === 'security');
   const localTz =
     typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
   const isCrossMidnightDnd = Boolean(dndStart && dndEnd && dndStart > dndEnd);
 
-  const filteredAuditLogs = auditQuery.trim()
-    ? auditLogs.filter((log) => {
-        const q = auditQuery.trim().toLowerCase();
-        const detailStr = log.detail ? JSON.stringify(log.detail).toLowerCase() : '';
-        return (
-          log.action.toLowerCase().includes(q) ||
-          log.actor.toLowerCase().includes(q) ||
-          log.targetType.toLowerCase().includes(q) ||
-          (log.targetId ?? '').toLowerCase().includes(q) ||
-          (log.ip ?? '').toLowerCase().includes(q) ||
-          detailStr.includes(q)
-        );
-      })
-    : auditLogs;
+  const handleSecuritySubtabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const tabs = securitySubtabsRef.current
+      ? Array.from(securitySubtabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      : [];
+    if (tabs.length === 0) return;
+    const cur = tabs.indexOf(document.activeElement as HTMLButtonElement);
+    if (cur < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? tabs.length - 1
+          : (cur + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    tabs[nextIdx]?.focus();
+    tabs[nextIdx]?.click();
+  };
+
+  const filteredAuditLogs = auditLogs.filter((log) => {
+    if (!matchesAuditCategory(log.action, auditCategory)) return false;
+    const q = auditQuery.trim().toLowerCase();
+    if (!q) return true;
+    const detailStr = log.detail ? JSON.stringify(log.detail).toLowerCase() : '';
+    return (
+      log.action.toLowerCase().includes(q) ||
+      log.actor.toLowerCase().includes(q) ||
+      log.targetType.toLowerCase().includes(q) ||
+      (log.targetId ?? '').toLowerCase().includes(q) ||
+      (log.ip ?? '').toLowerCase().includes(q) ||
+      detailStr.includes(q)
+    );
+  });
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
       {section !== 'hosts' && !embedded && (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
+            <h1 style={{ margin: 0, fontSize: 16, color: 'var(--ink)' }}>
               {section === 'security' ? '安全认证与只读审计日志' : '设置与安全中心'}
             </h1>
-            <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--dim)' }}>
               {section === 'security'
                 ? '管理 Passkey 多设备安全凭证与不可篡改安全审计日志'
                 : '管理宿主机配对、默认代码仓库根目录、Passkey 凭证、免打扰时段与只读审计日志'}
@@ -852,6 +966,1116 @@ export function SettingsPage({
         </Banner>
       )}
 
+      {isEmbeddedTabbedHosts ? (
+        <div className="cc-set-b2-pane">
+          {/* Sub-tab 1: Devices & Connection (Plan B Master-Detail Console) */}
+          <div
+            role="tabpanel"
+            id="cc-hosts-panel-devices"
+            aria-labelledby="cc-hosts-tab-devices"
+            className="cc-set-b2-tabpanel"
+            hidden={hostsSubTab !== 'devices'}
+          >
+            {wsBar}
+
+            {(pairingOpen || hosts.length === 0) && (
+              <div className="cc-set-b2-panel cc-host-pair-section">
+                <div className="cc-set-section-head">
+                  <strong className="cc-set-section-title" style={{ fontSize: 14 }}>
+                    配对新宿主机
+                  </strong>
+                  <span className="cc-set-section-sub">
+                    宿主机主动出站 WSS 连接 Cloud，无需内网穿透或公网入站端口
+                  </span>
+                </div>
+                <form
+                  noValidate
+                  onKeyDown={guardImeFormEnter}
+                  onSubmit={handleGeneratePairingCode}
+                  className="cc-set-b2-inline-form"
+                >
+                  <input
+                    className="cc-input cc-set-b2-input"
+                    aria-label="主机别名"
+                    value={labelHint}
+                    onChange={(e) => setLabelHint(e.target.value)}
+                    placeholder="主机别名（如 Win11-PC / Mac-Dev）"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    loading={pairingBusy}
+                    loadingLabel="生成中…"
+                    disabled={pairingBusy}
+                  >
+                    生成配对码
+                  </Button>
+                </form>
+
+                {pairingCode && (
+                  <div className="cc-set-section-stack" style={{ gap: 8 }}>
+                    {pairingUsed ? (
+                      <Banner tone="green">
+                        配对码已使用，设备已登记。配对另一台设备请生成新配对码。
+                      </Banner>
+                    ) : pairingExpired ? (
+                      <Banner tone="error">
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                          <span>配对码已过期，请重新生成新配对码。</span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={pairingBusy}
+                            onClick={() => void handleGeneratePairingCode()}
+                          >
+                            重新生成
+                          </Button>
+                        </div>
+                      </Banner>
+                    ) : (
+                      <>
+                        {pairingStatusError ? (
+                          <Banner tone="error">暂时无法确认配对码状态，正在重试查询。</Banner>
+                        ) : pairingStatus === 'pairing_retryable' ? (
+                          <Banner tone="amber">上次配对失败，配对码仍可用。请在宿主机重试下方命令。</Banner>
+                        ) : null}
+                        <Banner tone={pairingRemainingSec < 60 ? 'error' : 'amber'}>
+                          一次性配对码：<strong className="mono">{pairingCode.code}</strong>（剩余{' '}
+                          <strong className="mono">
+                            {String(Math.floor(pairingRemainingSec / 60)).padStart(2, '0')}:
+                            {String(pairingRemainingSec % 60).padStart(2, '0')}
+                          </strong>
+                          {pairingRemainingSec < 60 ? ' · 即将过期' : ''} · 配对成功后自动刷新设备列表）
+                        </Banner>
+                        <div className="cc-code-block cc-set-b2-code-block mono">
+                          {pairingCode.cliCommand}
+                        </div>
+                        <div className="cc-set-toolbar-actions">
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={pairingStatusError}
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(pairingCode.cliCommand);
+                              if (ok) {
+                                markCopied('pairing-cmd', '已复制配对命令到剪贴板');
+                              } else {
+                                setError('复制失败，请长按上方命令手动选择');
+                              }
+                            }}
+                          >
+                            {copiedKey === 'pairing-cmd' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
+                            {copiedKey === 'pairing-cmd' ? '已复制' : '复制配对命令'}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={pairingStatusError}
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(pairingCode.code);
+                              if (ok) {
+                                markCopied('pairing-code', '已复制短配对码');
+                              } else {
+                                setError('复制短配对码失败，请手动输入上方配对码');
+                              }
+                            }}
+                          >
+                            {copiedKey === 'pairing-code' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
+                            {copiedKey === 'pairing-code' ? '已复制短码' : '仅复制短码'}
+                          </Button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hosts.length === 0 ? (
+              <div className="cc-set-b2-panel">
+                <span className="cc-set-dir-meta">
+                  尚未配对任何宿主机，请在上方生成一次性配对码并在宿主机终端完成连接。
+                </span>
+              </div>
+            ) : (
+              <>
+                {hosts.length >= 4 && (
+                  <div className="cc-set-filter-bar">
+                    <input
+                      className="cc-set-search-input"
+                      aria-label="筛选宿主机"
+                      placeholder={`筛选 ${hosts.length} 台宿主机（名称、系统或目录）…`}
+                      value={hostQuery}
+                      onChange={(e) => {
+                        setHostQuery(e.target.value);
+                        setHostVisibleCount(10);
+                      }}
+                    />
+                    <div className="cc-set-filter-pills" role="group" aria-label="按宿主机状态筛选">
+                      {(
+                        [
+                          ['all', '全部'],
+                          ['online', '在线'],
+                          ['upgrade', '待升级'],
+                          ['inactive', '离线/已停'],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={`cc-set-pill-btn${hostStatusFilter === k ? ' is-active' : ''}`}
+                          aria-pressed={hostStatusFilter === k}
+                          onClick={() => {
+                            setHostStatusFilter(k);
+                            setHostVisibleCount(10);
+                          }}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    {hostQuery.trim() || hostStatusFilter !== 'all' ? (
+                      <button
+                        type="button"
+                        className="cc-set-act-btn"
+                        onClick={() => {
+                          setHostQuery('');
+                          setHostStatusFilter('all');
+                          setHostVisibleCount(10);
+                        }}
+                      >
+                        重置筛选
+                      </button>
+                    ) : (
+                      <span className="cc-set-count-meta mono" aria-live="polite">
+                        {filteredHosts.length} 台
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {filteredHosts.length === 0 ? (
+                  <div className="cc-set-b2-panel">
+                    <span className="cc-set-dir-meta">
+                      未找到匹配「{hostQuery.trim() || '当前筛选'}」的宿主机。
+                    </span>
+                  </div>
+                ) : (
+                  <div className="cc-set-b2-split">
+                    <aside className="cc-set-b2-rail" aria-label="宿主机目录列表">
+                      <div
+                        ref={hostRailRef}
+                        className="cc-set-b2-rail-list"
+                        role="tablist"
+                        aria-orientation="vertical"
+                        aria-label="选择宿主机查看详情"
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+                          const btns = hostRailRef.current
+                            ? Array.from(hostRailRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+                            : [];
+                          const idx = btns.indexOf(document.activeElement as HTMLButtonElement);
+                          if (idx < 0 || btns.length === 0) return;
+                          e.preventDefault();
+                          const next =
+                            e.key === 'Home'
+                              ? 0
+                              : e.key === 'End'
+                                ? btns.length - 1
+                                : (idx + (e.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length;
+                          btns[next]?.focus();
+                          btns[next]?.click();
+                        }}
+                      >
+                        {visibleHosts.map((h) => {
+                          const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
+                          const tone = h.revokedAt
+                            ? 'alert'
+                            : !h.online && h.stoppedAt
+                              ? 'warn'
+                              : !h.online
+                                ? 'soft'
+                                : needsUpgrade
+                                  ? 'warn'
+                                  : 'ok';
+                          const glyph = h.revokedAt ? '×' : !h.online ? '○' : needsUpgrade ? '▲' : '●';
+                          const shortStatus = h.revokedAt
+                            ? '吊销'
+                            : !h.online && h.stoppedAt
+                              ? '已停'
+                              : !h.online
+                                ? '离线'
+                                : needsUpgrade
+                                  ? '升级'
+                                  : '在线';
+                          const isSel = selectedHost?.id === h.id;
+                          return (
+                            <button
+                              key={h.id}
+                              type="button"
+                              role="tab"
+                              id={`cc-host-rail-tab-${h.id}`}
+                              aria-selected={isSel}
+                              aria-controls={`cc-host-inspector-${h.id}`}
+                              tabIndex={isSel ? 0 : -1}
+                              className={`cc-set-b2-rail-item${isSel ? ' is-selected' : ''}`}
+                              onClick={() => setSelectedHostId(h.id)}
+                            >
+                              <span className={`cc-set-sig is-${tone}`} aria-hidden="true">
+                                {glyph}
+                              </span>
+                              <span className="cc-set-b2-rail-copy">
+                                <span className="cc-set-b2-rail-name">{h.name}</span>
+                                <span className="cc-set-b2-rail-meta mono">
+                                  <span>
+                                    {h.os}/{h.arch} · v{h.version}
+                                  </span>
+                                  <span className={`cc-set-status-word is-${tone}`}>{shortStatus}</span>
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {remainingHosts > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setHostVisibleCount((c) => c + 10)}
+                        >
+                          显示更多（剩余 {remainingHosts} 台）
+                        </Button>
+                      )}
+                    </aside>
+
+                    <div style={{ minWidth: 0 }}>
+                      {visibleHosts.map((h) => {
+                        const isSel = selectedHost?.id === h.id;
+                        const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
+                        const installedClis = (h.clis ?? []).filter((c) => c.installed);
+                        const upgradeCopyKey = `upgrade:${h.id}`;
+                        const resumeCopyKey = `resume:${h.id}`;
+                        const tone = h.revokedAt
+                          ? 'alert'
+                          : !h.online && h.stoppedAt
+                            ? 'warn'
+                            : !h.online
+                              ? 'soft'
+                              : needsUpgrade
+                                ? 'warn'
+                                : 'ok';
+                        const glyph = h.revokedAt ? '×' : !h.online ? '○' : needsUpgrade ? '▲' : '●';
+                        const statusText = h.revokedAt
+                          ? '已吊销'
+                          : !h.online && h.stoppedAt
+                            ? '已手动停止'
+                            : !h.online
+                              ? `离线 · 上次活跃 ${formatRelativeSeen(h.lastSeenAt, seenNowMs)}`
+                              : needsUpgrade
+                                ? `在线 · 可升级至 v${LATEST_HOST_VERSION}`
+                                : '在线';
+                        const handleCopyUpgrade = async () => {
+                          const cmd = buildHostUpgradeCommand(h, window.location.origin);
+                          const ok = await copyTextToClipboard(cmd);
+                          if (ok) {
+                            markCopied(upgradeCopyKey, '已复制一键升级命令到剪贴板');
+                          } else {
+                            setError('复制失败，请检查浏览器剪贴板权限或手动复制升级命令');
+                          }
+                        };
+                        return (
+                          <section
+                            key={h.id}
+                            id={`cc-host-inspector-${h.id}`}
+                            role="tabpanel"
+                            aria-labelledby={`cc-host-rail-tab-${h.id}`}
+                            hidden={!isSel}
+                            className="cc-host-card cc-set-b2-inspector"
+                          >
+                            <div className="cc-set-b2-inspector-head">
+                              <div className="cc-set-b2-inspector-lead">
+                                <span className={`cc-set-sig is-${tone}`} aria-hidden="true">
+                                  {glyph}
+                                </span>
+                                <div className="cc-set-dir-body">
+                                  <strong className="cc-set-b2-inspector-name">{h.name}</strong>
+                                  <div className="cc-set-dir-meta mono">
+                                    <span>
+                                      {h.os}/{h.arch}
+                                    </span>
+                                    <span>·</span>
+                                    <span>v{h.version}</span>
+                                    <span>·</span>
+                                    <span
+                                      className={`cc-set-status-word is-${tone}`}
+                                      title={h.lastSeenAt ? new Date(h.lastSeenAt).toLocaleString() : undefined}
+                                    >
+                                      {statusText}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              {!h.revokedAt && !needsUpgrade && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="default"
+                                  title={`复制最新 v${LATEST_HOST_VERSION} 宿主机一键升级/重装命令`}
+                                  onClick={() => void handleCopyUpgrade()}
+                                >
+                                  {copiedKey === upgradeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                                  {copiedKey === upgradeCopyKey ? '已复制' : '复制升级命令'}
+                                </Button>
+                              )}
+                            </div>
+
+                            <div className="cc-set-b2-inspector-body">
+                              {needsUpgrade && (
+                                <div className="cc-host-upgrade-banner cc-set-b2-upgrade-strip">
+                                  <span className="cc-set-status-word is-warn">
+                                    宿主机 Agent 可升级至 v{LATEST_HOST_VERSION}
+                                  </span>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="default"
+                                    onClick={() => void handleCopyUpgrade()}
+                                  >
+                                    {copiedKey === upgradeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                                    {copiedKey === upgradeCopyKey ? '已复制' : '复制一键升级命令'}
+                                  </Button>
+                                </div>
+                              )}
+
+                              <div className="cc-set-b2-stat-grid">
+                                <div className="cc-set-b2-stat-cell">
+                                  <span className="cc-set-b2-stat-label">活跃托管会话</span>
+                                  <span className="cc-set-b2-stat-val mono">
+                                    {h.metrics?.activeSessions ?? 0} 个运行中
+                                  </span>
+                                </div>
+                                <div className="cc-set-b2-stat-cell">
+                                  <span className="cc-set-b2-stat-label">心跳序与设备 ID</span>
+                                  <span className="cc-set-b2-stat-val mono">
+                                    ack={h.lastAckSeq} · {h.id}
+                                  </span>
+                                </div>
+                                <div className="cc-set-b2-stat-cell cc-set-b2-prefs-full">
+                                  <span className="cc-set-b2-stat-label">Clone 根目录</span>
+                                  <span className="cc-set-b2-stat-val mono">
+                                    {h.cloneRoot || '未设目录'}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div>
+                                <div className="cc-set-b2-label" style={{ marginBottom: 4 }}>
+                                  已检出执行器 CLI
+                                </div>
+                                <div className="cc-set-b2-cli-strip mono">
+                                  {installedClis.length > 0
+                                    ? installedClis.map((c) => (
+                                        <span key={c.kind}>
+                                          {CLI_DISPLAY_LABELS[c.kind] ?? c.kind}
+                                          {c.version ? ` ${c.version}` : ''}
+                                        </span>
+                                      ))
+                                    : '未检出本地执行器 CLI'}
+                                </div>
+                              </div>
+                            </div>
+
+                            {!h.revokedAt && (
+                              <div className="cc-host-card-actions cc-set-b2-inspector-actions">
+                                <div className="cc-set-toolbar-actions">
+                                  {h.online && (h.metrics?.activeSessions ?? 0) > 0 && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={Boolean(
+                                        busyHostActionKeys[`release:${h.id}`] ||
+                                          busyHostActionKeys[`stop:${h.id}`] ||
+                                          busyHostActionKeys[`revoke:${h.id}`],
+                                      )}
+                                      title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
+                                      onClick={() => void handleReleaseIdleSessions(h)}
+                                    >
+                                      <UnlockIcon size={12} />{' '}
+                                      {busyHostActionKeys[`release:${h.id}`]
+                                        ? '释放中…'
+                                        : `释放空闲锁 (${h.metrics?.activeSessions})`}
+                                    </Button>
+                                  )}
+                                  {h.online && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={Boolean(
+                                        busyHostActionKeys[`stop:${h.id}`] || busyHostActionKeys[`revoke:${h.id}`],
+                                      )}
+                                      title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
+                                      onClick={() => setStopTarget(h)}
+                                    >
+                                      <StopSquareIcon size={11} /> 停止连接
+                                    </Button>
+                                  )}
+                                  {!h.online && h.stoppedAt && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      title="复制宿主机恢复启动命令（保留原配对凭证）"
+                                      onClick={async () => {
+                                        const resumeCmd = buildHostResumeCommand(h);
+                                        const ok = await copyTextToClipboard(resumeCmd);
+                                        if (ok) {
+                                          markCopied(
+                                            resumeCopyKey,
+                                            '已复制宿主机恢复启动命令（在宿主机终端执行即可重新连接）',
+                                          );
+                                        } else {
+                                          setError(`复制失败，请在宿主机终端执行：${resumeCmd}`);
+                                        }
+                                      }}
+                                    >
+                                      {copiedKey === resumeCopyKey ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                                      {copiedKey === resumeCopyKey ? '已复制' : '复制恢复命令'}
+                                    </Button>
+                                  )}
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="danger"
+                                  size="sm"
+                                  disabled={Boolean(
+                                    busyHostActionKeys[`revoke:${h.id}`] || busyHostActionKeys[`stop:${h.id}`],
+                                  )}
+                                  onClick={() => setRevokeTarget(h)}
+                                >
+                                  吊销令牌
+                                </Button>
+                              </div>
+                            )}
+                          </section>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Sub-tab 2: Default Permissions, Clone Roots, Web Push & DND */}
+          <div
+            role="tabpanel"
+            id="cc-hosts-panel-prefs"
+            aria-labelledby="cc-hosts-tab-prefs"
+            className="cc-set-b2-tabpanel"
+            hidden={hostsSubTab !== 'prefs'}
+          >
+            <form
+              noValidate
+              onKeyDown={guardImeFormEnter}
+              onSubmit={handleSavePreferences}
+              className="cc-set-b2-panel"
+            >
+              <div className="cc-set-section-head">
+                <div>
+                  <h3 className="cc-set-section-title" style={{ fontSize: 15 }}>
+                    默认本地权限、Clone 目录与通知免打扰
+                  </h3>
+                  <span className="cc-set-section-sub">
+                    新建与接管会话默认权限档位、GitHub 托管克隆默认根目录与静默时段
+                  </span>
+                </div>
+                {isPrefsDirty && <span className="cc-set-status-word is-warn">有未保存更改</span>}
+              </div>
+
+              <div className="cc-set-b2-prefs-grid">
+                <div className="cc-set-b2-field cc-set-b2-prefs-full">
+                  <span className="cc-set-b2-label">默认本地权限（所有 Harness 新建与接管默认档位）</span>
+                  <StudioSelect
+                    ariaLabel="默认本地权限"
+                    value={defaultPerm}
+                    onChange={(val) => setDefaultPerm(val as PermissionLevel)}
+                    options={LOCAL_PERMISSION_MENU_ORDER.map((lvl) => ({
+                      value: lvl,
+                      label: getLocalPermissionMeta(lvl).settingOptionLabel,
+                    }))}
+                  />
+                  <FieldHint tone={defaultPerm === 'full_auto' ? 'warn' : undefined}>
+                    {getLocalPermissionMeta(defaultPerm).description}
+                  </FieldHint>
+                </div>
+
+                <label className="cc-set-b2-field">
+                  <span className="cc-set-b2-label">Windows 默认 Clone 根目录</span>
+                  <input
+                    className="cc-input cc-set-b2-input mono"
+                    value={winClone}
+                    onChange={(e) => setWinClone(e.target.value)}
+                  />
+                </label>
+
+                <label className="cc-set-b2-field">
+                  <span className="cc-set-b2-label">macOS 默认 Clone 根目录</span>
+                  <input
+                    className="cc-input cc-set-b2-input mono"
+                    value={macClone}
+                    onChange={(e) => setMacClone(e.target.value)}
+                  />
+                </label>
+
+                <div className="cc-set-b2-push-strip cc-set-b2-prefs-full">
+                  <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                    <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-1)' }}>
+                      浏览器实时通知（Web Push）
+                    </div>
+                    <div className="cc-set-section-sub">
+                      {pushState === 'granted'
+                        ? '已开启通知权限，可接收任务审批与完成提醒'
+                        : pushState === 'denied'
+                          ? '浏览器已拦截通知，请在地址栏站点权限中手动改为「允许」'
+                          : pushState === 'unsupported'
+                            ? '当前浏览器环境不支持 Web Push（iOS 请先添加到主屏幕）'
+                            : '开启后可在后台及时收到高危审批与完工推送'}
+                    </div>
+                  </div>
+                  {pushState !== 'unsupported' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={pushState === 'granted' ? 'ghost' : 'default'}
+                      disabled={pushBusy || pushState === 'denied'}
+                      onClick={() => void handleSubscribePush()}
+                    >
+                      {pushBusy ? '同步中…' : pushState === 'granted' ? '重新同步订阅' : '开启推送通知'}
+                    </Button>
+                  )}
+                </div>
+
+                <label
+                  htmlFor="dnd-toggle"
+                  className="cc-settings-toggle-row cc-set-b2-prefs-full"
+                >
+                  <input
+                    id="dnd-toggle"
+                    type="checkbox"
+                    checked={dndEnabled}
+                    onChange={(e) => setDndEnabled(e.target.checked)}
+                  />
+                  <span style={{ color: 'var(--text-1)', fontSize: 13 }}>
+                    启用夜间免打扰（DND，仅普通通知静默，审批请求保持可见）
+                  </span>
+                </label>
+
+                <label className="cc-set-b2-field">
+                  <span className="cc-set-b2-label">开始时间</span>
+                  <input
+                    className="cc-input cc-set-b2-input mono"
+                    type="time"
+                    disabled={!dndEnabled}
+                    value={dndStart}
+                    onChange={(e) => setDndStart(e.target.value)}
+                  />
+                </label>
+
+                <label className="cc-set-b2-field">
+                  <span className="cc-set-b2-label">结束时间</span>
+                  <input
+                    className="cc-input cc-set-b2-input mono"
+                    type="time"
+                    disabled={!dndEnabled}
+                    value={dndEnd}
+                    onChange={(e) => setDndEnd(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div className="cc-set-b2-prefs-footer">
+                <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                  {dndEnabled ? (
+                    dndStart === dndEnd ? (
+                      <FieldHint tone="warn">
+                        开始与结束时间相同（{dndStart}），免打扰区间长度为 0；请错开起止时间。
+                      </FieldHint>
+                    ) : (
+                      <span className="cc-set-dir-meta-num mono">
+                        静默区间：{dndStart} – {isCrossMidnightDnd ? `次日 ${dndEnd}` : dndEnd}（本机时区 {localTz} · 服务端按部署时区评估）
+                      </span>
+                    )
+                  ) : (
+                    <span className="cc-set-section-sub">已关闭夜间免打扰</span>
+                  )}
+                </div>
+                <div className="cc-set-toolbar-actions">
+                  {isPrefsDirty && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={prefsSaving}
+                      onClick={() => {
+                        setDefaultPerm(resolvedUserDefaultPerm);
+                        setWinClone(user.preferences.defaultCloneRootWindows);
+                        setMacClone(user.preferences.defaultCloneRootMac);
+                        setDndEnabled(user.preferences.dndEnabled);
+                        setDndStart(user.preferences.dndStart);
+                        setDndEnd(user.preferences.dndEnd);
+                        setError(null);
+                      }}
+                    >
+                      还原修改
+                    </Button>
+                  )}
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant={isPrefsDirty ? 'primary' : 'default'}
+                    disabled={prefsSaving || !isPrefsDirty}
+                  >
+                    {prefsSaving ? '保存中…' : '保存偏好设置'}
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : isEmbeddedTabbedSecurity ? (
+        <div className="cc-set-b4-pane">
+          {/* Batch 4 Plan A: Symmetric 2-Subtab Toolbar (4/4 Tabs Unified) */}
+          <div className="cc-set-toolbar">
+            <div
+              ref={securitySubtabsRef}
+              className="cc-settings-subtabs"
+              role="tablist"
+              aria-label="安全与审计子页面"
+              onKeyDown={handleSecuritySubtabKeyDown}
+            >
+              <button
+                type="button"
+                role="tab"
+                id="cc-security-tab-creds"
+                aria-selected={securitySubTab === 'creds'}
+                aria-controls="cc-security-panel-creds"
+                tabIndex={securitySubTab === 'creds' ? 0 : -1}
+                className={`cc-settings-subtab${securitySubTab === 'creds' ? ' active' : ''}`}
+                onClick={() => setSecuritySubTab('creds')}
+              >
+                <span>凭证与会话</span>
+                <span className="cc-set-subtab-num mono">{credentials.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="cc-security-tab-audit"
+                aria-selected={securitySubTab === 'audit'}
+                aria-controls="cc-security-panel-audit"
+                tabIndex={securitySubTab === 'audit' ? 0 : -1}
+                className={`cc-settings-subtab${securitySubTab === 'audit' ? ' active' : ''}`}
+                onClick={() => setSecuritySubTab('audit')}
+              >
+                <span>只读审计日志</span>
+                <span className="cc-set-subtab-num mono">{auditLogs.length}</span>
+              </button>
+            </div>
+            <div className="cc-set-toolbar-actions cc-card-header cc-set-b4-refresh-wrap">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={securityLoading}
+                onClick={() => void loadSecurityData()}
+              >
+                <RefreshIcon size={12} className={securityLoading ? 'v3-spin-icon' : ''} />{' '}
+                {securityLoading ? '刷新中…' : '刷新'}
+              </Button>
+            </div>
+          </div>
+
+          {/* Sub-tab 1: Passkey / TOTP / Recovery Credentials + Current Session Logout */}
+          <div
+            role="tabpanel"
+            id="cc-security-panel-creds"
+            aria-labelledby="cc-security-tab-creds"
+            className="cc-set-b4-tabpanel"
+            hidden={securitySubTab !== 'creds'}
+          >
+            <form
+              noValidate
+              onKeyDown={guardImeFormEnter}
+              onSubmit={handleAddPasskey}
+              className="cc-set-b4-add-bar"
+            >
+              <input
+                className="cc-input cc-set-b2-input"
+                aria-label="新设备名称"
+                value={passkeyLabel}
+                onChange={(e) => setPasskeyLabel(e.target.value)}
+                placeholder="新设备名称（如 iPhone Face ID / MacBook Touch ID）"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                loading={passkeyBusy}
+                loadingLabel="绑定中…"
+                disabled={passkeyBusy}
+              >
+                <KeyIcon size={13} /> 添加 Passkey
+              </Button>
+            </form>
+
+            {securityError && !securityLoadedOnce && credentials.length === 0 ? (
+              <StatePanel
+                compact
+                variant="error"
+                title="加载认证凭证失败"
+                description={securityError}
+                actionLabel="重试加载"
+                onAction={() => void loadSecurityData()}
+              />
+            ) : (
+              <div className="cc-set-dir-surface">
+                {securityLoading && credentials.length === 0 ? (
+                  <div className="cc-set-b4-empty">正在加载认证凭证…</div>
+                ) : credentials.length === 0 ? (
+                  <div className="cc-set-b4-empty">暂无已绑定的认证凭证。</div>
+                ) : (
+                  credentials.map((cr) => {
+                    const kl = describeCredentialKind(cr);
+                    const isLastLoginFactor = loginFactorCount <= 1;
+                    const isDeleting = Boolean(deletingPasskeyIds[cr.id]);
+                    const isArmed = passkeyDeleteConfirm.armedKey === cr.id;
+                    return (
+                      <div key={cr.id} className="cc-set-b4-cred-row">
+                        <div className="cc-set-b4-cred-lead">
+                          <span
+                            className={`cc-set-sig ${
+                              kl.warn ? 'is-warn' : cr.kind === 'passkey' ? 'is-ok' : 'is-soft'
+                            }`}
+                            aria-hidden="true"
+                          >
+                            {kl.warn ? '▲' : cr.kind === 'passkey' ? '●' : '○'}
+                          </span>
+                          <div className="cc-set-dir-body">
+                            <div className="cc-set-b4-cred-title-line">
+                              <strong className="cc-set-b4-cred-name">{cr.label}</strong>
+                              <span
+                                className={`cc-set-b4-cred-kind mono${kl.warn ? ' is-warn' : ''}`}
+                              >
+                                {kl.text}
+                              </span>
+                            </div>
+                            <span className="cc-set-dir-meta-num mono">
+                              {cr.kind === 'recovery_codes'
+                                ? `剩余可用一次性恢复码：${cr.remainingRecoveryCodes ?? 0} 个 · 用于所有设备不可用时的紧急恢复`
+                                : `绑定于 ${new Date(cr.createdAt).toLocaleString()}`}
+                            </span>
+                          </div>
+                        </div>
+                        {cr.kind === 'passkey' && (
+                          <DisabledHint
+                            disabled={isLastLoginFactor}
+                            reason="至少保留一种登录凭证（Passkey 或 TOTP）"
+                          >
+                            <button
+                              type="button"
+                              className={`cc-set-act-btn is-danger${isArmed ? ' is-armed' : ''}`}
+                              disabled={isDeleting || isLastLoginFactor || passkeyBusy}
+                              title={isLastLoginFactor ? undefined : '移除此设备 Passkey'}
+                              onClick={() =>
+                                passkeyDeleteConfirm.trigger(cr.id, () =>
+                                  handleDeletePasskey(cr.id),
+                                )
+                              }
+                            >
+                              {isDeleting ? '移除中…' : isArmed ? '确认移除？' : '移除'}
+                            </button>
+                          </DisabledHint>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {credentials.some((c) => c.kind === 'passkey') && loginFactorCount <= 1 && (
+              <FieldHint>
+                至少需保留一种登录凭证（Passkey 或 TOTP），绑定新凭证后才可移除当前 Passkey。
+              </FieldHint>
+            )}
+
+            {onLogout && (
+              <div className="cc-set-b4-session-strip">
+                <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                  <strong className="cc-set-b4-session-title">
+                    当前登录会话 · {user.displayName || user.username} (@{user.username})
+                  </strong>
+                  <div className="cc-set-section-sub">
+                    退出仅清除本设备会话，运行中的宿主机任务不受影响；退出后需重新使用 Passkey 或 TOTP 验证码登录。
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  disabled={logoutBusy}
+                  onClick={() => setLogoutConfirmOpen(true)}
+                >
+                  <LogoutIcon size={13} /> 退出登录
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* Sub-tab 2: Full-Width Immutable Read-Only Security Audit Logs */}
+          <div
+            role="tabpanel"
+            id="cc-security-panel-audit"
+            aria-labelledby="cc-security-tab-audit"
+            className="cc-set-b4-tabpanel"
+            hidden={securitySubTab !== 'audit'}
+          >
+            {auditLogs.length > 0 && (
+              <>
+                <div className="cc-set-filter-bar">
+                  <div className="cc-set-b4-search-wrap">
+                    <input
+                      ref={auditSearchInputRef}
+                      className="cc-input cc-set-search-input"
+                      aria-label="筛选审计日志"
+                      placeholder="筛选操作、目标、详情或 IP…"
+                      value={auditQuery}
+                      data-escape-trap={
+                        auditSearchFocused && Boolean(auditQuery) ? 'true' : undefined
+                      }
+                      onFocus={() => {
+                        setAuditSearchFocused(true);
+                        if (securitySubTab !== 'audit') setSecuritySubTab('audit');
+                      }}
+                      onBlur={() => setAuditSearchFocused(false)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape' && auditQuery) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setAuditQuery('');
+                          setAuditVisibleCount(8);
+                        }
+                      }}
+                      onChange={(e) => {
+                        setAuditQuery(e.target.value);
+                        setAuditVisibleCount(8);
+                      }}
+                    />
+                    {auditQuery && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn cc-audit-clear-btn"
+                        aria-label="清空审计日志筛选"
+                        onClick={() => {
+                          setAuditQuery('');
+                          setAuditVisibleCount(8);
+                          auditSearchInputRef.current?.focus();
+                        }}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    className="cc-set-filter-pills"
+                    role="group"
+                    aria-label="按审计类别筛选"
+                  >
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['auth', '认证'],
+                        ['host', '宿主机'],
+                        ['other', '渠道与配额'],
+                      ] as const
+                    ).map(([cat, lbl]) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        className={`cc-set-pill-btn${auditCategory === cat ? ' is-active' : ''}`}
+                        aria-pressed={auditCategory === cat}
+                        onClick={() => {
+                          setAuditCategory(cat);
+                          setAuditVisibleCount(8);
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="cc-set-count-meta mono">
+                    {auditQuery.trim() || auditCategory !== 'all'
+                      ? `${filteredAuditLogs.length} / ${auditLogs.length} 条`
+                      : `${auditLogs.length} 条`}
+                  </span>
+                </div>
+
+                {auditQuery.trim() && auditHasMore && (
+                  <FieldHint>
+                    当前仅在已加载的最近 {auditLogs.length} 条记录中检索；可点击底部「加载更早记录」扩大搜索范围。
+                  </FieldHint>
+                )}
+              </>
+            )}
+
+            {securityError && !securityLoadedOnce && auditLogs.length === 0 ? (
+              <StatePanel
+                compact
+                variant="error"
+                title="加载审计日志失败"
+                description={securityError}
+                actionLabel="重试加载"
+                onAction={() => void loadSecurityData()}
+              />
+            ) : securityLoading && auditLogs.length === 0 ? (
+              <div className="cc-set-dir-surface">
+                <div className="cc-set-b4-empty">正在加载审计记录…</div>
+              </div>
+            ) : auditLogs.length === 0 ? (
+              <div className="cc-set-dir-surface">
+                <div className="cc-set-b4-empty">暂无审计记录。</div>
+              </div>
+            ) : filteredAuditLogs.length === 0 ? (
+              <StatePanel
+                compact
+                variant="filtered-empty"
+                title="未找到匹配的审计记录"
+                description={
+                  auditQuery.trim()
+                    ? `当前筛选「${auditQuery.trim()}」未命中已加载的 ${auditLogs.length} 条记录。`
+                    : `当前类别下暂无匹配的审计记录（共加载 ${auditLogs.length} 条）。`
+                }
+                actionLabel="清空筛选"
+                onAction={() => {
+                  setAuditQuery('');
+                  setAuditCategory('all');
+                  setAuditVisibleCount(8);
+                  auditSearchInputRef.current?.focus();
+                }}
+              />
+            ) : (
+              <>
+                <div className="cc-set-dir-surface">
+                  {filteredAuditLogs.slice(0, auditVisibleCount).map((log) => {
+                    const tone = getAuditActionTone(log.action);
+                    const hasDetail = Boolean(log.detail && Object.keys(log.detail).length > 0);
+                    const isDetailOpen = Boolean(expandedAuditIds[log.id]);
+                    return (
+                      <div key={log.id} className="cc-set-b4-audit-row">
+                        <div className="cc-set-b4-audit-top">
+                          <span className="cc-set-b4-audit-action mono">
+                            <span className={`cc-set-sig is-${tone}`} aria-hidden="true">
+                              {tone === 'alert' ? '!' : tone === 'warn' ? '▲' : '●'}
+                            </span>
+                            <span>{log.action}</span>
+                          </span>
+                          <span className="cc-set-b4-audit-time mono">
+                            {new Date(log.createdAt).toLocaleString('zh-CN', { hour12: false })}
+                          </span>
+                        </div>
+                        <div className="cc-set-b4-audit-bottom mono">
+                          <span className="cc-set-b4-audit-meta-text">
+                            {log.actor} · {log.targetType}
+                            {log.targetId ? (
+                              <span title={log.targetId}>/{log.targetId.slice(0, 14)}</span>
+                            ) : (
+                              ''
+                            )}{' '}
+                            · {log.ip || '—'}
+                          </span>
+                          {hasDetail && (
+                            <button
+                              type="button"
+                              className="cc-set-act-btn cc-audit-action-btn"
+                              aria-expanded={isDetailOpen}
+                              onClick={() =>
+                                setExpandedAuditIds((prev) => ({
+                                  ...prev,
+                                  [log.id]: !prev[log.id],
+                                }))
+                              }
+                            >
+                              {isDetailOpen ? '收起详情' : '详情'}
+                            </button>
+                          )}
+                        </div>
+                        {hasDetail && isDetailOpen && (
+                          <div className="cc-set-b4-audit-detail-wrap">
+                            <div className="cc-set-b4-audit-detail-bar">
+                              <button
+                                type="button"
+                                className="cc-set-act-btn cc-audit-action-btn"
+                                onClick={async () => {
+                                  const json = JSON.stringify(log.detail, null, 2);
+                                  const ok = await copyTextToClipboard(json);
+                                  if (ok) {
+                                    markCopied(`audit:${log.id}`, '已复制审计详情 JSON');
+                                  } else {
+                                    setError('复制审计详情失败，请手动选中复制');
+                                  }
+                                }}
+                              >
+                                {copiedKey === `audit:${log.id}` ? '已复制 JSON' : '复制 JSON'}
+                              </button>
+                            </div>
+                            <pre className="cc-set-b4-audit-pre mono">
+                              {JSON.stringify(log.detail, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {(filteredAuditLogs.length > auditVisibleCount ||
+                  (auditHasMore && filteredAuditLogs.length <= auditVisibleCount)) && (
+                  <div className="cc-set-pager">
+                    {filteredAuditLogs.length > auditVisibleCount && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setAuditVisibleCount((c) => c + 12)}
+                      >
+                        显示更多（剩余 {filteredAuditLogs.length - auditVisibleCount} 条）
+                      </Button>
+                    )}
+                    {auditHasMore && filteredAuditLogs.length <= auditVisibleCount && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={auditLoadingMore}
+                        onClick={() => void loadMoreAuditLogs()}
+                      >
+                        {auditLoadingMore ? '加载中…' : '加载更早记录'}
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="cc-settings-grid">
         {showHostsSection && (
         <>
@@ -890,7 +2114,7 @@ export function SettingsPage({
         >
           <div className="cc-host-list">
             {hosts.length === 0 ? (
-              <div style={{ color: 'var(--dim)', fontSize: 12.5 }}>尚未配对任何宿主机，请在下方生成一次性配对码。</div>
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>尚未配对任何宿主机，请在下方生成一次性配对码。</div>
             ) : (
               hosts.map((h) => {
                 const needsUpgrade = !h.revokedAt && isHostVersionBelow(h.version, LATEST_HOST_VERSION);
@@ -916,7 +2140,7 @@ export function SettingsPage({
                       <Badge>v{h.version}</Badge>
                       {!h.revokedAt && !h.online && h.stoppedAt && <Badge tone="amber">已手动停止</Badge>}
                       {!h.revokedAt && !h.online && !h.stoppedAt && h.lastSeenAt && (
-                        <span style={{ fontSize: 11, color: 'var(--dim)' }} title={new Date(h.lastSeenAt).toLocaleString()}>
+                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }} title={new Date(h.lastSeenAt).toLocaleString()}>
                           离线 · 上次活跃 {formatRelativeSeen(h.lastSeenAt, seenNowMs)}
                         </span>
                       )}
@@ -1177,7 +2401,7 @@ export function SettingsPage({
             </label>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid var(--hair)', background: 'var(--well)' }}>
               <div style={{ minWidth: 0, flex: '1 1 180px' }}>
-                <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink)' }}>
                   浏览器实时通知（Web Push）
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--dim)', marginTop: 2 }}>
@@ -1439,7 +2663,7 @@ export function SettingsPage({
                   </button>
                 )}
                 {auditQuery.trim() && (
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', flexShrink: 0 }}>
                     {filteredAuditLogs.length} / {auditLogs.length} 条
                   </span>
                 )}
@@ -1500,7 +2724,7 @@ export function SettingsPage({
                         <span className="mono" style={{ color: 'var(--blue)' }}>
                           {log.action}
                         </span>
-                        <span style={{ color: 'var(--dim)', fontSize: 11 }}>
+                        <span style={{ color: 'var(--dim)', fontSize: 11.5 }}>
                           {new Date(log.createdAt).toLocaleString()}
                         </span>
                       </div>
@@ -1548,7 +2772,7 @@ export function SettingsPage({
                           </div>
                           <pre
                             className="cc-code-block mono"
-                            style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}
+                            style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}
                           >
                             {JSON.stringify(log.detail, null, 2)}
                           </pre>
@@ -1610,6 +2834,7 @@ export function SettingsPage({
         </>
         )}
       </div>
+      )}
       {showSecuritySection && onLogout && (
         <ConfirmModal
           open={logoutConfirmOpen}

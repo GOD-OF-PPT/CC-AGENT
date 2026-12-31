@@ -1,0 +1,50 @@
+/* Fixture-only framing for SettingsModal so it renders in-flow inside #fixture-stage
+ * (enabling 744px constrained-panel testing, clean full-height screenshots without viewport
+ * overflow-clip artifacts, and selector-free DOM auditing on .v3-modal-card). */
+
+.settings-fixture-stage {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.settings-fixture-stage > .v3-modal-backdrop.v3-settings-backdrop {
+  position: static;
+  inset: auto;
+  min-height: 100vh;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-fixture-stage > .v3-modal-backdrop.v3-settings-backdrop > .v3-modal-card.wide {
+  max-height: none;
+  min-height: 640px;
+  overflow: visible;
+}
+
+.settings-fixture-stage .v3-settings-layout {
+  overflow: visible;
+}
+
+.settings-fixture-stage .v3-settings-content {
+  overflow-y: visible;
+}
+
+.settings-fixture-stage.is-constrained {
+  max-width: 744px;
+  margin-inline: auto;
+}
+
+.settings-fixture-stage.is-constrained > .v3-modal-backdrop.v3-settings-backdrop {
+  padding: 12px;
+}
+
+.settings-fixture-stage.is-constrained > .v3-modal-backdrop.v3-settings-backdrop > .v3-modal-card.wide {
+  max-width: 100%;
+}
+
+@media (max-width: 860px) {
+  .settings-fixture-stage > .v3-modal-backdrop.v3-settings-backdrop > .v3-modal-card.wide {
+    min-height: calc(100vh - 16px);
+  }
+}

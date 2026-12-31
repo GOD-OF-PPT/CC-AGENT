@@ -1,0 +1,464 @@
+/* ============================================================================
+ * Batch 3 (Appearance & Preferences) S3 A/B Candidate Stylesheet
+ * 100% Design Language v0.5 semantic tokens, zero #hex, zero !important
+ * ============================================================================ */
+
+.b3-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  width: 100%;
+}
+
+/* Shared compact mode toggle (zero nested borders, >=44px mobile) */
+.b3-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.b3-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: var(--hit-sm);
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+
+.b3-mode-btn.is-active {
+  background: var(--bg);
+  color: var(--text-1);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--hair);
+}
+
+.b3-mode-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ---------- Plan A: 3-Column Mini-UI Preview Theme Gallery ---------- */
+.b3a-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.b3a-theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  color: var(--text-1);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color var(--motion-fast), background var(--motion-fast);
+}
+
+.b3a-theme-card.is-active {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.b3a-theme-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Authentic miniature UI canvas preview (pure geometry, zero text) */
+.b3-mini-canvas {
+  display: grid;
+  grid-template-columns: 28% 1fr;
+  height: 58px;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  border: 1px solid var(--hair);
+  width: 100%;
+}
+
+.b3-mini-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 6px;
+}
+
+.b3-mini-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 8px 9px;
+}
+
+.b3-mini-bar {
+  height: 5px;
+  border-radius: 3px;
+  opacity: 0.72;
+}
+
+.b3-mini-bar.is-short {
+  width: 58%;
+  opacity: 0.45;
+}
+
+.b3-mini-pill {
+  width: 28px;
+  height: 8px;
+  border-radius: 4px;
+  align-self: flex-end;
+}
+
+.b3a-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.b3a-card-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.b3a-card-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--fs-num);
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.b3a-card-desc {
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.b3a-swatch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
+  font-size: var(--fs-num);
+  color: var(--text-2);
+}
+
+.b3-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.b3-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 99px;
+  border: 1px solid var(--hair);
+  display: inline-block;
+}
+
+/* ---------- Plan B: Full-Width Horizontal Theme Rows (Split Light/Dark Preview) ---------- */
+.b3b-theme-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.b3b-theme-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  align-items: center;
+  padding: 12px var(--space-4);
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  transition: background var(--motion-fast);
+}
+
+.b3b-theme-row:last-child {
+  border-bottom: 0;
+}
+
+.b3b-theme-row.is-active {
+  background: var(--well);
+}
+
+.b3b-theme-row.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.b3b-theme-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.b3b-split-preview {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 54px;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  border: 1px solid var(--hair);
+  width: 108px;
+  flex-shrink: 0;
+}
+
+.b3b-half {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 7px;
+}
+
+.b3b-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.b3b-row-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.b3b-row-en {
+  font-size: var(--fs-num);
+  color: var(--text-2);
+}
+
+/* ---------- Shared Flattened Shortcuts Surface (Zero Nested Card Wall) ---------- */
+.b3-kbd-surface {
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  overflow: hidden;
+  min-width: 0;
+}
+
+.b3-kbd-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px var(--space-4);
+  border-bottom: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.b3-kbd-cell:nth-child(odd) {
+  border-right: 1px solid var(--hair);
+}
+
+.b3-kbd-cell:nth-last-child(-n + 2) {
+  border-bottom: 0;
+}
+
+.b3-kbd-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.b3-kbd-title {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.b3-kbd-desc {
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.b3-kbd-chip {
+  padding: 2px 7px;
+  border-radius: var(--radius-control);
+  background: var(--well);
+  color: var(--text-1);
+  font-size: var(--fs-num);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ---------- Flattened PWA Install Guide (Border Depth <= 2) ---------- */
+.b3-pwa-surface {
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.b3-pwa-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 12px var(--space-4);
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.b3-pwa-body {
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--hair);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.b3-pwa-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+}
+
+.b3-pwa-steps > li {
+  min-width: 0;
+  line-height: 1.5;
+}
+
+.b3-pwa-url-row {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.b3-pwa-url-box {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--well);
+  color: var(--text-1);
+  font-size: var(--fs-num);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Constrained (744px) & Mobile (<= 860px) ---------- */
+.settings-fixture-stage.is-constrained .b3-kbd-surface {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.settings-fixture-stage.is-constrained .b3-kbd-cell:nth-child(odd) {
+  border-right: 0;
+}
+
+.settings-fixture-stage.is-constrained .b3-kbd-cell:nth-last-child(-n + 2) {
+  border-bottom: 1px solid var(--hair);
+}
+
+.settings-fixture-stage.is-constrained .b3-kbd-cell:last-child {
+  border-bottom: 0;
+}
+
+@media (max-width: 860px) {
+  .b3a-theme-grid,
+  .b3-kbd-surface {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .b3-kbd-cell:nth-child(odd) {
+    border-right: 0;
+  }
+
+  .b3-kbd-cell:nth-last-child(-n + 2) {
+    border-bottom: 1px solid var(--hair);
+  }
+
+  .b3-kbd-cell:last-child {
+    border-bottom: 0;
+  }
+
+  .b3b-theme-row {
+    grid-template-columns: 76px minmax(0, 1fr);
+    padding: 10px var(--space-3);
+  }
+
+  .b3b-split-preview {
+    width: 76px;
+    height: 48px;
+  }
+
+  .b3-mode-seg {
+    width: 100%;
+  }
+
+  .b3-mode-btn,
+  .b3-pwa-head {
+    min-height: var(--hit-touch);
+    flex: 1 1 auto;
+  }
+}

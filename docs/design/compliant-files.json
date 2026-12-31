@@ -51,6 +51,28 @@
     },
     {
       "path": "apps/web/src/features/automations/selfopt/SelfOptOnboardingCard.tsx"
+    },
+    {
+      "path": "apps/web/src/features/modals/settings-modal.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/features/modals/settingsDiagnostics.ts"
+    },
+    {
+      "path": "apps/web/src/features/modals/SettingsModal.tsx"
+    },
+    {
+      "path": "apps/web/src/features/channels/ModelChannelsPanel.tsx"
+    },
+    {
+      "path": "apps/web/src/features/quotas/QuotaPage.tsx"
+    },
+    {
+      "path": "apps/web/src/features/pwa/AddToHomeScreenGuide.tsx"
+    },
+    {
+      "path": "apps/web/src/features/settings/SettingsPage.tsx"
     }
   ]
 }

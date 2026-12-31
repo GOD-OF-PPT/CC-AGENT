@@ -2,7 +2,7 @@ import type { ChannelAuthMode, ChannelHeaderEntry, ChannelWireProtocol } from '@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ConfirmModal, hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { CheckIcon, CopyIcon, RefreshIcon } from '../../components/ui/icons';
-import { Badge, Banner, Button, FieldHint, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
+import { Badge, Banner, Button, FieldHint, StudioSelect } from '../../components/ui/primitives';
 import {
   modelChannelsApi,
   type CarrierHarnessKind,
@@ -19,6 +19,12 @@ import { copyTextToClipboard, useBackDismiss } from '../../lib/mobileTouch';
 import { hasVisibleChildPopover, isTopmostModalContainer } from '../../lib/modalLayers';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 import { formatUiError } from '../../lib/uiError';
+import {
+  formatCompactEndpoint,
+  SETTINGS_HARNESS_LABELS,
+  summarizeSettingsDiagnostic,
+} from '../modals/settingsDiagnostics';
+import '../modals/settings-modal.css';
 
 function calcRemainingPctSafe(usedPct: number): number {
   if (!Number.isFinite(usedPct)) return 100;
@@ -350,6 +356,9 @@ export function ModelChannelsPanel({
   const [probeLatencyById, setProbeLatencyById] = useState<Record<string, number>>({});
   const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
   const [listFilter, setListFilter] = useState('');
+  const [listStatusFilter, setListStatusFilter] = useState<'all' | 'enabled' | 'alert' | 'droid'>('all');
+  const [visibleChannelCount, setVisibleChannelCount] = useState(10);
+  const [legacyNoticeOpen, setLegacyNoticeOpen] = useState(false);
   const [formProbeBusy, setFormProbeBusy] = useState(false);
   const [formProbeError, setFormProbeError] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ChannelProbeResult | null>(null);
@@ -1200,14 +1209,38 @@ export function ModelChannelsPanel({
 
   const filteredChannels = useMemo(() => {
     const q = listFilter.trim().toLowerCase();
-    if (!q) return channels;
-    return channels.filter(
-      (ch) =>
+    return channels.filter((ch) => {
+      if (listStatusFilter === 'enabled' && !ch.enabled) return false;
+      if (listStatusFilter === 'droid' && ch.wireProtocol !== 'factory_subscription') return false;
+      if (listStatusFilter === 'alert') {
+        const isAlert =
+          ch.lastProbeOk === false ||
+          ch.usageSummary?.status === 'exhausted' ||
+          ch.usageSummary?.status === 'warning' ||
+          Boolean(ch.usageSummary?.factoryPools?.standard.exhausted) ||
+          Boolean(ch.usageSummary?.factoryPools?.standard.warning);
+        if (!isAlert) return false;
+      }
+      if (!q) return true;
+      return (
         ch.name.toLowerCase().includes(q) ||
         ch.baseUrl.toLowerCase().includes(q) ||
-        ch.models.some((m) => m.id.toLowerCase().includes(q)),
-    );
-  }, [channels, listFilter]);
+        ch.models.some((m) => m.id.toLowerCase().includes(q))
+      );
+    });
+  }, [channels, listFilter, listStatusFilter]);
+
+  const combinedLegacyHosts = useMemo(() => {
+    const map = new Map<string, HostItem>();
+    for (const h of legacyOnlineHosts) map.set(h.id, h);
+    if (existingFactorySubCount > 0 || isFactorySubForm) {
+      for (const h of legacyFactorySubOnlineHosts) map.set(h.id, h);
+    }
+    return Array.from(map.values());
+  }, [legacyOnlineHosts, legacyFactorySubOnlineHosts, existingFactorySubCount, isFactorySubForm]);
+
+  const visibleChannels = filteredChannels.slice(0, visibleChannelCount);
+  const remainingChannels = filteredChannels.length - visibleChannels.length;
 
   const preventFormSubmitOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' || ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter')) {
@@ -1222,27 +1255,16 @@ export function ModelChannelsPanel({
   };
 
   return (
-    <div ref={panelRef} className="v3-channels-panel">
+    <div ref={panelRef} className="v3-channels-panel cc-set-section-stack">
       <div className="v3-channels-head">
         <div>
-          <div className="v3-settings-group-title" style={{ margin: 0 }}>
-            自定义模型渠道（BYOK 订阅 / 第三方中转 / 本地网关）
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 3 }}>
-            密钥经云端 AES-256-GCM 加密存储，运行时仅注入子进程内存环境变量与会话态本地桥接，零污染本机 CLI 配置文件。
-          </div>
+          <h3 className="cc-set-section-title">自定义模型渠道</h3>
+          <span className="cc-set-section-sub">
+            BYOK 订阅、第三方中转与本地网关 · 密钥 AES-256-GCM 加密存储
+          </span>
         </div>
         {!formOpen && (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button
-              type="button"
-              size="sm"
-              variant="primary"
-              data-channel-opener="create"
-              onClick={() => openCreateWithPreset()}
-            >
-              + 添加自定义渠道
-            </Button>
+          <div className="cc-set-toolbar-actions">
             <Button
               type="button"
               size="sm"
@@ -1250,25 +1272,49 @@ export function ModelChannelsPanel({
               data-channel-opener="factory-droid"
               onClick={openCreateFactoryDroidAccount}
             >
-              + 添加 Droid 订阅账号
+              <span>
+                + <span className="cc-sr-only">添加 </span>Droid <span className="cc-sr-only">订阅</span>账号
+              </span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              data-channel-opener="create"
+              onClick={() => openCreateWithPreset()}
+            >
+              <span>
+                + 添加<span className="cc-sr-only">自定义</span>渠道
+              </span>
             </Button>
           </div>
         )}
       </div>
 
-      {legacyOnlineHosts.length > 0 && (
-        <Banner tone="amber">
-          检测到在线宿主机（{legacyOnlineHosts.map((h) => h.name).join('、')}）尚未升级至支持自定义渠道的{' '}
-          <code className="mono">cc-host v0.4.0+</code>，请重新编译或更新宿主机守护进程后再派发自定义渠道会话。
-        </Banner>
-      )}
-
-      {(existingFactorySubCount > 0 || isFactorySubForm) && legacyFactorySubOnlineHosts.length > 0 && (
-        <Banner tone="amber">
-          密钥保存与 <code className="mono">Standard / Droid Core</code> 双池配额监控立即可用；若要使用新账号直接派发 Droid 会话，请稍后前往「设置 → 宿主机」复制一键升级命令，将{' '}
-          {legacyFactorySubOnlineHosts.map((h) => h.name).join('、')} 升级至{' '}
-          <code className="mono">cc-host v0.4.15+</code>。
-        </Banner>
+      {combinedLegacyHosts.length > 0 && (
+        <div className="cc-set-quiet-notice">
+          <div className="cc-set-quiet-notice-head">
+            <div className="cc-set-notice-lead">
+              <span className="cc-set-sig is-warn" aria-hidden="true">▲</span>
+              <span>
+                {combinedLegacyHosts.length} 台在线主机（{combinedLegacyHosts.map((h) => h.name).join('、')}）需升级至 v0.4.15+ 以支持自定义渠道与双池派发
+              </span>
+            </div>
+            <button
+              type="button"
+              className="cc-set-act-btn"
+              aria-expanded={legacyNoticeOpen}
+              onClick={() => setLegacyNoticeOpen((v) => !v)}
+            >
+              {legacyNoticeOpen ? '收起说明' : '升级说明'}
+            </button>
+          </div>
+          {legacyNoticeOpen && (
+            <div className="cc-set-dir-meta">
+              密钥保存与 Standard / Droid Core 双池配额监控立即可用；前往「设置 → 宿主机与连接」复制一键升级命令即可派发会话。
+            </div>
+          )}
+        </div>
       )}
 
       {!formOpen && error && (
@@ -1284,34 +1330,67 @@ export function ModelChannelsPanel({
         </Banner>
       )}
 
-      {!formOpen && channels.length >= 5 && (
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+      {!formOpen && channels.length >= 4 && (
+        <div className="cc-set-filter-bar">
           <input
-            className="cc-input"
+            className="cc-set-search-input"
             aria-label="筛选自定义模型渠道"
-            placeholder={`筛选 ${channels.length} 个渠道（按名称、URL 或模型）…`}
+            placeholder={`筛选 ${channels.length} 个渠道（名称、域名或模型）…`}
             value={listFilter}
-            onChange={(e) => setListFilter(e.target.value)}
-            style={{ flex: '1 1 200px' }}
+            onChange={(e) => {
+              setListFilter(e.target.value);
+              setVisibleChannelCount(10);
+            }}
           />
-          {listFilter && (
+          <div className="cc-set-filter-pills" role="group" aria-label="按渠道状态筛选">
+            {(
+              [
+                ['all', '全部'],
+                ['enabled', '已启用'],
+                ['alert', '异常/预警'],
+                ['droid', 'Droid 双池'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                className={`cc-set-pill-btn${listStatusFilter === k ? ' is-active' : ''}`}
+                aria-pressed={listStatusFilter === k}
+                onClick={() => {
+                  setListStatusFilter(k);
+                  setVisibleChannelCount(10);
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {listFilter.trim() || listStatusFilter !== 'all' ? (
             <button
               type="button"
-              className="cc-mini-btn"
-              onClick={() => setListFilter('')}
+              className="cc-set-act-btn"
+              onClick={() => {
+                setListFilter('');
+                setListStatusFilter('all');
+                setVisibleChannelCount(10);
+              }}
             >
-              清空
+              重置筛选
             </button>
+          ) : (
+            <span className="cc-set-count-meta mono" aria-live="polite">
+              {filteredChannels.length} 项
+            </span>
           )}
         </div>
       )}
 
       {!formOpen && channels.length === 0 && (
-        <div className="v3-settings-group" style={{ padding: 14 }}>
-          <div style={{ fontSize: 12.5, color: 'var(--dim)', marginBottom: 10 }}>
+        <div className="cc-set-section-stack">
+          <div className="cc-set-section-sub">
             尚未添加自定义模型渠道。选择下方常用预设模板可一键带入协议与推荐配置：
           </div>
-          <div className="v3-channel-preset-grid">
+          <div className="v3-channel-preset-grid cc-set-preset-grid">
             {CHANNEL_PRESETS.map((p) => (
               <button
                 key={p.id}
@@ -1328,242 +1407,326 @@ export function ModelChannelsPanel({
         </div>
       )}
 
-      {/* Existing Channels List (hidden while focused form sub-view is active so editor always opens in-viewport) */}
+      {/* Existing Channels Directory List (Plan A: calm 2–3 line rows, details folded on demand, paginated <= 10) */}
       {!formOpen && channels.length > 0 && (
-        <div className="v3-channel-card-list">
-          {filteredChannels.length === 0 ? (
-            <div className="v3-settings-group" style={{ padding: 14, fontSize: 12.5, color: 'var(--dim)' }}>
-              未找到匹配「{listFilter.trim()}」的渠道。
-            </div>
-          ) : null}
-          {filteredChannels.map((ch) => {
-            const routing = describeChannelRouting(
-              ch.wireProtocol,
-              ch.carrierHarness,
-              ch.authMode,
-              ch.customHeaderKeys.length > 0,
-            );
-            const defaultModel = ch.models.find((m) => m.isDefault)?.id || ch.models[0]?.id || '未配置模型';
-            const hasSoftBudget = Boolean(ch.budget?.maxTokens || ch.budget?.maxCostUsd);
-            const budgetPct = ch.usageSummary?.budgetUsedPercent;
-            const budgetTone =
-              ch.usageSummary?.status === 'exhausted'
-                ? 'var(--red)'
-                : ch.usageSummary?.status === 'warning'
-                  ? 'var(--amber)'
-                  : 'var(--green)';
+        <div className="cc-set-section-stack">
+          <div className="v3-channel-card-list cc-set-dir-surface">
+            {filteredChannels.length === 0 ? (
+              <div className="cc-set-dir-row">
+                <span className="cc-set-dir-meta">
+                  未找到匹配「{listFilter.trim() || '当前筛选'}」的渠道。
+                </span>
+              </div>
+            ) : null}
+            {visibleChannels.map((ch) => {
+              const routing = describeChannelRouting(
+                ch.wireProtocol,
+                ch.carrierHarness,
+                ch.authMode,
+                ch.customHeaderKeys.length > 0,
+              );
+              const defaultModel = ch.models.find((m) => m.isDefault)?.id || ch.models[0]?.id || '未配置模型';
+              const hasSoftBudget = Boolean(ch.budget?.maxTokens || ch.budget?.maxCostUsd);
+              const budgetPct = ch.usageSummary?.budgetUsedPercent;
+              const fp = ch.usageSummary?.factoryPools;
+              const isAlert =
+                ch.lastProbeOk === false ||
+                ch.usageSummary?.status === 'exhausted' ||
+                Boolean(fp?.standard.exhausted);
+              const isWarn =
+                !isAlert &&
+                (ch.usageSummary?.status === 'warning' || Boolean(fp?.standard.warning));
+              const healthTone = !ch.enabled ? 'soft' : isAlert ? 'alert' : isWarn ? 'warn' : 'ok';
+              const diag = ch.lastProbeOk === false && ch.lastProbeError
+                ? summarizeSettingsDiagnostic(ch.lastProbeError)
+                : null;
+              const metricSummary =
+                ch.wireProtocol === 'factory_subscription' && fp
+                  ? `${fp.standard.exhausted ? 'Std 耗尽' : `Std 余 ${fp.standard.effectiveRemainingPct}%`} · ${fp.core.exhausted ? 'Core 耗尽' : `Core 余 ${fp.core.effectiveRemainingPct}%`}`
+                  : budgetPct !== null && budgetPct !== undefined
+                    ? `软预算已用 ${Math.round(budgetPct)}%`
+                    : `${ch.models.length} 模型`;
+              const hasDetails = Boolean(
+                diag ||
+                (ch.wireProtocol === 'factory_subscription' && fp) ||
+                hasSoftBudget ||
+                (ch.usageSummary && ch.usageSummary.sessions > 0),
+              );
 
-            return (
-              <div
-                key={ch.id}
-                className={`v3-channel-card ${!ch.enabled ? 'is-disabled' : ''}`}
-                data-testid={`channel-card-${ch.slug}`}
-              >
-                <div className="v3-channel-card-top">
-                  <div className="v3-channel-card-title-row">
-                    <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>{ch.name}</strong>
-                    <HarnessBadge kind={ch.carrierHarness} />
-                    <Badge tone="blue">{WIRE_PROTOCOL_SHORT[ch.wireProtocol]}</Badge>
-                    <Badge tone={routing.bridged ? 'purple' : 'green'}>{routing.label}</Badge>
-                    {!ch.enabled && <Badge>已停用</Badge>}
-                    {ch.lastProbeOk === true && <Badge tone="green">连通正常</Badge>}
-                    {ch.lastProbeOk === false && <Badge tone="red">探测异常</Badge>}
-                  </div>
-                  <div className="v3-channel-card-actions">
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      disabled={togglingIds.has(ch.id) || deletingId === ch.id}
-                      onClick={() => void handleToggleChannelEnabled(ch)}
-                    >
-                      {togglingIds.has(ch.id) ? '处理中…' : ch.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      disabled={probingIds.has(ch.id) || deletingId === ch.id}
-                      onClick={() => void handleQuickProbeCard(ch)}
-                    >
-                      <RefreshIcon size={11} className={probingIds.has(ch.id) ? 'v3-spin-icon' : ''} />{' '}
-                      {probingIds.has(ch.id) ? '探测中…' : '测试连通'}
-                    </button>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      data-channel-opener={`edit:${ch.id}`}
-                      disabled={deletingId === ch.id}
-                      onClick={() => openEditChannel(ch)}
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      disabled={deletingId === ch.id}
-                      className={`cc-mini-btn ${deleteConfirm.armedKey === ch.id ? 'v3-inline-confirm-danger' : 'cc-mini-btn-danger'}`}
-                      onClick={() =>
-                        deleteConfirm.trigger(ch.id, async () => {
-                          setDeletingId(ch.id);
-                          setError(null);
-                          try {
-                            await modelChannelsApi.remove(ch.id);
-                            const msg = `已删除渠道「${ch.name}」`;
-                            setNotice(msg);
-                            onToast?.(msg);
-                            if (editingId === ch.id) {
-                              closeFormImmediately();
-                            }
-                            await onChanged();
-                          } catch (err) {
-                            setError(
-                              `删除渠道「${ch.name}」失败：${formatUiError(
-                                err,
-                                '请确认宿主机在线与权限后重试',
-                              )}`,
-                            );
-                          } finally {
-                            setDeletingId((cur) => (cur === ch.id ? null : cur));
-                          }
-                        })
-                      }
-                    >
-                      {deletingId === ch.id
-                        ? '删除中…'
-                        : deleteConfirm.armedKey === ch.id
-                          ? '确认删除？'
-                          : '删除'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="v3-channel-card-meta mono">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%' }}>
-                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{ch.baseUrl}</span>
-                    <button
-                      type="button"
-                      className="cc-mini-btn v3-channel-url-copy-btn"
-                      aria-label={`复制 ${ch.name} Base URL`}
-                      title="复制 Base URL"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(ch.baseUrl);
-                        if (ok) {
-                          setCopiedUrlId(ch.id);
-                          onToast?.('已复制 Base URL');
-                          if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-                          copyTimerRef.current = window.setTimeout(() => {
-                            setCopiedUrlId(null);
-                            copyTimerRef.current = null;
-                          }, 1600);
-                        } else {
-                          setError('复制 Base URL 失败，请手动选中复制');
-                        }
-                      }}
-                    >
-                      {copiedUrlId === ch.id ? <CheckIcon size={10} /> : <CopyIcon size={10} />}
-                    </button>
-                  </span>
-                  <span>·</span>
-                  <span>
-                    {ch.authMode === 'none'
-                      ? '免鉴权'
-                      : ch.hasApiKey
-                        ? `密钥 ${ch.apiKeyMasked}`
-                        : '未配置密钥'}
-                  </span>
-                  {ch.customHeaderKeys.length > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>请求头 {ch.customHeaderKeys.join(', ')}</span>
-                    </>
-                  )}
-                  <span>·</span>
-                  <span>
-                    {ch.models.length} 个模型（默认 {defaultModel}）
-                  </span>
-                  {ch.lastProbedAt && (
-                    <>
-                      <span>·</span>
-                      <span>
-                        探测于{' '}
-                        {new Date(ch.lastProbedAt).toLocaleTimeString('zh-CN', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          hour12: false,
-                        })}
-                        {probeLatencyById[ch.id] !== undefined ? ` (${probeLatencyById[ch.id]}ms)` : ''}
+              return (
+                <div
+                  key={ch.id}
+                  className={`v3-channel-card cc-set-dir-row${!ch.enabled ? ' is-disabled' : ''}`}
+                  data-testid={`channel-card-${ch.slug}`}
+                >
+                  <div className="cc-set-dir-row-top">
+                    <div className="cc-set-dir-lead">
+                      <span className={`cc-set-sig is-${healthTone}`} aria-hidden="true">
+                        {healthTone === 'alert' ? '!' : healthTone === 'warn' ? '▲' : healthTone === 'soft' ? '○' : '●'}
                       </span>
-                    </>
-                  )}
-                </div>
+                      <div className="cc-set-dir-body">
+                        <div className="cc-set-dir-title-line">
+                          <strong className="cc-set-dir-title">{ch.name}</strong>
+                          <span className="cc-set-dir-identity">
+                            {SETTINGS_HARNESS_LABELS[ch.carrierHarness] ?? ch.carrierHarness} · {WIRE_PROTOCOL_SHORT[ch.wireProtocol]}
+                          </span>
+                          {!ch.enabled && <span className="cc-set-status-word is-soft">已停用</span>}
+                          {ch.enabled && isAlert && <span className="cc-set-status-word is-alert">异常</span>}
+                          {ch.enabled && isWarn && <span className="cc-set-status-word is-warn">预警</span>}
+                        </div>
+                        <div className="cc-set-dir-meta">
+                          <span className="cc-set-dir-meta-url mono" title={ch.baseUrl}>
+                            {formatCompactEndpoint(ch.baseUrl)}
+                          </span>
+                          <span>·</span>
+                          <span className="cc-set-dir-meta-num mono">{metricSummary}</span>
+                          {diag && (
+                            <>
+                              <span>·</span>
+                              <span className="cc-set-diag-headline">{diag.headline}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
 
-                {ch.wireProtocol === 'factory_subscription' && ch.usageSummary?.factoryPools && (
-                  <div className="v3-channel-budget-strip" style={{ display: 'grid', gap: 6 }}>
-                    {(ch.usageSummary.factoryPools.accountEmail || ch.usageSummary.factoryPools.sampledAt) && (
-                      <div style={{ fontSize: 11.5, color: 'var(--dim)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }} className="mono">
-                        <span>
-                          {ch.usageSummary.factoryPools.accountEmail
-                            ? `绑定账号：${ch.usageSummary.factoryPools.accountEmail}${ch.usageSummary.factoryPools.orgName ? ` (${ch.usageSummary.factoryPools.orgName})` : ''}`
-                            : 'Droid 官方订阅双池'}
-                        </span>
-                        {ch.usageSummary.factoryPools.sampledAt && (
+                    <div className="v3-channel-card-actions cc-set-row-actions">
+                      <button
+                        type="button"
+                        className="cc-set-act-btn v3-channel-url-copy-btn"
+                        aria-label={`复制 ${ch.name} Base URL`}
+                        title="复制 Base URL"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(ch.baseUrl);
+                          if (ok) {
+                            setCopiedUrlId(ch.id);
+                            onToast?.('已复制 Base URL');
+                            if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                            copyTimerRef.current = window.setTimeout(() => {
+                              setCopiedUrlId(null);
+                              copyTimerRef.current = null;
+                            }, 1600);
+                          } else {
+                            setError('复制 Base URL 失败，请手动选中复制');
+                          }
+                        }}
+                      >
+                        {copiedUrlId === ch.id ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-set-act-btn"
+                        disabled={togglingIds.has(ch.id) || deletingId === ch.id}
+                        onClick={() => void handleToggleChannelEnabled(ch)}
+                      >
+                        {togglingIds.has(ch.id) ? '处理中…' : ch.enabled ? '停用' : '启用'}
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-set-act-btn"
+                        disabled={probingIds.has(ch.id) || deletingId === ch.id}
+                        onClick={() => void handleQuickProbeCard(ch)}
+                      >
+                        <RefreshIcon size={11} className={probingIds.has(ch.id) ? 'v3-spin-icon' : ''} />{' '}
+                        {probingIds.has(ch.id) ? (
+                          '探测中…'
+                        ) : (
                           <span>
-                            同步于{' '}
-                            {new Date(ch.usageSummary.factoryPools.sampledAt).toLocaleTimeString('zh-CN', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              hour12: false,
-                            })}
+                            测试<span className="cc-sr-only">连通</span>
                           </span>
                         )}
-                      </div>
-                    )}
-                    {renderFactoryPoolRow('Standard 池 (Claude/GPT)', ch.usageSummary.factoryPools.standard)}
-                    {renderFactoryPoolRow('Droid Core 池 (DeepSeek/Qwen)', ch.usageSummary.factoryPools.core)}
-                  </div>
-                )}
-
-                {(hasSoftBudget || (ch.usageSummary && ch.usageSummary.sessions > 0)) && (
-                  <div className="v3-channel-budget-strip">
-                    <div className="v3-channel-budget-meta mono">
-                      <span>
-                        {PERIOD_LABELS[ch.usageSummary.period] ?? '周期'}用量：{ch.usageSummary.sessions} 会话 ·{' '}
-                        {ch.usageSummary.totalTokens.toLocaleString()} tokens
-                        {ch.usageSummary.estimatedCostUsd > 0
-                          ? ` · 预估 $${ch.usageSummary.estimatedCostUsd.toFixed(4)}`
-                          : ''}
-                      </span>
-                      {budgetPct !== null && (
-                        <span style={{ color: budgetTone, fontWeight: 600 }}>
-                          软预算已用 {Math.round(budgetPct)}%
-                        </span>
-                      )}
-                    </div>
-                    {budgetPct !== null && (
-                      <div
-                        className="v3-channel-budget-bar"
-                        role="progressbar"
-                        aria-label={`${ch.name} 软预算已用比例`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={Math.min(100, Math.max(0, Math.round(budgetPct)))}
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-set-act-btn"
+                        data-channel-opener={`edit:${ch.id}`}
+                        disabled={deletingId === ch.id}
+                        onClick={() => openEditChannel(ch)}
                       >
-                        <div
-                          style={{
-                            width: `${Math.min(100, Math.max(0, budgetPct))}%`,
-                            height: '100%',
-                            background: budgetTone,
-                          }}
-                        />
-                      </div>
-                    )}
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId === ch.id}
+                        className={`cc-set-act-btn ${deleteConfirm.armedKey === ch.id ? 'v3-inline-confirm-danger is-armed' : 'is-danger'}`}
+                        onClick={() =>
+                          deleteConfirm.trigger(ch.id, async () => {
+                            setDeletingId(ch.id);
+                            setError(null);
+                            try {
+                              await modelChannelsApi.remove(ch.id);
+                              const msg = `已删除渠道「${ch.name}」`;
+                              setNotice(msg);
+                              onToast?.(msg);
+                              if (editingId === ch.id) {
+                                closeFormImmediately();
+                              }
+                              await onChanged();
+                            } catch (err) {
+                              setError(
+                                `删除渠道「${ch.name}」失败：${formatUiError(
+                                  err,
+                                  '请确认宿主机在线与权限后重试',
+                                )}`,
+                              );
+                            } finally {
+                              setDeletingId((cur) => (cur === ch.id ? null : cur));
+                            }
+                          })
+                        }
+                      >
+                        {deletingId === ch.id
+                          ? '删除中…'
+                          : deleteConfirm.armedKey === ch.id
+                            ? '确认删除？'
+                            : '删除'}
+                      </button>
+                    </div>
                   </div>
-                )}
 
-                {ch.lastProbeOk === false && ch.lastProbeError && (
-                  <div className="v3-channel-probe-error">上次探测失败：{ch.lastProbeError}</div>
-                )}
-              </div>
-            );
-          })}
+                  {hasDetails && (
+                    <details className="cc-set-details-inline" data-visual-diagnostic="1">
+                      <summary>
+                        {diag ? '诊断与配额明细' : fp ? '展开双池进度' : '展开用量与端点明细'}
+                      </summary>
+                      <div className="cc-set-details-body">
+                        <div className="cc-set-dir-meta mono">
+                          <span>{ch.baseUrl}</span>
+                          <span>·</span>
+                          <span>
+                            {ch.authMode === 'none'
+                              ? '免鉴权'
+                              : ch.hasApiKey
+                                ? `密钥 ${ch.apiKeyMasked}`
+                                : '未配置密钥'}
+                          </span>
+                          <span>·</span>
+                          <span>{routing.label}</span>
+                          {ch.customHeaderKeys.length > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>请求头 {ch.customHeaderKeys.join(', ')}</span>
+                            </>
+                          )}
+                          <span>·</span>
+                          <span>默认 {defaultModel}</span>
+                          {ch.lastProbedAt && (
+                            <>
+                              <span>·</span>
+                              <span>
+                                探测于{' '}
+                                {new Date(ch.lastProbedAt).toLocaleTimeString('zh-CN', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  hour12: false,
+                                })}
+                                {probeLatencyById[ch.id] !== undefined ? ` (${probeLatencyById[ch.id]}ms)` : ''}
+                              </span>
+                            </>
+                          )}
+                        </div>
+
+                        {ch.wireProtocol === 'factory_subscription' && fp && (
+                          <div style={{ display: 'grid', gap: 6 }}>
+                            {(fp.accountEmail || fp.sampledAt) && (
+                              <div className="cc-set-dir-meta mono">
+                                <span>
+                                  {fp.accountEmail
+                                    ? `绑定账号：${fp.accountEmail}${fp.orgName ? ` (${fp.orgName})` : ''}`
+                                    : 'Droid 官方订阅双池'}
+                                </span>
+                                {fp.sampledAt && (
+                                  <span>
+                                    · 同步于{' '}
+                                    {new Date(fp.sampledAt).toLocaleTimeString('zh-CN', {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                      hour12: false,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {renderFactoryPoolRow('Standard 池 (Claude/GPT)', fp.standard)}
+                            {renderFactoryPoolRow('Droid Core 池 (DeepSeek/Qwen)', fp.core)}
+                          </div>
+                        )}
+
+                        {(hasSoftBudget || (ch.usageSummary && ch.usageSummary.sessions > 0)) && (
+                          <div style={{ display: 'grid', gap: 4 }}>
+                            <div className="cc-set-meter-row">
+                              <span className="cc-set-dir-meta-num mono">
+                                {PERIOD_LABELS[ch.usageSummary.period] ?? '周期'}用量：{ch.usageSummary.sessions} 会话 ·{' '}
+                                {ch.usageSummary.totalTokens.toLocaleString()} tokens
+                                {ch.usageSummary.estimatedCostUsd > 0
+                                  ? ` · 预估 $${ch.usageSummary.estimatedCostUsd.toFixed(4)}`
+                                  : ''}
+                              </span>
+                              {budgetPct !== null && (
+                                <span
+                                  className={`cc-set-status-word mono ${
+                                    ch.usageSummary?.status === 'exhausted'
+                                      ? 'is-alert'
+                                      : ch.usageSummary?.status === 'warning'
+                                        ? 'is-warn'
+                                        : 'is-ok'
+                                  }`}
+                                >
+                                  已用 {Math.round(budgetPct)}%
+                                </span>
+                              )}
+                            </div>
+                            {budgetPct !== null && (
+                              <div
+                                className="cc-set-meter-track"
+                                role="progressbar"
+                                aria-label={`${ch.name} 软预算已用比例`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={Math.min(100, Math.max(0, Math.round(budgetPct)))}
+                              >
+                                <div
+                                  className={`cc-set-meter-fill ${
+                                    ch.usageSummary?.status === 'exhausted'
+                                      ? 'is-alert'
+                                      : ch.usageSummary?.status === 'warning'
+                                        ? 'is-warn'
+                                        : ''
+                                  }`}
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, budgetPct))}%`,
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {ch.lastProbeOk === false && ch.lastProbeError && (
+                          <div className="v3-channel-probe-error cc-set-diag-raw mono">
+                            上次探测失败：{ch.lastProbeError}
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {remainingChannels > 0 && (
+            <div className="cc-set-pager">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setVisibleChannelCount((c) => c + 10)}
+              >
+                显示更多（剩余 {remainingChannels} 条）
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1571,14 +1734,14 @@ export function ModelChannelsPanel({
       {formOpen && (
         <form
           ref={formCardRef}
-          className="v3-channel-form-card"
+          className="v3-channel-form-card cc-set-form"
           data-escape-trap="true"
           noValidate
           onSubmit={(e) => void handleSaveForm(e)}
         >
           <div className="v3-channel-form-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+              <strong style={{ fontSize: 14, color: 'var(--ink)' }}>
                 {editingId ? '编辑自定义模型渠道' : '新建自定义模型渠道'}
               </strong>
               {isFormDirty && <Badge tone="amber">未保存修改</Badge>}
@@ -1788,7 +1951,7 @@ export function ModelChannelsPanel({
             )}
 
             <div className="cc-field" style={{ justifyContent: 'flex-end' }}>
-              <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, minHeight: 36 }}>
+              <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, minHeight: 36 }}>
                 <input
                   type="checkbox"
                   checked={enabled}
@@ -2213,7 +2376,7 @@ export function ModelChannelsPanel({
                 <span className="cc-label" style={{ margin: 0 }}>
                   Claude Code 槽位映射（可选 · 默认跟随主模型）
                 </span>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                <span className="cc-set-collapse-toggle mono">
                   {slotMappingOpen ? '收起 ▲' : '展开配置 ▼'}
                 </span>
               </button>
@@ -2278,7 +2441,7 @@ export function ModelChannelsPanel({
               <span className="cc-label" style={{ margin: 0 }}>
                 渠道软预算与限流自动切换（可选）
               </span>
-              <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+              <span className="cc-set-collapse-toggle mono">
                 {budgetOpen ? '收起 ▲' : '展开配置 ▼'}
               </span>
             </button>
@@ -2342,7 +2505,7 @@ export function ModelChannelsPanel({
                       onChange={(e) => setBudgetWarnPercent(e.target.value)}
                     />
                   </label>
-                  <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, paddingTop: 16 }}>
+                  <label className="v3-channel-checkbox-field" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, paddingTop: 16 }}>
                     <input
                       type="checkbox"
                       checked={budgetAutoSwitch}
@@ -2363,7 +2526,7 @@ export function ModelChannelsPanel({
             </div>
           )}
 
-          <div className="v3-channel-form-footer">
+          <div className="v3-channel-form-footer cc-set-form-footer">
             <Button
               type="button"
               variant="ghost"

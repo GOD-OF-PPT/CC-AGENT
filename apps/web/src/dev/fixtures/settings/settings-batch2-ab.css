@@ -1,0 +1,411 @@
+/* ============================================================================
+ * Batch 2 (Hosts & Connection) S3 A/B Candidate Stylesheet
+ * 100% Design Language v0.5 semantic tokens, zero #hex, zero !important
+ * ============================================================================ */
+
+/* ---------- Shared Batch 2 Surface Grammar ---------- */
+.b2-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  width: 100%;
+}
+
+.b2-ws-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  min-width: 0;
+}
+
+.b2-ws-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+}
+
+.b2-ws-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.b2-inline-panel {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.b2-form-row-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.b2-form-row-inline > .cc-set-search-input {
+  flex: 1 1 220px;
+}
+
+.b2-code-line {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--well);
+  color: var(--text-1);
+  font-size: var(--fs-num);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.b2-prefs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.b2-prefs-full {
+  grid-column: 1 / -1;
+}
+
+.b2-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.b2-label {
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.b2-hint {
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.b2-hint.is-warn {
+  color: var(--signal-ask);
+}
+
+.b2-push-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  min-width: 0;
+}
+
+.b2-toggle-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.b2-prefs-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--hair);
+}
+
+.b2-wt-kv-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--fs-meta);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.b2-wt-kv-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.b2-wt-kv-key {
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.b2-wt-kv-val {
+  color: var(--text-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.b2-wt-approval-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  margin-top: 4px;
+}
+
+.b2-wt-disclosure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 12px var(--space-4);
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.b2-wt-disclosure-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* ---------- Plan B: Master-Detail Split Console (H16/H17 bounded rail) ---------- */
+.b2b-split {
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.b2b-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  max-height: 520px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.b2b-rail-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.b2b-rail-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: start;
+  width: 100%;
+  padding: 8px var(--space-3);
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background var(--motion-fast);
+}
+
+.b2b-rail-item:last-child {
+  border-bottom: 0;
+}
+
+.b2b-rail-item.is-selected {
+  background: var(--well);
+}
+
+.b2b-rail-item.is-selected::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.b2b-rail-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.b2b-rail-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.b2b-rail-name {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.b2b-rail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.b2b-inspector {
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.b2b-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.b2b-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.b2b-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.b2b-stat-cell {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.b2b-stat-label {
+  font-size: var(--fs-num);
+  color: var(--text-2);
+}
+
+.b2b-stat-val {
+  font-size: var(--fs-meta);
+  font-weight: 500;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.b2b-cli-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+  min-width: 0;
+}
+
+.b2b-inspector-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--hair);
+  min-width: 0;
+}
+
+/* ---------- Constrained (744px) & Mobile (<= 960px / 860px) ---------- */
+.settings-fixture-stage.is-constrained .b2b-split,
+.settings-fixture-stage.is-constrained .b2-prefs-grid,
+.settings-fixture-stage.is-constrained .b2b-inspector-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.settings-fixture-stage.is-constrained .b2b-rail {
+  max-height: 240px;
+}
+
+@media (max-width: 960px) {
+  .b2b-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .b2b-rail {
+    max-height: 240px;
+  }
+}
+
+@media (max-width: 860px) {
+  .b2-prefs-grid,
+  .b2b-inspector-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .b2-wt-disclosure-head,
+  .b2b-rail-item {
+    min-height: var(--hit-touch);
+  }
+}

@@ -523,7 +523,7 @@ class CdpPage {
   }
 }
 
-function diffInteractionInventory(beforeInv, afterInv) {
+export function diffInteractionInventory(beforeInv, afterInv, beforeAudit = null) {
   if (!beforeInv || !afterInv) return null;
   const toKeys = (inv) => {
     const set = new Set();
@@ -534,11 +534,142 @@ function diffInteractionInventory(beforeInv, afterInv) {
   };
   const bSet = toKeys(beforeInv);
   const aSet = toKeys(afterInv);
-  const removed = [...bSet].filter((k) => !aSet.has(k));
+  const rawRemoved = [...bSet].filter((k) => !aSet.has(k));
   const added = [...aSet].filter((k) => !bSet.has(k));
+
+  // H9 pagination awareness: when Before rendered a > 20 item repeating list (H9 threshold in dom-audit.js)
+  // and After fixes it with an explicit pagination reveal control ("显示更多" / "展开其余" / "加载更多" / "Show more"),
+  // repeating per-row controls whose accessible name embeds each row's entity title (e.g. "复制 <row> Base URL")
+  // are covered by pagination ONLY IF the exact same (role, prefix, suffix) repeating action pattern
+  // appeared > 20 times in Before (or beforeAudit flagged unpaginated_long_list with >= 10 matches)
+  // AND still appears >= 5 times (and fewer than Before) on visible rows in After.
+  const beforeFlaggedUnpaginated = Boolean(
+    beforeAudit &&
+      Array.isArray(beforeAudit.densityViolations) &&
+      beforeAudit.densityViolations.some((v) => v && v.kind === 'unpaginated_long_list'),
+  );
+  const hasPaginationReveal = (afterInv.items || []).some(
+    (item) =>
+      (item.tag === 'button' || item.role === 'button') &&
+      /显示更多|展开其余|加载更多|查看更多|Show more/i.test(item.name || ''),
+  );
+
+  const paginatedCovered = [];
+  let removed = rawRemoved;
+
+  if (hasPaginationReveal && rawRemoved.length > 0) {
+    const splitRoleName = (key) => {
+      const idx = key.indexOf('::');
+      return idx >= 0 ? [key.slice(0, idx), key.slice(idx + 2)] : ['', key];
+    };
+    const commonPrefixLen = (a, b) => {
+      const len = Math.min(a.length, b.length);
+      let i = 0;
+      while (i < len && a[i] === b[i]) i++;
+      return i;
+    };
+    const commonSuffixLen = (a, b, maxPrefix) => {
+      const len = Math.min(a.length - maxPrefix, b.length - maxPrefix);
+      let i = 0;
+      while (i < len && a[a.length - 1 - i] === b[b.length - 1 - i]) i++;
+      return i;
+    };
+
+    const afterByRole = new Map();
+    for (const k of aSet) {
+      const [role, name] = splitRoleName(k);
+      if (!name) continue;
+      const arr = afterByRole.get(role) || [];
+      arr.push(name);
+      afterByRole.set(role, arr);
+    }
+    const beforeByRole = new Map();
+    for (const k of bSet) {
+      const [role, name] = splitRoleName(k);
+      if (!name) continue;
+      const arr = beforeByRole.get(role) || [];
+      arr.push(name);
+      beforeByRole.set(role, arr);
+    }
+
+    const minBeforeForPattern = beforeFlaggedUnpaginated ? 10 : 21;
+    const isCoveredByPaginatedRowPattern = (key) => {
+      const [role, name] = splitRoleName(key);
+      const afterNames = afterByRole.get(role) || [];
+      const beforeNames = beforeByRole.get(role) || [];
+      if (afterNames.length < 5 || beforeNames.length < minBeforeForPattern) return false;
+      for (const candidate of afterNames) {
+        const pLen = commonPrefixLen(name, candidate);
+        const sLen = commonSuffixLen(name, candidate, pLen);
+        if (pLen < 2 || sLen < 2) continue;
+        const prefix = name.slice(0, pLen);
+        const suffix = name.slice(name.length - sLen);
+        const matchesTemplate = (n) =>
+          n.length > prefix.length + suffix.length &&
+          n.startsWith(prefix) &&
+          n.endsWith(suffix);
+        const afterCount = afterNames.filter(matchesTemplate).length;
+        const beforeCount = beforeNames.filter(matchesTemplate).length;
+        if (afterCount >= 5 && beforeCount >= minBeforeForPattern && afterCount < beforeCount) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    removed = [];
+    for (const key of rawRemoved) {
+      if (isCoveredByPaginatedRowPattern(key)) {
+        paginatedCovered.push(key);
+      } else {
+        removed.push(key);
+      }
+    }
+  }
+
+  // Disclosure-to-Tab promotion awareness: when a collapsible disclosure <button aria-expanded>
+  // is promoted into a top-level role="tab" button during a tabbed IA upgrade, it is NOT removed
+  // ONLY IF Before had ariaExpanded !== null AND After added a new role="tab" button sharing a
+  // distinctive >= 8-char contiguous title phrase with the original disclosure button.
+  const promotedToTab = [];
+  if (removed.length > 0) {
+    const beforeDisclosures = new Map();
+    for (const item of beforeInv.items || []) {
+      if (item.role === 'button' && item.ariaExpanded !== null && item.ariaExpanded !== undefined) {
+        beforeDisclosures.set(`${item.role}::${item.name}`, item.name || '');
+      }
+    }
+    const addedTabs = (afterInv.items || []).filter(
+      (item) => item.role === 'tab' && !bSet.has(`${item.role}::${item.name}`) && (item.name || '').length >= 8,
+    );
+    const hasCommonSubstring = (a, b, minLen) => {
+      const ca = a.replace(/\s+/g, '');
+      const cb = b.replace(/\s+/g, '');
+      if (ca.length < minLen || cb.length < minLen) return false;
+      for (let i = 0; i <= ca.length - minLen; i++) {
+        if (cb.includes(ca.slice(i, i + minLen))) return true;
+      }
+      return false;
+    };
+    if (beforeDisclosures.size > 0 && addedTabs.length > 0) {
+      const remaining = [];
+      for (const key of removed) {
+        const beforeName = beforeDisclosures.get(key);
+        if (beforeName && addedTabs.some((t) => hasCommonSubstring(beforeName, t.name || '', 8))) {
+          promotedToTab.push(key);
+        } else {
+          remaining.push(key);
+        }
+      }
+      removed = remaining;
+    }
+  }
+
   return {
     nonDecreasingOk: removed.length === 0,
     removed,
+    paginatedCovered,
+    promotedToTab,
     added,
     beforeTotal: (beforeInv.items || []).length,
     afterTotal: (afterInv.items || []).length,
@@ -959,7 +1090,7 @@ async function main() {
           afterImage: cur.image,
           beforeAudit: prev.audit,
           afterAudit: cur.audit,
-          inventoryDiff: diffInteractionInventory(prev.inventory, cur.inventory),
+          inventoryDiff: diffInteractionInventory(prev.inventory, cur.inventory, prev.audit),
         });
       }
     }
@@ -1082,7 +1213,12 @@ function renderReportHtml(report) {
 </html>`;
 }
 
-main().catch((err) => {
-  console.error('[visual:capture] FAILED:', err);
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error('[visual:capture] FAILED:', err);
+    process.exit(1);
+  });
+}

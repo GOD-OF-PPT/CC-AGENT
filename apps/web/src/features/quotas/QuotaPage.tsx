@@ -11,14 +11,10 @@ import {
 import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { RefreshIcon, ZapIcon } from '../../components/ui/icons';
 import {
-  Badge,
   Banner,
   Button,
-  Card,
   FieldHint,
-  HarnessBadge,
   StatePanel,
-  StatusDot,
   StudioSelect,
 } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
@@ -31,6 +27,8 @@ import {
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
+import { SETTINGS_HARNESS_LABELS } from '../modals/settingsDiagnostics';
+import '../modals/settings-modal.css';
 import { CodexQuotaInfoButton } from './CodexQuotaInfoPopover';
 
 const STANDALONE_HIGHER_OVERLAY_SELECTOR =
@@ -130,6 +128,10 @@ export function QuotaPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [warnNotice, setWarnNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [hostFilterId, setHostFilterId] = useState<string>('all');
+  const [collapsedHostIds, setCollapsedHostIds] = useState<Record<string, boolean>>({});
+  const [collapsedGroupSlugs, setCollapsedGroupSlugs] = useState<Record<string, boolean>>({});
+  const [expandedHostQuotas, setExpandedHostQuotas] = useState<Record<string, boolean>>({});
   const addBoxRef = useRef<HTMLDivElement | null>(null);
   const addTriggerRef = useRef<HTMLButtonElement | null>(null);
   const lastAddSlugRef = useRef<string | null>(null);
@@ -443,7 +445,7 @@ export function QuotaPage({
   function renderAddMemberBox(group: ModelGroupItem) {
     if (addingSlug !== group.slug) {
       return (
-        <div style={{ marginTop: 6 }}>
+        <div style={{ padding: '8px 16px', borderTop: '1px solid var(--hair)' }}>
           <button
             ref={(el) => {
               if (el && lastAddSlugRef.current === group.slug) {
@@ -451,7 +453,7 @@ export function QuotaPage({
               }
             }}
             type="button"
-            className="cc-mini-btn"
+            className="cc-set-act-btn"
             disabled={savingGroupSlug === group.slug}
             onClick={(e) => {
               lastAddSlugRef.current = group.slug;
@@ -461,7 +463,7 @@ export function QuotaPage({
               handleSelectAddTarget(enabledChannels[0] ? `channel:${enabledChannels[0].id}` : 'builtin:codex');
             }}
           >
-            + 添加成员（内置 CLI / 自定义渠道）
+            + 添加成员<span className="cc-sr-only">（内置 CLI / 自定义渠道）</span>
           </button>
         </div>
       );
@@ -483,15 +485,7 @@ export function QuotaPage({
       <div
         ref={addBoxRef}
         data-escape-trap="true"
-        style={{
-          marginTop: 8,
-          padding: 10,
-          borderRadius: 8,
-          background: 'var(--surface)',
-          border: '1px solid var(--line)',
-          display: 'grid',
-          gap: 8,
-        }}
+        className="cc-set-inline-add-box"
       >
         <div className="cc-quota-add-grid">
           <StudioSelect
@@ -551,7 +545,7 @@ export function QuotaPage({
           />
         </div>
         {addInlineError && (
-          <div style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
+          <div style={{ fontSize: 12, color: 'var(--signal-alert)' }} role="alert">
             {addInlineError}
           </div>
         )}
@@ -583,38 +577,57 @@ export function QuotaPage({
     );
   }
 
+  const visibleHosts =
+    hostFilterId === 'all'
+      ? activeHosts
+      : activeHosts.filter((h) => h.id === hostFilterId);
+
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, maxWidth: 1120 }}>
+    <div className="cc-set-section-stack" style={{ maxWidth: 1120 }}>
       {embedded ? (
-        <div className="cc-embedded-action-bar">
-          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-            {awaitingReport
-              ? '已向宿主机发起实时采集，正在等待上报结果…'
-              : '主动窗口额度采集 + 被动限流感知 · 支持跨引擎等价切换组与拖拽排序'}
-          </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <div className="cc-set-section-head">
+          <div>
+            <h3 className="cc-set-section-title">宿主机实时额度</h3>
+            <span className="cc-set-section-sub">
+              {awaitingReport
+                ? '已向宿主机发起实时采集，正在等待上报结果…'
+                : '主动窗口采集与被动限流感知 · 支持跨引擎等价切换'}
+            </span>
+          </div>
+          <div className="cc-set-toolbar-actions">
             {onOpenSubscriptionBoard && (
-              <Button type="button" size="sm" onClick={onOpenSubscriptionBoard}>
-                <ZapIcon size={12} /> 5h / 周订阅看板
+              <Button type="button" size="sm" variant="ghost" onClick={onOpenSubscriptionBoard}>
+                <ZapIcon size={12} />{' '}
+                <span>
+                  <span className="cc-sr-only">5h / 周</span>订阅看板
+                </span>
               </Button>
             )}
             <Button type="button" variant="primary" size="sm" disabled={busy} onClick={handleRefresh}>
               <RefreshIcon size={14} className={busy || awaitingReport ? 'v3-spin-icon' : ''} />{' '}
-              {busy ? '发起采集中…' : awaitingReport ? '等待上报…' : '立即刷新额度'}
+              {busy ? (
+                '发起采集中…'
+              ) : awaitingReport ? (
+                '等待上报…'
+              ) : (
+                <span>
+                  <span className="cc-sr-only">立即</span>刷新额度
+                </span>
+              )}
             </Button>
           </div>
         </div>
       ) : (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+        <div className="cc-set-section-head">
           <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>执行器额度与切换策略</h1>
-            <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            <h1 style={{ margin: 0, fontSize: 16, color: 'var(--text-1)' }}>执行器额度与切换策略</h1>
+            <p className="cc-set-section-sub" style={{ margin: '2px 0 0' }}>
               主动窗口额度采集 + 多平台被动限流感知，支持跨引擎等价模型组无损互通与拖拽重排备选链
             </p>
           </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="cc-set-toolbar-actions">
             {onOpenSubscriptionBoard && (
-              <Button type="button" size="sm" onClick={onOpenSubscriptionBoard}>
+              <Button type="button" size="sm" variant="ghost" onClick={onOpenSubscriptionBoard}>
                 <ZapIcon size={12} /> 打开 5h / 周订阅看板
               </Button>
             )}
@@ -659,9 +672,12 @@ export function QuotaPage({
       )}
 
       {initialLoading ? (
-        <Card title="正在加载额度与切换策略…">
-          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>同步各宿主机实时额度与跨引擎等价模型组…</div>
-        </Card>
+        <StatePanel
+          variant="loading"
+          compact
+          title="正在加载额度与切换策略…"
+          description="同步各宿主机实时额度与跨引擎等价模型组…"
+        />
       ) : loadFailed && items.length === 0 && groups.length === 0 ? (
         <StatePanel
           variant="error"
@@ -671,49 +687,88 @@ export function QuotaPage({
           onAction={() => void load({ initial: true })}
         />
       ) : (
-      <div className="cc-settings-grid">
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
-          {activeHosts.length === 0 ? (
-            <Card title="暂无已配对主机">
-              <div style={{ display: 'grid', gap: 10 }}>
-                <p style={{ margin: 0, color: 'var(--dim)', fontSize: 12.5 }}>
-                  配对主机后将自动上报各 CLI 额度状态。
-                </p>
-                {onNavigateHosts && (
-                  <div>
-                    <Button type="button" size="sm" variant="primary" onClick={onNavigateHosts}>
-                      前往配对宿主机
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </Card>
-          ) : (
-            activeHosts.map((h) => {
-              const hostQuotas = items.filter((q) => q.hostId === h.id);
-              return (
-                <Card
+      <div className="cc-set-quotas-stack">
+        {/* Tier 1: Host Quotas (Plan A full-width collapsible host sections, zero nested borders) */}
+        <div className="cc-set-section-stack">
+          {activeHosts.length > 1 && (
+            <div className="cc-set-filter-pills" role="group" aria-label="按宿主机筛选额度">
+              <button
+                type="button"
+                className={`cc-set-pill-btn${hostFilterId === 'all' ? ' is-active' : ''}`}
+                aria-pressed={hostFilterId === 'all'}
+                onClick={() => setHostFilterId('all')}
+              >
+                全部主机 ({activeHosts.length})
+              </button>
+              {activeHosts.slice(0, 5).map((h) => (
+                <button
                   key={h.id}
-                  title={h.name}
-                  subtitle={`${h.os}/${h.arch}`}
-                  action={
-                    <Badge tone={h.online ? 'green' : 'default'}>
-                      <StatusDot status={h.online ? 'online' : 'offline'} />
-                      {h.online ? '在线' : '离线'}
-                    </Badge>
-                  }
+                  type="button"
+                  className={`cc-set-pill-btn${hostFilterId === h.id ? ' is-active' : ''}`}
+                  aria-pressed={hostFilterId === h.id}
+                  onClick={() => setHostFilterId(h.id)}
                 >
-                  {hostQuotas.length === 0 ? (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--dim)' }}>
-                      <span>暂无额度快照（采集后或运行一次任务后自动更新）。</span>
-                      {h.online && (
-                        <Button type="button" size="sm" disabled={busy} onClick={handleRefresh}>
-                          <RefreshIcon size={12} className={busy ? 'v3-spin-icon' : ''} /> 立即采集
-                        </Button>
-                      )}
+                  {h.name.length > 14 ? `${h.name.slice(0, 13)}…` : h.name}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activeHosts.length === 0 ? (
+            <StatePanel
+              compact
+              variant="empty"
+              title="暂无已配对主机"
+              description="配对主机后将自动上报各引擎额度状态。"
+              actionLabel={onNavigateHosts ? '前往配对宿主机' : undefined}
+              onAction={onNavigateHosts}
+            />
+          ) : (
+            visibleHosts.map((h) => {
+              const allHostQuotas = items.filter((q) => q.hostId === h.id);
+              const showAllHostQ = Boolean(expandedHostQuotas[h.id]);
+              const hostQuotas = showAllHostQ ? allHostQuotas : allHostQuotas.slice(0, 8);
+              const hiddenQCount = allHostQuotas.length - hostQuotas.length;
+              const isHostOpen = !collapsedHostIds[h.id];
+              return (
+                <section key={h.id} className="cc-set-dir-surface">
+                  <button
+                    type="button"
+                    className={`cc-set-host-toggle${isHostOpen ? '' : ' is-collapsed'}`}
+                    aria-expanded={isHostOpen}
+                    onClick={() =>
+                      setCollapsedHostIds((prev) => ({ ...prev, [h.id]: !prev[h.id] }))
+                    }
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                      <span className={`cc-set-sig ${h.online ? 'is-ok' : 'is-soft'}`} aria-hidden="true">●</span>
+                      <strong style={{ fontSize: 14, color: 'var(--text-1)', overflowWrap: 'anywhere' }}>
+                        {h.name}
+                      </strong>
+                      <span className="cc-set-dir-meta-num mono">
+                        {h.os}/{h.arch} · {allHostQuotas.length} 项
+                      </span>
+                    </span>
+                    <span className={`cc-set-status-word ${h.online ? 'is-ok' : 'is-soft'}`}>
+                      {h.online ? '在线' : '离线'}
+                    </span>
+                  </button>
+
+                  {isHostOpen && (hostQuotas.length === 0 ? (
+                    <div className="cc-set-quota-row">
+                      <div className="cc-set-quota-row-top">
+                        <span className="cc-set-dir-meta">
+                          暂无额度快照（采集后或运行一次任务后自动更新）。
+                        </span>
+                        {h.online && (
+                          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={handleRefresh}>
+                            <RefreshIcon size={12} className={busy ? 'v3-spin-icon' : ''} /> 立即采集
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   ) : (
-                    <div style={{ display: 'grid', gap: 10 }}>
+                    <>
                       {hostQuotas.map((q) => {
                         const disp = resolveQuotaDisplay(q, nowMs);
                         const primaryExhausted =
@@ -728,42 +783,25 @@ export function QuotaPage({
                             : disp.remainingPct !== null
                               ? disp.barFillPct
                               : null;
-                        const color = primaryExhausted
-                          ? 'var(--red)'
+                        const statusTone = primaryExhausted
+                          ? 'is-alert'
                           : primaryWarning
-                            ? 'var(--amber)'
-                            : 'var(--green)';
+                            ? 'is-warn'
+                            : 'is-ok';
                         const sampleInfo = disp.sampledAtIso
                           ? formatQuotaSampleTime(disp.sampledAtIso, nowMs)
                           : null;
+                        const targetLabel = q.modelKey.startsWith('channel:')
+                          ? `自定义渠道 · ${channelById.get(q.modelKey.slice('channel:'.length))?.name ?? q.modelKey.slice('channel:'.length)}`
+                          : disp.displayTargetLabel;
                         return (
-                          <div
-                            key={q.id}
-                            style={{
-                              padding: 10,
-                              borderRadius: 8,
-                              background: 'var(--well)',
-                              border: `1px solid ${disp.exhausted ? 'var(--redline)' : disp.warning ? 'var(--amberline)' : 'var(--hair)'}`,
-                              display: 'grid',
-                              gap: 6,
-                            }}
-                          >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                                <HarnessBadge kind={q.harness} />
-                                <span
-                                  style={{
-                                    fontSize: 12.5,
-                                    fontWeight: 500,
-                                    color: 'var(--ink)',
-                                    minWidth: 0,
-                                    overflowWrap: 'anywhere',
-                                  }}
-                                >
-                                  {q.modelKey.startsWith('channel:')
-                                    ? `自定义渠道 · ${channelById.get(q.modelKey.slice('channel:'.length))?.name ?? q.modelKey.slice('channel:'.length)}`
-                                    : disp.displayTargetLabel}
+                          <div key={q.id} className="cc-set-quota-row">
+                            <div className="cc-set-quota-row-top">
+                              <div className="cc-set-quota-target">
+                                <span className="cc-set-dir-identity">
+                                  {SETTINGS_HARNESS_LABELS[q.harness] ?? q.harness}
                                 </span>
+                                <span className="cc-set-quota-name">{targetLabel}</span>
                                 {q.harness === 'codex' && !q.modelKey.startsWith('channel:') && (
                                   <CodexQuotaInfoButton
                                     disp={disp}
@@ -775,19 +813,19 @@ export function QuotaPage({
                                   />
                                 )}
                               </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
-                                <Badge tone={primaryExhausted ? 'red' : primaryWarning ? 'amber' : 'green'}>
+                              <div className="cc-set-quota-metric">
+                                <span className={`cc-set-status-word ${statusTone} mono`}>
                                   {disp.windowLabel} ·{' '}
                                   {primaryExhausted
                                     ? '已耗尽'
                                     : disp.remainingPct !== null
                                       ? `剩余 ${disp.remainingPct}%（已用 ${disp.usedPct}%）`
                                       : q.status}
-                                </Badge>
+                                </span>
                                 {(q.source === 'passive_event' || q.source === 'soft_budget') && disp.exhausted && (
                                   <button
                                     type="button"
-                                    className={`cc-mini-btn${clearMarkConfirm.armedKey === q.id ? ' v3-inline-confirm-danger' : ''}`}
+                                    className={`cc-set-act-btn${clearMarkConfirm.armedKey === q.id ? ' v3-inline-confirm-danger is-armed' : ''}`}
                                     disabled={clearingId === q.id}
                                     title="清除被动限流或软预算锁定标记（需二次点击确认）"
                                     onClick={() =>
@@ -824,20 +862,13 @@ export function QuotaPage({
                               aria-valuemin={0}
                               aria-valuemax={100}
                               aria-valuenow={primaryExhausted ? 0 : (primaryBarPct ?? undefined)}
-                              style={{
-                                height: 6,
-                                borderRadius: 99,
-                                background: primaryExhausted ? 'var(--redwash)' : 'var(--raised)',
-                                border: primaryExhausted ? '1px solid var(--redline)' : 'none',
-                                overflow: 'hidden',
-                              }}
+                              className="cc-set-meter-track"
                             >
                               {!primaryExhausted && primaryBarPct !== null && (
                                 <div
+                                  className={`cc-set-meter-fill ${primaryWarning ? 'is-warn' : ''}`}
                                   style={{
                                     width: `${Math.min(100, Math.max(primaryBarPct, 2))}%`,
-                                    height: '100%',
-                                    background: color,
                                   }}
                                 />
                               )}
@@ -854,11 +885,6 @@ export function QuotaPage({
                                   aria-valuemax={100}
                                   aria-valuenow={Math.max(0, disp.weeklyRemainingPct)}
                                   className="v3-quota-mini-bar"
-                                  style={
-                                    disp.weeklyRemainingPct <= 0
-                                      ? { background: 'var(--redwash)', border: '1px solid var(--redline)' }
-                                      : undefined
-                                  }
                                 >
                                   {disp.weeklyRemainingPct > 0 && (
                                     <div
@@ -866,8 +892,8 @@ export function QuotaPage({
                                         width: `${Math.min(100, Math.max(2, disp.weeklyRemainingPct))}%`,
                                         background:
                                           disp.weeklyRemainingPct <= 20
-                                            ? 'var(--amber)'
-                                            : 'var(--blue)',
+                                            ? 'var(--signal-ask)'
+                                            : 'var(--signal-live)',
                                       }}
                                     />
                                   )}
@@ -881,7 +907,7 @@ export function QuotaPage({
                                 )}
                               </div>
                             )}
-                            <div className="cc-quota-meta-line">
+                            <div className="cc-set-dir-meta mono">
                               <span>{disp.sourceLabel}</span>
                               {disp.resetText && (
                                 <span>
@@ -892,11 +918,10 @@ export function QuotaPage({
                               )}
                               {sampleInfo && (
                                 <span
-                                  className="mono"
-                                  style={sampleInfo.isStale ? { color: 'var(--amber)' } : undefined}
+                                  style={sampleInfo.isStale ? { color: 'var(--signal-ask)' } : undefined}
                                   title={
                                     sampleInfo.isStale
-                                      ? '该额度快照已超过 1 小时未刷新，可点击右上角「立即刷新额度」获取最新状态'
+                                      ? '该额度快照已超过 1 小时未刷新，可点击右上角「刷新额度」获取最新状态'
                                       : undefined
                                   }
                                 >
@@ -908,15 +933,37 @@ export function QuotaPage({
                           </div>
                         );
                       })}
-                    </div>
-                  )}
-                </Card>
+                      {hiddenQCount > 0 && (
+                        <div className="cc-set-pager" style={{ paddingBottom: 8 }}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              setExpandedHostQuotas((prev) => ({ ...prev, [h.id]: true }))
+                            }
+                          >
+                            展开其余 {hiddenQCount} 项额度
+                          </Button>
+                        </div>
+                      )}
+                    </>
+                  ))}
+                </section>
               );
             })
           )}
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
+        {/* Tier 2: Equivalence Groups & Default Fallback Chain (Full-width stacked, zero badge overflow) */}
+        <div className="cc-set-section-stack">
+          <div className="cc-set-section-head">
+            <h3 className="cc-set-section-title">等价切换组与备选链</h3>
+            <span className="cc-set-section-sub">
+              同档限流无损互通 · 备选链支持拖拽或上下移排序
+            </span>
+          </div>
+
           {groupsLoading && groups.length === 0 ? (
             <StatePanel
               variant="loading"
@@ -943,14 +990,32 @@ export function QuotaPage({
               onAction={() => void load({ initial: true })}
             />
           ) : null}
-          {equivGroups.map((group) => (
-            <Card
-              key={group.slug}
-              title={group.name}
-              subtitle="同档模型限流时可一键无损跨平台切换（支持自定义渠道）"
-              action={savingGroupSlug === group.slug ? <Badge tone="blue">保存中…</Badge> : undefined}
-            >
-              <div style={{ display: 'grid', gap: 8 }}>
+
+          {equivGroups.map((group) => {
+            const isGroupOpen = !collapsedGroupSlugs[group.slug];
+            return (
+            <section key={group.slug} className="cc-set-dir-surface">
+              <button
+                type="button"
+                className={`cc-set-host-toggle${isGroupOpen ? '' : ' is-collapsed'}`}
+                aria-expanded={isGroupOpen}
+                onClick={() =>
+                  setCollapsedGroupSlugs((prev) => ({ ...prev, [group.slug]: !prev[group.slug] }))
+                }
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 14, color: 'var(--text-1)', overflowWrap: 'anywhere' }}>
+                    {group.name}
+                  </strong>
+                  <span className="cc-set-dir-meta-num mono">{group.members.length} 成员</span>
+                </span>
+                <span className="cc-set-dir-meta-num mono">
+                  {savingGroupSlug === group.slug ? '保存中…' : isGroupOpen ? '收起' : '展开'}
+                </span>
+              </button>
+              {isGroupOpen && (
+                <>
+              <div>
                 {group.members.map((m, i) => {
                   const ch = m.channelId ? channelById.get(m.channelId) : undefined;
                   const chMissing = Boolean(m.channelId && !ch);
@@ -960,36 +1025,32 @@ export function QuotaPage({
                   return (
                     <div
                       key={`${group.slug}-${m.channelId ?? m.harness}-${m.model}-${i}`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        background: 'var(--well)',
-                        border: '1px solid var(--hair)',
-                        minWidth: 0,
-                      }}
+                      className="cc-set-member-row"
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px' }}>
-                        <span className="mono" style={{ color: 'var(--dim)' }}>
+                      <div className="cc-set-member-info">
+                        <span className="cc-set-dir-meta-num mono">
                           {String(i + 1).padStart(2, '0')}
                         </span>
-                        <HarnessBadge kind={m.harness} />
+                        <span className="cc-set-dir-identity">
+                          {SETTINGS_HARNESS_LABELS[m.harness] ?? m.harness}
+                        </span>
+                        <span className="cc-set-member-model mono">{m.model}</span>
                         {m.channelId && (
-                          <Badge tone={chMissing ? 'red' : chDisabled ? 'amber' : 'purple'}>
+                          <span
+                            className={`cc-set-member-tag${chMissing ? ' is-alert' : chDisabled ? ' is-warn' : ''}`}
+                            title={ch ? ch.name : `已删除渠道 (${m.channelId})`}
+                          >
                             {ch ? `${ch.name}${chDisabled ? '（已停用）' : ''}` : `已删除渠道 (${m.channelId.slice(0, 8)})`}
-                          </Badge>
+                          </span>
                         )}
-                        <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{m.model}</code>
                         {chMissing && (
-                          <span style={{ fontSize: 11, color: 'var(--red)' }}>建议移除并重新绑定可用渠道</span>
+                          <span style={{ fontSize: 11.5, color: 'var(--signal-alert)' }}>
+                            建议移除并重新绑定可用渠道
+                          </span>
                         )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        <Badge>{m.effort}</Badge>
+                      <div className="cc-set-row-actions">
+                        <span className="cc-set-dir-meta-num mono">{m.effort}</span>
                         {group.members.length > 1 ? (
                           <Button
                             type="button"
@@ -1011,7 +1072,7 @@ export function QuotaPage({
                             {rmArmed ? '确认删？' : '×'}
                           </Button>
                         ) : (
-                          <span style={{ fontSize: 11, color: 'var(--quiet)' }} title="等价组至少保留 1 个成员，先添加新成员后再移除">
+                          <span style={{ fontSize: 11.5, color: 'var(--text-3)' }} title="等价组至少保留 1 个成员，先添加新成员后再移除">
                             保底成员
                           </span>
                         )}
@@ -1019,21 +1080,47 @@ export function QuotaPage({
                     </div>
                   );
                 })}
-                {group.members.length <= 1 && (
-                  <FieldHint>等价组至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
-                )}
-                {renderAddMemberBox(group)}
               </div>
-            </Card>
-          ))}
+              {group.members.length <= 1 && (
+                <div style={{ padding: '6px 16px' }}>
+                  <FieldHint>等价组至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
+                </div>
+              )}
+              {renderAddMemberBox(group)}
+                </>
+              )}
+            </section>
+            );
+          })}
 
-          {fallbackGroup && (
-            <Card
-              title={fallbackGroup.name}
-              subtitle="支持拖拽排序、上/下移或加入自定义模型渠道作为限流兜底"
-              action={savingGroupSlug === 'default-fallback' ? <Badge tone="blue">保存中…</Badge> : undefined}
-            >
-              <div role="list" style={{ display: 'grid', gap: 8 }}>
+          {fallbackGroup && (() => {
+            const isFallbackOpen = !collapsedGroupSlugs[fallbackGroup.slug];
+            return (
+            <section className="cc-set-dir-surface">
+              <button
+                type="button"
+                className={`cc-set-host-toggle${isFallbackOpen ? '' : ' is-collapsed'}`}
+                aria-expanded={isFallbackOpen}
+                onClick={() =>
+                  setCollapsedGroupSlugs((prev) => ({
+                    ...prev,
+                    [fallbackGroup.slug]: !prev[fallbackGroup.slug],
+                  }))
+                }
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 14, color: 'var(--text-1)', overflowWrap: 'anywhere' }}>
+                    {fallbackGroup.name}
+                  </strong>
+                  <span className="cc-set-dir-meta-num mono">{fallbackGroup.members.length} 项顺序</span>
+                </span>
+                <span className="cc-set-dir-meta-num mono">
+                  {savingGroupSlug === 'default-fallback' ? '保存中…' : isFallbackOpen ? '收起' : '展开'}
+                </span>
+              </button>
+              {isFallbackOpen && (
+                <>
+              <div role="list">
                 {fallbackGroup.members.map((m, i) => {
                   const ch = m.channelId ? channelById.get(m.channelId) : undefined;
                   const chMissing = Boolean(m.channelId && !ch);
@@ -1070,37 +1157,31 @@ export function QuotaPage({
                         setDragIdx(null);
                         setDragOverIdx(null);
                       }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        background: 'var(--well)',
-                        border: isDropTarget ? '1px dashed var(--accent)' : '1px solid var(--hair)',
-                        opacity: isDragging ? 0.45 : 1,
-                        cursor: isMobileTouch ? 'default' : 'grab',
-                        minWidth: 0,
-                        transition: 'opacity 120ms ease, border-color 120ms ease',
-                      }}
+                      className={`cc-set-member-row${isDropTarget ? ' is-drop-target' : ''}${isDragging ? ' is-dragging' : ''}`}
+                      style={{ cursor: isMobileTouch ? 'default' : 'grab' }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 160px' }}>
-                        <span className="mono" style={{ color: 'var(--dim)' }}>
+                      <div className="cc-set-member-info">
+                        <span className="cc-set-dir-meta-num mono">
                           {isMobileTouch
                             ? String(i + 1).padStart(2, '0')
                             : `⋮⋮ ${String(i + 1).padStart(2, '0')}`}
                         </span>
-                        <HarnessBadge kind={m.harness} />
+                        <span className="cc-set-dir-identity">
+                          {SETTINGS_HARNESS_LABELS[m.harness] ?? m.harness}
+                        </span>
+                        <span className="cc-set-member-model mono">
+                          {m.model} · {m.effort}
+                        </span>
                         {m.channelId && (
-                          <Badge tone={chMissing ? 'red' : chDisabled ? 'amber' : 'purple'}>
+                          <span
+                            className={`cc-set-member-tag${chMissing ? ' is-alert' : chDisabled ? ' is-warn' : ''}`}
+                            title={ch ? ch.name : `已删除渠道 (${m.channelId})`}
+                          >
                             {ch ? `${ch.name}${chDisabled ? '（已停用）' : ''}` : `已删除渠道 (${m.channelId.slice(0, 8)})`}
-                          </Badge>
+                          </span>
                         )}
-                        <code style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{m.model} · {m.effort}</code>
                       </div>
-                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      <div className="cc-set-row-actions">
                         <Button
                           type="button"
                           size="sm"
@@ -1148,13 +1229,18 @@ export function QuotaPage({
                     </div>
                   );
                 })}
-                {fallbackGroup.members.length <= 1 && (
-                  <FieldHint>默认备选链至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
-                )}
-                {renderAddMemberBox(fallbackGroup)}
               </div>
-            </Card>
-          )}
+              {fallbackGroup.members.length <= 1 && (
+                <div style={{ padding: '6px 16px' }}>
+                  <FieldHint>默认备选链至少需保留 1 个成员，添加其他成员后即可移除当前成员。</FieldHint>
+                </div>
+              )}
+              {renderAddMemberBox(fallbackGroup)}
+                </>
+              )}
+            </section>
+            );
+          })()}
         </div>
       </div>
       )}

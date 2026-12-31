@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   FUZZ_LONG_CJK_TITLE,
@@ -242,5 +243,95 @@ describe('Selector-Free Universal Visual Craft DOM Auditor & High-Entropy Fuzz K
     );
     expect(proc.status).not.toBe(0);
     expect(proc.stderr).toContain('cannot filter --states');
+  });
+
+  it('diffInteractionInventory distinguishes H9-paginated repeating row labels from genuinely deleted actions', async () => {
+    const captureScriptUrl = pathToFileURL(
+      path.resolve(__dirname, '../../../../../scripts/visual/capture.mjs'),
+    ).href;
+    const captureMod = (await import(/* @vite-ignore */ captureScriptUrl)) as {
+      diffInteractionInventory: (
+        beforeInv: { items: Array<{ role: string; tag: string; name: string; ariaExpanded?: string | null }> },
+        afterInv: { items: Array<{ role: string; tag: string; name: string; ariaExpanded?: string | null }> },
+        beforeAudit?: { densityViolations?: Array<{ kind: string }> } | null,
+      ) => {
+        nonDecreasingOk: boolean;
+        removed: string[];
+        paginatedCovered: string[];
+        promotedToTab: string[];
+      };
+    };
+
+    const mkItems = (count: number, includeCopy = true, includeCreate = true, includeMore = false) => {
+      const items: Array<{ role: string; tag: string; name: string }> = [];
+      if (includeCreate) items.push({ role: 'button', tag: 'button', name: '+ 添加渠道' });
+      for (let i = 1; i <= count; i++) {
+        if (includeCopy) items.push({ role: 'button', tag: 'button', name: `复制 渠道 ${i} Base URL` });
+        items.push({ role: 'button', tag: 'button', name: '编辑' });
+      }
+      if (includeMore) items.push({ role: 'button', tag: 'button', name: '显示更多（剩余 14 条）' });
+      return { items };
+    };
+
+    const beforeInv = mkItems(24, true, true, false);
+    const unpaginatedAudit = { densityViolations: [{ kind: 'unpaginated_long_list' }] };
+
+    // 1. Valid H9 pagination (24 -> 10 + 显示更多) preserves row action pattern -> passes
+    const paginatedAfter = mkItems(10, true, true, true);
+    const okRes = captureMod.diffInteractionInventory(beforeInv, paginatedAfter, unpaginatedAudit);
+    expect(okRes.nonDecreasingOk).toBe(true);
+    expect(okRes.removed).toHaveLength(0);
+    expect(okRes.paginatedCovered).toHaveLength(14);
+
+    // 2. Deleting the row Copy button completely MUST still fail
+    const deletedRowAction = mkItems(10, false, true, true);
+    const failRowRes = captureMod.diffInteractionInventory(beforeInv, deletedRowAction, unpaginatedAudit);
+    expect(failRowRes.nonDecreasingOk).toBe(false);
+    expect(failRowRes.removed).toHaveLength(24);
+
+    // 3. Deleting a unique page button ("+ 添加渠道") MUST still fail even when paginated
+    const deletedUnique = mkItems(10, true, false, true);
+    const failUniqueRes = captureMod.diffInteractionInventory(beforeInv, deletedUnique, unpaginatedAudit);
+    expect(failUniqueRes.nonDecreasingOk).toBe(false);
+    expect(failUniqueRes.removed).toEqual(['button::+ 添加渠道']);
+
+    // 4. Without a pagination reveal button (or on a short <= 20 list without unpaginated_long_list), dropping items MUST still fail
+    const shortBefore = mkItems(12, true, true, false);
+    const shortAfter = mkItems(6, true, true, true);
+    const failShort = captureMod.diffInteractionInventory(shortBefore, shortAfter, { densityViolations: [] });
+    expect(failShort.nonDecreasingOk).toBe(false);
+    expect(failShort.removed).toHaveLength(6);
+
+    const noRevealAfter = mkItems(10, true, true, false);
+    const failNoReveal = captureMod.diffInteractionInventory(beforeInv, noRevealAfter, unpaginatedAudit);
+    expect(failNoReveal.nonDecreasingOk).toBe(false);
+    expect(failNoReveal.removed).toHaveLength(14);
+
+    // 5. Promoting a collapsible disclosure button (ariaExpanded != null) into a new role="tab" sharing >= 8 chars passes,
+    //    while deleting an ordinary button or dropping a disclosure without a matching tab MUST still fail.
+    const beforeWithDisclosure = {
+      items: [
+        { role: 'button', tag: 'button', name: '高级：项目 Worktree 配置与 Setup 哈希门禁', ariaExpanded: 'false' },
+        { role: 'button', tag: 'button', name: '停止连接', ariaExpanded: null },
+      ],
+    };
+    const promotedAfter = {
+      items: [
+        { role: 'tab', tag: 'button', name: 'Worktree 门禁 · 高级：项目 Worktree 配置与 Setup 哈希门禁', ariaExpanded: 'false' },
+        { role: 'button', tag: 'button', name: '停止连接', ariaExpanded: null },
+      ],
+    };
+    const promotedRes = captureMod.diffInteractionInventory(beforeWithDisclosure, promotedAfter);
+    expect(promotedRes.nonDecreasingOk).toBe(true);
+    expect(promotedRes.promotedToTab).toHaveLength(1);
+
+    const droppedActionAfter = {
+      items: [
+        { role: 'tab', tag: 'button', name: 'Worktree 门禁 · 高级：项目 Worktree 配置与 Setup 哈希门禁', ariaExpanded: 'false' },
+      ],
+    };
+    const failDropBtn = captureMod.diffInteractionInventory(beforeWithDisclosure, droppedActionAfter);
+    expect(failDropBtn.nonDecreasingOk).toBe(false);
+    expect(failDropBtn.removed).toEqual(['button::停止连接']);
   });
 });

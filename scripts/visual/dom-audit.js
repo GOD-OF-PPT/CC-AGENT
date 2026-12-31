@@ -148,11 +148,10 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   let primaryCtaCount = 0;
 
   function isFloatingOverlay(el) {
-    if (
-      el.closest(
-        '[role="menu"], [role="listbox"], [role="dialog"], [role="tooltip"], [data-floating-popover], .cc-studio-select-menu',
-      )
-    ) {
+    const ov = el.closest(
+      '[role="menu"], [role="listbox"], [role="dialog"], [role="tooltip"], [data-floating-popover], .cc-studio-select-menu',
+    );
+    if (ov && ov !== root && root.contains(ov)) {
       return true;
     }
     let cur = el;

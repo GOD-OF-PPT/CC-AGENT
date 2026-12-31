@@ -12,6 +12,7 @@ import {
   CloseIcon,
   ContrastIcon,
   MoonIcon,
+  PlusIcon,
   RefreshIcon,
   ServerIcon,
   ShieldIcon,
@@ -52,10 +53,17 @@ import { ModelChannelsPanel } from '../channels/ModelChannelsPanel';
 import { AddToHomeScreenGuide } from '../pwa/AddToHomeScreenGuide';
 import { QuotaPage } from '../quotas/QuotaPage';
 import { SettingsPage } from '../settings/SettingsPage';
+import {
+  SETTINGS_HARNESS_LABELS,
+  summarizeSettingsDiagnostic,
+} from './settingsDiagnostics';
+import './settings-modal.css';
 
 export type SettingsModalTab = 'hosts' | 'models' | 'quotas' | 'security' | 'appearance';
 type PrimarySettingsMenu = 'hosts' | 'models' | 'security' | 'appearance';
 type ModelsSubTab = 'channels' | 'quotas' | 'catalogs';
+type HostsSubTab = 'devices' | 'prefs' | 'worktree';
+type AppearanceSubTab = 'theme' | 'pwa';
 
 export interface SettingsModalProps {
   open: boolean;
@@ -87,6 +95,8 @@ export interface SettingsModalProps {
   onToast?: (msg: string) => void;
   /** Lets global shortcuts delegate close requests through the dirty-state guard. */
   closeRequestRef?: MutableRefObject<(() => void) | null>;
+  /** Optional initial sub-tab when opening tab="security" (e.g. direct deep-link or visual fixture). */
+  initialSecuritySubTab?: 'creds' | 'audit';
 }
 
 const PHASE_LABEL: Record<WsPhaseSnapshot['phase'], string> = {
@@ -142,6 +152,7 @@ export function SettingsModal({
   onLogout,
   onToast,
   closeRequestRef,
+  initialSecuritySubTab,
 }: SettingsModalProps) {
   const isMobileTouch = useIsMobileTouch();
   const [wtProjId, setWtProjId] = useState<string>('');
@@ -155,10 +166,17 @@ export function SettingsModal({
   const [projPermMsg, setProjPermMsg] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
   const [wtAdvancedOpen, setWtAdvancedOpen] = useState(false);
   const [pwaGuideOpen, setPwaGuideOpen] = useState(false);
+  const [appearanceSubTab, setAppearanceSubTab] = useState<AppearanceSubTab>('theme');
   const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>(() =>
     tab === 'quotas' ? 'quotas' : 'channels',
   );
+  const [hostsSubTab, setHostsSubTab] = useState<HostsSubTab>('devices');
+  const [hostsPairingOpen, setHostsPairingOpen] = useState(() => hosts.length === 0);
+  const [hostsPairingActive, setHostsPairingActive] = useState(false);
+  const [hostsRefreshing, setHostsRefreshing] = useState(false);
   const [expandedCatalogKeys, setExpandedCatalogKeys] = useState<Record<string, boolean>>({});
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [catalogVisibleCount, setCatalogVisibleCount] = useState(10);
   const [refreshingCatalogKey, setRefreshingCatalogKey] = useState<string | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [pageDirty, setPageDirty] = useState(false);
@@ -169,6 +187,8 @@ export function SettingsModal({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const subtabsRef = useRef<HTMLDivElement | null>(null);
+  const hostsSubtabsRef = useRef<HTMLDivElement | null>(null);
+  const appearanceSubtabsRef = useRef<HTMLDivElement | null>(null);
   const themeGridRef = useRef<HTMLDivElement | null>(null);
   const wtProjIdRef = useRef(wtProjId);
   wtProjIdRef.current = wtProjId;
@@ -307,7 +327,7 @@ export function SettingsModal({
     if (contentRef.current) {
       contentRef.current.scrollTop = 0;
     }
-  }, [open, activePrimaryMenu, modelsSubTab]);
+  }, [open, activePrimaryMenu, modelsSubTab, hostsSubTab, appearanceSubTab]);
 
   // Touch scroll guard (order inner vertical scroll regions before `.v3-settings-content`)
   useEffect(() => {
@@ -321,6 +341,7 @@ export function SettingsModal({
             '.v3-channel-discovered-chips',
             '.v3-channel-probe-error',
             '.cc-code-block',
+            '.cc-set-b2-rail',
             '.v3-settings-nav',
             '.v3-settings-content',
           ],
@@ -540,9 +561,9 @@ export function SettingsModal({
         if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <div ref={cardRef} tabIndex={-1} className="v3-modal-card wide">
+      <div ref={cardRef} tabIndex={-1} className="v3-modal-card wide cc-set-modal">
         <div className="v3-modal-head">
-          <strong style={{ fontSize: 14, color: 'var(--ink)' }}>设置中心</strong>
+          <h2 className="cc-set-head-title">设置中心</h2>
           <button
             type="button"
             className="v3-modal-close-btn"
@@ -584,16 +605,21 @@ export function SettingsModal({
                     <span className="cc-settings-nav-title-row">
                       <span className="cc-settings-nav-title">{item.label}</span>
                       {item.badge && (
-                        <span
-                          className={`cc-settings-nav-badge mono ${
-                            item.badgeTone === 'warn' ? 'is-warn' : ''
-                          }`}
-                        >
-                          {item.badge}
-                        </span>
+                        <>
+                          <span
+                            className={`cc-set-nav-count mono${
+                              item.badgeTone === 'warn' ? ' is-warn' : ''
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                          {item.badgeTone === 'warn' && (
+                            <span className="cc-set-nav-warn-dot" aria-hidden="true" />
+                          )}
+                        </>
                       )}
                     </span>
-                    <span className="cc-settings-nav-sub">{item.sub}</span>
+                    <span className="cc-settings-nav-sub cc-sr-only">{item.sub}</span>
                   </span>
                 </button>
               );
@@ -603,48 +629,110 @@ export function SettingsModal({
           <div ref={contentRef} className="v3-settings-content">
             <ErrorBoundary resetKey={activePrimaryMenu} scopeLabel="设置面板">
               {activePrimaryMenu === 'hosts' && (
-                <>
-                  <div className="cc-settings-pane-head">
-                    <div className="cc-settings-pane-copy">
-                      <h2 className="cc-settings-pane-title">宿主机与连接</h2>
-                      <p className="cc-settings-pane-sub">
-                        配对开发机、配置默认 Clone 目录与免打扰时段
-                      </p>
+                <div className="cc-set-b2-pane">
+                  {/* Plan B: 3-Subtab Symmetric Toolbar + Unique Primary CTA */}
+                  <div className="cc-set-toolbar">
+                    <div
+                      ref={hostsSubtabsRef}
+                      className="cc-settings-subtabs"
+                      role="tablist"
+                      aria-label="宿主机与连接子页面"
+                      onKeyDown={(e) =>
+                        handleRovingNavKeyDown(e, hostsSubtabsRef.current, '.cc-settings-subtab', 'horizontal', true)
+                      }
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-hosts-tab-devices"
+                        aria-selected={hostsSubTab === 'devices'}
+                        aria-controls="cc-hosts-panel-devices"
+                        tabIndex={hostsSubTab === 'devices' ? 0 : -1}
+                        className={`cc-settings-subtab${hostsSubTab === 'devices' ? ' active' : ''}`}
+                        onClick={() => setHostsSubTab('devices')}
+                      >
+                        <span>
+                          设备与连接<span className="cc-sr-only"> · 主机配对与设备令牌</span>
+                        </span>
+                        <span className="cc-set-subtab-num mono">{hosts.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-hosts-tab-prefs"
+                        aria-selected={hostsSubTab === 'prefs'}
+                        aria-controls="cc-hosts-panel-prefs"
+                        tabIndex={hostsSubTab === 'prefs' ? 0 : -1}
+                        className={`cc-settings-subtab${hostsSubTab === 'prefs' ? ' active' : ''}`}
+                        onClick={() => setHostsSubTab('prefs')}
+                      >
+                        <span>权限与免打扰</span>
+                        {pageDirty && !hostsPairingActive && (
+                          <span className="cc-set-subtab-num is-warn mono">未存</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-hosts-tab-worktree"
+                        aria-selected={hostsSubTab === 'worktree'}
+                        aria-expanded={hostsSubTab === 'worktree' && wtAdvancedOpen}
+                        aria-controls="cc-settings-worktree-panel"
+                        tabIndex={hostsSubTab === 'worktree' ? 0 : -1}
+                        className={`cc-settings-subtab cc-settings-disclosure-head${hostsSubTab === 'worktree' ? ' active' : ''}`}
+                        onClick={() => {
+                          setWtAdvancedOpen(true);
+                          setHostsSubTab('worktree');
+                        }}
+                      >
+                        <span>
+                          Worktree 门禁
+                          <span className="cc-sr-only"> · 高级：项目 Worktree 配置与 Setup 哈希门禁</span>
+                        </span>
+                        {hasPendingWorktreeApproval ? (
+                          <span className="cc-set-subtab-num is-warn mono">待审</span>
+                        ) : (
+                          <span className="cc-set-subtab-num mono">{realProjects.length}</span>
+                        )}
+                      </button>
                     </div>
-                    <div className="cc-ws-live-pill">
-                      <span
-                        className={`cc-dot ${
-                          wsSnapshot.phase === 'connected'
-                            ? 'online'
-                            : wsSnapshot.degraded || wsSnapshot.phase === 'offline'
-                              ? 'red'
-                              : 'amber'
-                        }`}
-                      />
-                      <span className="cc-ws-live-text mono">
-                        WS {PHASE_LABEL[wsSnapshot.phase]}
-                        {wsSnapshot.rttMs != null ? ` · ${wsSnapshot.rttMs}ms` : ''}
-                      </span>
-                      <div className="cc-ws-live-actions">
+
+                    <div className="cc-set-toolbar-actions" hidden={hostsSubTab !== 'devices'}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={hostsRefreshing}
+                        onClick={async () => {
+                          if (hostsRefreshing) return;
+                          setHostsRefreshing(true);
+                          try {
+                            await onRefreshHosts();
+                            onToast?.('宿主机列表已刷新');
+                          } finally {
+                            if (mountedRef.current) setHostsRefreshing(false);
+                          }
+                        }}
+                      >
+                        <RefreshIcon size={12} className={hostsRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                        {hostsRefreshing ? '刷新中…' : '刷新'}
+                      </Button>
+                      {hosts.length > 0 && (
                         <Button
                           type="button"
                           size="sm"
-                          disabled={wsSnapshot.phase === 'probing'}
-                          title="发送实时心跳探测当前 WebSocket 通道是否健康"
-                          onClick={onProbeWs}
+                          className="cc-set-b2-pair-toggle"
+                          variant={hostsPairingOpen ? 'default' : 'primary'}
+                          onClick={() => setHostsPairingOpen((v) => !v)}
                         >
-                          {wsSnapshot.phase === 'probing' ? '探活中…' : '探活'}
+                          <PlusIcon size={12} />{' '}
+                          {hostsPairingOpen
+                            ? '收起配对'
+                            : hostsPairingActive
+                              ? '配对新主机（有活跃码）'
+                              : '配对新主机'}
                         </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="default"
-                          title="立即断开并重建云端 WebSocket 实时通道"
-                          onClick={onForceReconnectWs}
-                        >
-                          重连
-                        </Button>
-                      </div>
+                      )}
                     </div>
                   </div>
 
@@ -652,296 +740,291 @@ export function SettingsModal({
                     user={user}
                     hosts={hosts}
                     section="hosts"
+                    embedded
+                    hostsSubTab={hostsSubTab}
+                    pairingOpenExternal={hostsPairingOpen}
+                    onPairingOpenChange={setHostsPairingOpen}
+                    onPairingActiveChange={setHostsPairingActive}
+                    wsBar={
+                      <div className="cc-set-b2-ws-bar">
+                        <div className="cc-set-b2-ws-lead">
+                          <span
+                            className={`cc-set-sig ${
+                              wsSnapshot.phase === 'connected'
+                                ? 'is-ok'
+                                : wsSnapshot.degraded || wsSnapshot.phase === 'offline'
+                                  ? 'is-alert'
+                                  : 'is-warn'
+                            }`}
+                            aria-hidden="true"
+                          >
+                            {wsSnapshot.phase === 'connected'
+                              ? '●'
+                              : wsSnapshot.degraded || wsSnapshot.phase === 'offline'
+                                ? '!'
+                                : '▲'}
+                          </span>
+                          <span className="mono">
+                            WS {PHASE_LABEL[wsSnapshot.phase]}
+                            {wsSnapshot.rttMs != null ? ` · ${wsSnapshot.rttMs}ms` : ''}
+                          </span>
+                        </div>
+                        <div className="cc-set-b2-ws-actions">
+                          <button
+                            type="button"
+                            className="cc-set-act-btn"
+                            disabled={wsSnapshot.phase === 'probing'}
+                            title="发送实时心跳探测当前 WebSocket 通道是否健康"
+                            onClick={onProbeWs}
+                          >
+                            {wsSnapshot.phase === 'probing' ? '探活中…' : '探活'}
+                          </button>
+                          <button
+                            type="button"
+                            className="cc-set-act-btn"
+                            title="立即断开并重建云端 WebSocket 实时通道"
+                            onClick={onForceReconnectWs}
+                          >
+                            重连
+                          </button>
+                        </div>
+                      </div>
+                    }
                     onRefreshHosts={onRefreshHosts}
                     onUserUpdated={onUserUpdated}
                     onDirtyChange={setPageDirty}
                     onToast={onToast}
                   />
 
-                  <div className="cc-settings-disclosure">
-                    <button
-                      type="button"
-                      className="cc-settings-disclosure-head"
-                      aria-expanded={wtAdvancedOpen}
-                      aria-controls="cc-settings-worktree-panel"
-                      onClick={() => setWtAdvancedOpen((v) => !v)}
+                  {wtAdvancedOpen && (
+                    <section
+                      id="cc-settings-worktree-panel"
+                      role="tabpanel"
+                      aria-labelledby="cc-hosts-tab-worktree"
+                      hidden={hostsSubTab !== 'worktree'}
+                      className="cc-set-dir-surface cc-set-b2-wt-panel"
                     >
-                      <ChevronRightIcon
-                        size={13}
-                        className={`v3-chev-svg ${wtAdvancedOpen ? 'open' : ''}`}
-                      />
-                      <span className="cc-settings-disclosure-copy">
-                        <strong>高级：项目 Worktree 配置与 Setup 哈希门禁</strong>
-                        <span>
-                          支持按项目覆盖默认本地权限，自动检测 cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude（脚本变更 1 字节需重新审批）
+                      <div className="cc-set-b2-wt-head">
+                        <h3 className="cc-set-section-title" style={{ fontSize: 15 }}>
+                          项目 Worktree 配置与 Setup 哈希门禁
+                        </h3>
+                        <span className="cc-set-section-sub">
+                          按项目覆盖默认本地权限，自动检测 cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude（脚本变更 1 字节需重新审批）
                         </span>
-                      </span>
-                      {hasPendingWorktreeApproval ? (
-                        <span className="cc-settings-nav-badge is-warn">待审批</span>
-                      ) : (() => {
-                        const curWtProj = realProjects.find((p) => p.id === wtProjId);
-                        return curWtProj?.defaultPermissionLevel ? (
-                          <span className="v3-origin-tag mono">
-                            项目默认：{getLocalPermissionLabel(curWtProj.defaultPermissionLevel)}
-                          </span>
-                        ) : (
-                          <span className="v3-origin-tag mono">{realProjects.length} 项目</span>
-                        );
-                      })()}
-                    </button>
+                      </div>
 
-                    {wtAdvancedOpen && (
-                      <div id="cc-settings-worktree-panel" className="v3-settings-group" style={{ marginTop: 8 }}>
-                        <div className="v3-settings-row">
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
-                              选择要检查配置的项目
-                            </div>
-                            <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
+                      <div className="cc-set-b2-wt-body">
+                        <div className="cc-set-b2-prefs-grid">
+                          <div className="cc-set-b2-field">
+                            <span className="cc-set-b2-label">选择要检查配置的项目</span>
+                            <StudioSelect
+                              disabled={realProjects.length === 0}
+                              value={wtProjId}
+                              onChange={(val) => {
+                                if (val === wtProjId) return;
+                                wtInspectSeqRef.current += 1;
+                                wtApproveSeqRef.current += 1;
+                                wtApproveInFlightRef.current = null;
+                                setWtProjId(val);
+                                setWtConfig(null);
+                                setWtError(null);
+                                setWtMsg(null);
+                                setProjPermMsg(null);
+                                setWtBusy(false);
+                                setWtApprovingProjId(null);
+                              }}
+                              ariaLabel="选择要检查配置的项目"
+                              placeholder="暂无已登记项目"
+                              options={realProjects.map((p) => ({ value: p.id, label: p.name }))}
+                            />
+                            <span className="cc-set-section-sub">
                               自动挂载共享忽略目录，私有复制文件受 2 GiB / 50k 上限保护。
-                            </div>
+                            </span>
                           </div>
-                          <StudioSelect
-                            variant="inline"
-                            style={{ maxWidth: 190 }}
-                            disabled={realProjects.length === 0}
-                            value={wtProjId}
-                            onChange={(val) => {
-                              if (val === wtProjId) return;
-                              wtInspectSeqRef.current += 1;
-                              wtApproveSeqRef.current += 1;
-                              wtApproveInFlightRef.current = null;
-                              setWtProjId(val);
-                              setWtConfig(null);
-                              setWtError(null);
-                              setWtMsg(null);
-                              setProjPermMsg(null);
-                              setWtBusy(false);
-                              setWtApprovingProjId(null);
-                            }}
-                            ariaLabel="选择要检查配置的项目"
-                            placeholder="暂无已登记项目"
-                            options={realProjects.map((p) => ({ value: p.id, label: p.name }))}
-                          />
-                        </div>
-                        {wtProjId && (() => {
-                          const selectedWtProj = realProjects.find((p) => p.id === wtProjId) ?? null;
-                          const globalPermLabel = getLocalPermissionLabel(
-                            user.preferences?.defaultPermissionLevel,
-                          );
-                          return (
-                            <div className="v3-settings-row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                              <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-                                <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
-                                  项目默认本地权限
-                                </div>
-                                <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
+
+                          {wtProjId && (() => {
+                            const selectedWtProj = realProjects.find((p) => p.id === wtProjId) ?? null;
+                            const globalPermLabel = getLocalPermissionLabel(
+                              user.preferences?.defaultPermissionLevel,
+                            );
+                            return (
+                              <div className="cc-set-b2-field">
+                                <span className="cc-set-b2-label">项目默认本地权限</span>
+                                <StudioSelect
+                                  disabled={!selectedWtProj || projPermSavingId === wtProjId}
+                                  value={selectedWtProj?.defaultPermissionLevel ?? ''}
+                                  ariaLabel="设置项目默认本地权限"
+                                  options={[
+                                    {
+                                      value: '',
+                                      label: `跟随全局设置（${globalPermLabel}）`,
+                                    },
+                                    ...LOCAL_PERMISSION_MENU_ORDER.map((lvl) => ({
+                                      value: lvl,
+                                      label: LOCAL_PERMISSION_META[lvl].label,
+                                    })),
+                                  ]}
+                                  onChange={async (val) => {
+                                    if (!selectedWtProj || projPermSavingId === wtProjId) return;
+                                    const nextPerm = val ? (val as PermissionLevel) : null;
+                                    if ((selectedWtProj.defaultPermissionLevel ?? null) === nextPerm) return;
+                                    const reqProjId = selectedWtProj.id;
+                                    setProjPermSavingId(reqProjId);
+                                    setProjPermMsg(null);
+                                    try {
+                                      await projectsApi.update(reqProjId, {
+                                        defaultPermissionLevel: nextPerm,
+                                      });
+                                      const nextProject: ProjectItem = {
+                                        ...selectedWtProj,
+                                        defaultPermissionLevel: nextPerm,
+                                      };
+                                      onProjectUpdated?.(nextProject);
+                                      if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
+                                      const msgText = nextPerm
+                                        ? `已将项目「${nextProject.name}」默认本地权限设为「${getLocalPermissionLabel(nextPerm)}」`
+                                        : `项目「${nextProject.name}」已恢复跟随全局默认本地权限（${globalPermLabel}）`;
+                                      setProjPermMsg({ tone: 'green', text: msgText });
+                                      onToast?.(msgText);
+                                    } catch (err) {
+                                      if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
+                                      setProjPermMsg({
+                                        tone: 'error',
+                                        text: formatUiError(err, '更新项目默认本地权限失败'),
+                                      });
+                                    } finally {
+                                      if (mountedRef.current) {
+                                        setProjPermSavingId((cur) => (cur === reqProjId ? null : cur));
+                                      }
+                                    }
+                                  }}
+                                />
+                                <span className="cc-set-section-sub">
                                   覆盖该项目新建会话的默认本地权限；未单独设置时跟随全局设置（当前全局：{globalPermLabel}）。
-                                </div>
+                                </span>
                                 {projPermMsg && (
                                   <div
                                     role={projPermMsg.tone === 'error' ? 'alert' : 'status'}
                                     style={{
                                       fontSize: 11.5,
-                                      marginTop: 4,
-                                      color: projPermMsg.tone === 'error' ? 'var(--red)' : 'var(--green)',
+                                      color: projPermMsg.tone === 'error' ? 'var(--signal-alert)' : 'var(--signal-live)',
                                     }}
                                   >
                                     {projPermMsg.text}
                                   </div>
                                 )}
                               </div>
-                              <StudioSelect
-                                variant="inline"
-                                style={{ maxWidth: 220 }}
-                                disabled={!selectedWtProj || projPermSavingId === wtProjId}
-                                value={selectedWtProj?.defaultPermissionLevel ?? ''}
-                                ariaLabel="设置项目默认本地权限"
-                                options={[
-                                  {
-                                    value: '',
-                                    label: `跟随全局设置（${globalPermLabel}）`,
-                                  },
-                                  ...LOCAL_PERMISSION_MENU_ORDER.map((lvl) => ({
-                                    value: lvl,
-                                    label: LOCAL_PERMISSION_META[lvl].label,
-                                  })),
-                                ]}
-                                onChange={async (val) => {
-                                  if (!selectedWtProj || projPermSavingId === wtProjId) return;
-                                  const nextPerm = val ? (val as PermissionLevel) : null;
-                                  if ((selectedWtProj.defaultPermissionLevel ?? null) === nextPerm) return;
-                                  const reqProjId = selectedWtProj.id;
-                                  setProjPermSavingId(reqProjId);
-                                  setProjPermMsg(null);
-                                  try {
-                                    await projectsApi.update(reqProjId, {
-                                      defaultPermissionLevel: nextPerm,
-                                    });
-                                    const nextProject: ProjectItem = {
-                                      ...selectedWtProj,
-                                      defaultPermissionLevel: nextPerm,
-                                    };
-                                    onProjectUpdated?.(nextProject);
-                                    if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
-                                    const msgText = nextPerm
-                                      ? `已将项目「${nextProject.name}」默认本地权限设为「${getLocalPermissionLabel(nextPerm)}」`
-                                      : `项目「${nextProject.name}」已恢复跟随全局默认本地权限（${globalPermLabel}）`;
-                                    setProjPermMsg({ tone: 'green', text: msgText });
-                                    onToast?.(msgText);
-                                  } catch (err) {
-                                    if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
-                                    setProjPermMsg({
-                                      tone: 'error',
-                                      text: formatUiError(err, '更新项目默认本地权限失败'),
-                                    });
-                                  } finally {
-                                    if (mountedRef.current) {
-                                      setProjPermSavingId((cur) => (cur === reqProjId ? null : cur));
-                                    }
-                                  }
-                                }}
-                              />
-                            </div>
-                          );
-                        })()}
+                            );
+                          })()}
+                        </div>
+
                         {wtProjId && (
-                          <div className="v3-settings-row" style={{ alignItems: 'flex-start' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                             {wtBusy ? (
-                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                              <span className="cc-set-section-sub">
                                 正在从宿主机探测 Worktree 配置…
                               </span>
                             ) : wtConfig ? (
-                              <div
-                                style={{
-                                  display: 'grid',
-                                  gridTemplateColumns: 'minmax(0, 1fr)',
-                                  gap: 5,
-                                  fontSize: 12,
-                                  width: '100%',
-                                  minWidth: 0,
-                                  overflowWrap: 'anywhere',
-                                }}
-                              >
-                                <div>
-                                  <span style={{ color: 'var(--dim)' }}>命中配置源：</span>
+                              <>
+                                <div className="cc-set-b2-wt-kv-row">
+                                  <span className="cc-set-section-sub">命中配置源：</span>
                                   <span className="mono">
                                     {wtConfig.configSource || '（未配置，使用默认干净 Worktree）'}
                                   </span>
+                                  {(wtConfig.sharedDirectories ?? []).length > 0 && (
+                                    <>
+                                      <span className="cc-set-section-sub">· 共享目录：</span>
+                                      <span className="mono">
+                                        {(wtConfig.sharedDirectories ?? []).join(', ')}
+                                      </span>
+                                    </>
+                                  )}
+                                  {(wtConfig.includePatterns ?? []).length > 0 && (
+                                    <>
+                                      <span className="cc-set-section-sub">· 私有复制 (.worktreeinclude)：</span>
+                                      <span className="mono">
+                                        {(wtConfig.includePatterns ?? []).join(', ')}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
-                                {(wtConfig.sharedDirectories ?? []).length > 0 && (
-                                  <div>
-                                    <span style={{ color: 'var(--dim)' }}>共享目录：</span>
-                                    <span className="mono">
-                                      {(wtConfig.sharedDirectories ?? []).join(', ')}
-                                    </span>
-                                  </div>
-                                )}
-                                {(wtConfig.includePatterns ?? []).length > 0 && (
-                                  <div>
-                                    <span style={{ color: 'var(--dim)' }}>
-                                      私有复制 (.worktreeinclude)：
-                                    </span>
-                                    <span className="mono">
-                                      {(wtConfig.includePatterns ?? []).join(', ')}
-                                    </span>
-                                  </div>
-                                )}
                                 {(wtConfig.setupCommands ?? []).length > 0 && (
-                                  <div
-                                    style={{
-                                      display: 'grid',
-                                      gridTemplateColumns: 'minmax(0, 1fr)',
-                                      gap: 4,
-                                      minWidth: 0,
-                                    }}
-                                  >
-                                    <div>
-                                      <span style={{ color: 'var(--dim)' }}>Setup 脚本：</span>
-                                      <code className="mono">
+                                  <div className="cc-set-b2-wt-approval-bar">
+                                    <div style={{ minWidth: 0, flex: '1 1 220px', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                      <code className="mono" style={{ fontSize: 12, color: 'var(--text-1)', overflowWrap: 'anywhere' }}>
                                         {(wtConfig.setupCommands ?? []).join(' && ')}
                                       </code>
-                                    </div>
-                                    <div
-                                      style={{
-                                        display: 'flex',
-                                        flexWrap: 'wrap',
-                                        alignItems: 'center',
-                                        justifyContent: 'space-between',
-                                        gap: 8,
-                                      }}
-                                    >
                                       <span
-                                        className={`mono cc-wt-setup-status ${
-                                          wtConfig.setupApproved ? 'is-approved' : 'is-pending'
+                                        className={`mono cc-wt-setup-status cc-set-status-word ${
+                                          wtConfig.setupApproved ? 'is-approved is-ok' : 'is-pending is-warn'
                                         }`}
                                       >
                                         SHA-256 {(wtConfig.setupHash || '').slice(0, 14)}… ·{' '}
                                         {wtConfig.setupApproved ? '已批准' : '待人工批准'}
                                       </span>
-                                      {!wtConfig.setupApproved && wtConfig.setupHash && (
-                                        <Button
-                                          type="button"
-                                          size="sm"
-                                          variant="primary"
-                                          disabled={wtApprovingProjId === wtProjId}
-                                          onClick={async () => {
-                                            const reqProjId = wtProjId;
-                                            const reqHash = wtConfig.setupHash!;
-                                            if (wtApproveInFlightRef.current === reqProjId) return;
-                                            const approveSeq = ++wtApproveSeqRef.current;
-                                            wtApproveInFlightRef.current = reqProjId;
-                                            setWtApprovingProjId(reqProjId);
-                                            setWtMsg(null);
-                                            try {
-                                              const updated = await projectsApi.approveWorktreeSetup(
-                                                reqProjId,
-                                                reqHash,
-                                              );
-                                              if (
-                                                !mountedRef.current ||
-                                                wtProjIdRef.current !== reqProjId ||
-                                                wtApproveSeqRef.current !== approveSeq
-                                              ) {
-                                                return;
-                                              }
-                                              wtInspectSeqRef.current += 1;
-                                              setWtBusy(false);
-                                              setWtError(null);
-                                              setWtConfig(updated);
-                                              const okText =
-                                                '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行';
-                                              setWtMsg({ tone: 'green', text: okText });
-                                              onToast?.('已批准该 Worktree Setup 脚本哈希');
-                                            } catch (err) {
-                                              if (
-                                                !mountedRef.current ||
-                                                wtProjIdRef.current !== reqProjId ||
-                                                wtApproveSeqRef.current !== approveSeq
-                                              ) {
-                                                return;
-                                              }
-                                              setWtMsg({
-                                                tone: 'error',
-                                                text: formatUiError(err, '审批失败'),
-                                              });
-                                            } finally {
-                                              if (
-                                                wtApproveSeqRef.current === approveSeq &&
-                                                wtApproveInFlightRef.current === reqProjId
-                                              ) {
-                                                wtApproveInFlightRef.current = null;
-                                              }
-                                              if (mountedRef.current && wtApproveSeqRef.current === approveSeq) {
-                                                setWtApprovingProjId((cur) => (cur === reqProjId ? null : cur));
-                                              }
-                                            }
-                                          }}
-                                        >
-                                          {wtApprovingProjId === wtProjId ? '审批中…' : '批准此脚本哈希'}
-                                        </Button>
-                                      )}
                                     </div>
+                                    {!wtConfig.setupApproved && wtConfig.setupHash && (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="primary"
+                                        disabled={wtApprovingProjId === wtProjId}
+                                        onClick={async () => {
+                                          const reqProjId = wtProjId;
+                                          const reqHash = wtConfig.setupHash!;
+                                          if (wtApproveInFlightRef.current === reqProjId) return;
+                                          const approveSeq = ++wtApproveSeqRef.current;
+                                          wtApproveInFlightRef.current = reqProjId;
+                                          setWtApprovingProjId(reqProjId);
+                                          setWtMsg(null);
+                                          try {
+                                            const updated = await projectsApi.approveWorktreeSetup(
+                                              reqProjId,
+                                              reqHash,
+                                            );
+                                            if (
+                                              !mountedRef.current ||
+                                              wtProjIdRef.current !== reqProjId ||
+                                              wtApproveSeqRef.current !== approveSeq
+                                            ) {
+                                              return;
+                                            }
+                                            wtInspectSeqRef.current += 1;
+                                            setWtBusy(false);
+                                            setWtError(null);
+                                            setWtConfig(updated);
+                                            const okText =
+                                              '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行';
+                                            setWtMsg({ tone: 'green', text: okText });
+                                            onToast?.('已批准该 Worktree Setup 脚本哈希');
+                                          } catch (err) {
+                                            if (
+                                              !mountedRef.current ||
+                                              wtProjIdRef.current !== reqProjId ||
+                                              wtApproveSeqRef.current !== approveSeq
+                                            ) {
+                                              return;
+                                            }
+                                            setWtMsg({
+                                              tone: 'error',
+                                              text: formatUiError(err, '审批失败'),
+                                            });
+                                          } finally {
+                                            if (
+                                              wtApproveSeqRef.current === approveSeq &&
+                                              wtApproveInFlightRef.current === reqProjId
+                                            ) {
+                                              wtApproveInFlightRef.current = null;
+                                            }
+                                            if (mountedRef.current && wtApproveSeqRef.current === approveSeq) {
+                                              setWtApprovingProjId((cur) => (cur === reqProjId ? null : cur));
+                                            }
+                                          }
+                                        }}
+                                      >
+                                        {wtApprovingProjId === wtProjId ? '审批中…' : '批准此脚本哈希'}
+                                      </Button>
+                                    )}
                                   </div>
                                 )}
                                 {wtMsg && (
@@ -949,16 +1032,16 @@ export function SettingsModal({
                                     role={wtMsg.tone === 'error' ? 'alert' : 'status'}
                                     style={{
                                       fontSize: 11.5,
-                                      color: wtMsg.tone === 'error' ? 'var(--red)' : 'var(--green)',
+                                      color: wtMsg.tone === 'error' ? 'var(--signal-alert)' : 'var(--signal-live)',
                                     }}
                                   >
                                     {wtMsg.text}
                                   </div>
                                 )}
-                              </div>
+                              </>
                             ) : wtError ? (
                               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%', flexWrap: 'wrap' }}>
-                                <span style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
+                                <span style={{ fontSize: 12, color: 'var(--signal-alert)' }} role="alert">
                                   {wtError}
                                 </span>
                                 <Button
@@ -970,92 +1053,111 @@ export function SettingsModal({
                                 </Button>
                               </div>
                             ) : (
-                              <span style={{ fontSize: 12, color: 'var(--quiet)' }}>暂无配置数据</span>
+                              <span className="cc-set-section-sub">暂无配置数据</span>
                             )}
                           </div>
                         )}
                       </div>
-                    )}
-                  </div>
-                </>
+                    </section>
+                  )}
+                </div>
               )}
 
               {activePrimaryMenu === 'models' && (
-                <div className="v3-settings-models-pane">
-                  <div className="cc-settings-pane-head">
-                    <div className="cc-settings-pane-copy">
-                      <h2 className="cc-settings-pane-title">模型与配额</h2>
-                      <p className="cc-settings-pane-sub">
-                        管理 BYOK 自定义渠道、实时额度监控、跨引擎等价组与宿主机模型目录
-                      </p>
+                <div className="v3-settings-models-pane cc-set-models-pane">
+                  <div className="cc-set-toolbar">
+                    <div
+                      ref={subtabsRef}
+                      className="cc-settings-subtabs"
+                      role="tablist"
+                      aria-label="模型与配额子页面"
+                      onKeyDown={(e) =>
+                        handleRovingNavKeyDown(e, subtabsRef.current, '.cc-settings-subtab', 'horizontal', !hasUnsavedChanges)
+                      }
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-models-tab-channels"
+                        aria-controls="cc-models-panel-channels"
+                        tabIndex={modelsSubTab === 'channels' ? 0 : -1}
+                        aria-selected={modelsSubTab === 'channels'}
+                        className={`cc-settings-subtab ${modelsSubTab === 'channels' ? 'active' : ''}`}
+                        onClick={() =>
+                          requestActionWithDirtyGuard(() => {
+                            setModelsSubTab('channels');
+                            if (tab !== 'models') onTabChange('models');
+                          })
+                        }
+                      >
+                        <span className="cc-settings-subtab-label">自定义渠道</span>
+                        <span className="cc-set-subtab-num mono">{modelChannels.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-models-tab-quotas"
+                        aria-controls="cc-models-panel-quotas"
+                        tabIndex={modelsSubTab === 'quotas' ? 0 : -1}
+                        aria-selected={modelsSubTab === 'quotas'}
+                        className={`cc-settings-subtab ${modelsSubTab === 'quotas' ? 'active' : ''}`}
+                        onClick={() =>
+                          requestActionWithDirtyGuard(() => {
+                            setModelsSubTab('quotas');
+                            if (tab !== 'quotas') onTabChange('quotas');
+                          })
+                        }
+                      >
+                        <span className="cc-settings-subtab-label">实时额度与切换</span>
+                        {quotaWarnCount > 0 && (
+                          <span className="cc-set-subtab-num is-warn mono">{quotaWarnCount}</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        id="cc-models-tab-catalogs"
+                        aria-controls="cc-models-panel-catalogs"
+                        tabIndex={modelsSubTab === 'catalogs' ? 0 : -1}
+                        aria-selected={modelsSubTab === 'catalogs'}
+                        className={`cc-settings-subtab ${modelsSubTab === 'catalogs' ? 'active' : ''}`}
+                        onClick={() =>
+                          requestActionWithDirtyGuard(() => {
+                            setModelsSubTab('catalogs');
+                            if (tab !== 'models') onTabChange('models');
+                          })
+                        }
+                      >
+                        <span className="cc-settings-subtab-label">主机模型目录</span>
+                        <span className="cc-set-subtab-num mono">{modelCatalogs.length}</span>
+                      </button>
                     </div>
-                  </div>
 
-                  <div
-                    ref={subtabsRef}
-                    className="cc-settings-subtabs"
-                    role="tablist"
-                    aria-label="模型与配额子页面"
-                    onKeyDown={(e) =>
-                      handleRovingNavKeyDown(e, subtabsRef.current, '.cc-settings-subtab', 'horizontal', !hasUnsavedChanges)
-                    }
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      id="cc-models-tab-channels"
-                      aria-controls="cc-models-panel-channels"
-                      tabIndex={modelsSubTab === 'channels' ? 0 : -1}
-                      aria-selected={modelsSubTab === 'channels'}
-                      className={`cc-settings-subtab ${modelsSubTab === 'channels' ? 'active' : ''}`}
-                      onClick={() =>
-                        requestActionWithDirtyGuard(() => {
-                          setModelsSubTab('channels');
-                          if (tab !== 'models') onTabChange('models');
-                        })
-                      }
-                    >
-                      <span className="cc-settings-subtab-label">自定义渠道</span>
-                      <span className="cc-settings-subtab-count mono">{modelChannels.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      id="cc-models-tab-quotas"
-                      aria-controls="cc-models-panel-quotas"
-                      tabIndex={modelsSubTab === 'quotas' ? 0 : -1}
-                      aria-selected={modelsSubTab === 'quotas'}
-                      className={`cc-settings-subtab ${modelsSubTab === 'quotas' ? 'active' : ''}`}
-                      onClick={() =>
-                        requestActionWithDirtyGuard(() => {
-                          setModelsSubTab('quotas');
-                          if (tab !== 'quotas') onTabChange('quotas');
-                        })
-                      }
-                    >
-                      <span className="cc-settings-subtab-label">实时额度与切换</span>
-                      {quotaWarnCount > 0 && (
-                        <span className="cc-settings-nav-badge is-warn mono">{quotaWarnCount}</span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      id="cc-models-tab-catalogs"
-                      aria-controls="cc-models-panel-catalogs"
-                      tabIndex={modelsSubTab === 'catalogs' ? 0 : -1}
-                      aria-selected={modelsSubTab === 'catalogs'}
-                      className={`cc-settings-subtab ${modelsSubTab === 'catalogs' ? 'active' : ''}`}
-                      onClick={() =>
-                        requestActionWithDirtyGuard(() => {
-                          setModelsSubTab('catalogs');
-                          if (tab !== 'models') onTabChange('models');
-                        })
-                      }
-                    >
-                      <span className="cc-settings-subtab-label">主机模型目录</span>
-                      <span className="cc-settings-subtab-count mono">{modelCatalogs.length}</span>
-                    </button>
+                    {modelsSubTab === 'catalogs' && (
+                      <div className="cc-set-toolbar-actions">
+                        <DisabledHint
+                          disabled={onlineHostCount === 0}
+                          reason="当前无在线宿主机，重连后可刷新实时模型目录"
+                        >
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            disabled={modelsRefreshing || refreshingCatalogKey !== null || onlineHostCount === 0}
+                            onClick={() => void runRefreshModels('all')}
+                          >
+                            <RefreshIcon size={12} className={modelsRefreshing || refreshingCatalogKey === 'all' ? 'v3-spin-icon' : ''} />{' '}
+                            {modelsRefreshing || refreshingCatalogKey === 'all' ? (
+                              '刷新中…'
+                            ) : (
+                              <span>
+                                刷新<span className="cc-sr-only">全部主机</span>模型
+                              </span>
+                            )}
+                          </Button>
+                        </DisabledHint>
+                      </div>
+                    )}
                   </div>
 
                   {modelsSubTab === 'channels' && (
@@ -1089,100 +1191,131 @@ export function SettingsModal({
                     </div>
                   )}
 
-                  {modelsSubTab === 'catalogs' && (
-                    <div
-                      id="cc-models-panel-catalogs"
-                      role="tabpanel"
-                      aria-labelledby="cc-models-tab-catalogs"
-                      style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 10 }}
-                    >
-                      <div className="cc-embedded-action-bar">
-                        <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                          {onlineHostCount === 0
-                            ? '当前无在线宿主机，重连后可刷新实时模型目录'
-                            : `来自各在线宿主机的实时可用模型目录（共 ${modelCatalogs.length} 条快照）`}
-                        </span>
-                        <DisabledHint
-                          disabled={onlineHostCount === 0}
-                          reason="当前无在线宿主机，重连后可刷新实时模型目录"
-                        >
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={modelsRefreshing || refreshingCatalogKey !== null || onlineHostCount === 0}
-                            onClick={() => void runRefreshModels('all')}
-                          >
-                            <RefreshIcon size={12} className={modelsRefreshing || refreshingCatalogKey === 'all' ? 'v3-spin-icon' : ''} />{' '}
-                            {modelsRefreshing || refreshingCatalogKey === 'all' ? '刷新中…' : '刷新全部主机模型'}
-                          </Button>
-                        </DisabledHint>
-                      </div>
-                      {catalogError && (
-                        <Banner tone="error" onDismiss={() => setCatalogError(null)}>
-                          {catalogError}
-                        </Banner>
-                      )}
-                      <div className="v3-settings-group">
-                        {modelCatalogs.length === 0 ? (
-                          <div className="v3-settings-row" style={{ color: 'var(--quiet)', fontSize: 12.5 }}>
-                            暂未收到实时模型目录，请确保宿主机在线后点击上方「刷新全部主机模型」。
+                  {modelsSubTab === 'catalogs' && (() => {
+                    const q = catalogQuery.trim().toLowerCase();
+                    const filteredCats = q
+                      ? modelCatalogs.filter((cat) => {
+                          const hName = hosts.find((h) => h.id === cat.hostId)?.name ?? cat.hostId;
+                          return (
+                            hName.toLowerCase().includes(q) ||
+                            cat.harness.toLowerCase().includes(q) ||
+                            cat.models.some((m) => m.id.toLowerCase().includes(q))
+                          );
+                        })
+                      : modelCatalogs;
+                    const visibleCats = filteredCats.slice(0, catalogVisibleCount);
+                    const remainingCats = filteredCats.length - visibleCats.length;
+
+                    return (
+                      <div
+                        id="cc-models-panel-catalogs"
+                        role="tabpanel"
+                        aria-labelledby="cc-models-tab-catalogs"
+                        className="cc-set-section-stack"
+                      >
+                        {modelCatalogs.length >= 4 && (
+                          <div className="cc-set-filter-bar">
+                            <input
+                              className="cc-set-search-input"
+                              aria-label="筛选主机模型目录"
+                              placeholder={`搜索 ${modelCatalogs.length} 组目录（主机名、引擎或模型 ID）…`}
+                              value={catalogQuery}
+                              onChange={(e) => {
+                                setCatalogQuery(e.target.value);
+                                setCatalogVisibleCount(10);
+                              }}
+                            />
+                            {catalogQuery.trim() ? (
+                              <button
+                                type="button"
+                                className="cc-set-act-btn"
+                                onClick={() => {
+                                  setCatalogQuery('');
+                                  setCatalogVisibleCount(10);
+                                }}
+                              >
+                                重置筛选
+                              </button>
+                            ) : (
+                              <span className="cc-set-count-meta mono" aria-live="polite">
+                                {filteredCats.length} 组
+                              </span>
+                            )}
                           </div>
-                        ) : (
-                          modelCatalogs.map((cat) => {
-                            const key = `${cat.hostId}:${cat.harness}`;
-                            const hostObj = hosts.find((h) => h.id === cat.hostId);
-                            const hostName = hostObj?.name ?? cat.hostId;
-                            const isExpanded = Boolean(expandedCatalogKeys[key]);
-                            const visibleModels = isExpanded ? cat.models : cat.models.slice(0, 14);
-                            const remainingCount = cat.models.length - visibleModels.length;
-                            const updatedTime = formatCatalogUpdatedAt(cat.updatedAt);
-                            const rowRefreshing = refreshingCatalogKey === key || refreshingCatalogKey === 'all';
-                            const hostOffline = Boolean(hostObj && !hostObj.online);
-                            return (
-                              <div key={key} className="v3-settings-row cc-catalog-row">
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div className="cc-catalog-row-head">
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                                      <strong style={{ color: 'var(--ink)', fontSize: 13 }}>
-                                        {cat.harness.toUpperCase()} · <span className="mono">{hostName}</span>
-                                      </strong>
-                                      <span className="v3-origin-tag">
-                                        {cat.source || (cat.models.length > 0 ? 'live' : 'empty')}
-                                      </span>
-                                      {updatedTime && (
-                                        <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                                          {updatedTime} 更新
-                                        </span>
-                                      )}
-                                    </div>
-                                    <DisabledHint
-                                      disabled={hostOffline}
-                                      reason={`宿主机「${hostName}」当前离线，上线后可刷新 ${cat.harness} 模型目录`}
-                                    >
-                                      <button
-                                        type="button"
-                                        className="cc-mini-btn"
-                                        disabled={rowRefreshing || refreshingCatalogKey !== null || modelsRefreshing || hostOffline}
-                                        title={hostOffline ? undefined : `单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
-                                        onClick={() => void runRefreshModels(key, cat.hostId, cat.harness)}
+                        )}
+
+                        {catalogError && (
+                          <Banner tone="error" onDismiss={() => setCatalogError(null)}>
+                            {catalogError}
+                          </Banner>
+                        )}
+
+                        <div className="cc-set-dir-surface">
+                          {modelCatalogs.length === 0 ? (
+                            <div className="cc-set-dir-row">
+                              <span className="cc-set-dir-meta">
+                                暂未收到实时模型目录，请确保宿主机在线后点击上方「刷新模型」。
+                              </span>
+                            </div>
+                          ) : filteredCats.length === 0 ? (
+                            <div className="cc-set-dir-row">
+                              <span className="cc-set-dir-meta">
+                                未找到匹配「{catalogQuery.trim()}」的主机模型目录。
+                              </span>
+                            </div>
+                          ) : (
+                            visibleCats.map((cat) => {
+                              const key = `${cat.hostId}:${cat.harness}`;
+                              const hostObj = hosts.find((h) => h.id === cat.hostId);
+                              const hostName = hostObj?.name ?? cat.hostId;
+                              const isExpanded = Boolean(expandedCatalogKeys[key]);
+                              const updatedTime = formatCatalogUpdatedAt(cat.updatedAt);
+                              const rowRefreshing = refreshingCatalogKey === key || refreshingCatalogKey === 'all';
+                              const hostOffline = Boolean(hostObj && !hostObj.online);
+                              const hasErr = Boolean(cat.error);
+                              const diag = hasErr ? summarizeSettingsDiagnostic(cat.error) : null;
+                              const previewText =
+                                cat.models.length > 0
+                                  ? `${cat.models.slice(0, 3).map((m) => m.id).join(' · ')}${cat.models.length > 3 ? ` 等 ${cat.models.length} 个模型` : ''}`
+                                  : diag?.headline || '未检测到可用模型';
+                              const legacyExtraCount = cat.models.length > 14 ? cat.models.length - 14 : 0;
+
+                              return (
+                                <div key={key} className="cc-set-dir-row cc-catalog-row">
+                                  <div className="cc-set-dir-row-top">
+                                    <div className="cc-set-dir-lead">
+                                      <span
+                                        className={`cc-set-sig ${hasErr ? 'is-alert' : hostOffline ? 'is-soft' : 'is-ok'}`}
+                                        aria-hidden="true"
                                       >
-                                        <RefreshIcon size={11} className={rowRefreshing ? 'v3-spin-icon' : ''} />{' '}
-                                        {rowRefreshing ? '刷新中…' : '刷新'}
-                                      </button>
-                                    </DisabledHint>
-                                  </div>
-                                  {cat.models.length > 0 ? (
-                                    <div className="cc-catalog-model-pills">
-                                      {visibleModels.map((m) => (
-                                        <span key={m.id} className="cc-catalog-model-pill mono">
-                                          {m.id}
-                                        </span>
-                                      ))}
-                                      {cat.models.length > 14 && (
+                                        {hasErr ? '!' : hostOffline ? '○' : '●'}
+                                      </span>
+                                      <div className="cc-set-dir-body">
+                                        <div className="cc-set-dir-title-line">
+                                          <span className="cc-set-dir-title">
+                                            {SETTINGS_HARNESS_LABELS[cat.harness] ?? cat.harness.toUpperCase()} · <span className="mono">{hostName}</span>
+                                          </span>
+                                          <span className="cc-set-dir-meta-num mono">
+                                            {cat.models.length > 0 ? `${cat.models.length} 模型` : '无模型'}
+                                            {updatedTime ? ` · ${updatedTime}` : ''}
+                                          </span>
+                                        </div>
+                                        <div className="cc-set-catalog-preview mono">
+                                          {previewText}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="cc-set-row-actions">
+                                      {cat.models.length > 3 && (
                                         <button
                                           type="button"
-                                          className="cc-catalog-more-btn"
+                                          className="cc-set-act-btn cc-catalog-more-btn"
                                           aria-expanded={isExpanded}
+                                          aria-label={
+                                            !isExpanded && legacyExtraCount > 0
+                                              ? `+${legacyExtraCount} 展开全部`
+                                              : undefined
+                                          }
                                           onClick={() =>
                                             setExpandedCatalogKeys((prev) => ({
                                               ...prev,
@@ -1190,211 +1323,304 @@ export function SettingsModal({
                                             }))
                                           }
                                         >
-                                          {isExpanded ? '收起' : `+${remainingCount} 展开全部`}
+                                          {isExpanded ? '收起' : `查看全部 (${cat.models.length})`}
                                         </button>
                                       )}
+                                      <DisabledHint
+                                        disabled={hostOffline}
+                                        reason={`宿主机「${hostName}」当前离线，上线后可刷新 ${cat.harness} 模型目录`}
+                                      >
+                                        <button
+                                          type="button"
+                                          className="cc-mini-btn cc-set-act-btn"
+                                          disabled={rowRefreshing || refreshingCatalogKey !== null || modelsRefreshing || hostOffline}
+                                          title={hostOffline ? undefined : `单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
+                                          onClick={() => void runRefreshModels(key, cat.hostId, cat.harness)}
+                                        >
+                                          <RefreshIcon size={11} className={rowRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                                          {rowRefreshing ? '刷新中…' : '刷新'}
+                                        </button>
+                                      </DisabledHint>
                                     </div>
-                                  ) : (
-                                    <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 4 }}>
-                                      {cat.error || '未检测到可用模型'}
+                                  </div>
+
+                                  {isExpanded && cat.models.length > 0 && (
+                                    <div className="cc-set-details-inline">
+                                      <div className="cc-set-details-body">
+                                        <div className="cc-set-catalog-grid">
+                                          {cat.models.map((m) => (
+                                            <div key={m.id} className="cc-set-catalog-item mono">
+                                              {m.id}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
                                     </div>
                                   )}
+
+                                  {diag?.hasRawPayload && diag.raw && (
+                                    <details className="cc-set-details-inline" data-visual-diagnostic="1">
+                                      <summary>查看原始诊断</summary>
+                                      <div className="cc-set-details-body">
+                                        <pre className="cc-set-diag-raw mono">{diag.raw}</pre>
+                                      </div>
+                                    </details>
+                                  )}
                                 </div>
-                              </div>
-                            );
-                          })
+                              );
+                            })
+                          )}
+                        </div>
+
+                        {remainingCats > 0 && (
+                          <div className="cc-set-pager">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setCatalogVisibleCount((c) => c + 10)}
+                            >
+                              显示更多（剩余 {remainingCats} 组）
+                            </Button>
+                          </div>
                         )}
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
               {activePrimaryMenu === 'security' && (
-                <>
-                  <div className="cc-settings-pane-head">
-                    <div className="cc-settings-pane-copy">
-                      <h2 className="cc-settings-pane-title">安全与审计</h2>
-                      <p className="cc-settings-pane-sub">
-                        管理多设备 Passkey 登录凭证与不可篡改安全审计记录
-                      </p>
-                    </div>
-                  </div>
-                  <SettingsPage
-                    user={user}
-                    hosts={hosts}
-                    section="security"
-                    embedded
-                    onRefreshHosts={onRefreshHosts}
-                    onUserUpdated={onUserUpdated}
-                    onLogout={onLogout}
-                    onToast={onToast}
-                  />
-                </>
+                <SettingsPage
+                  user={user}
+                  hosts={hosts}
+                  section="security"
+                  embedded
+                  initialSecuritySubTab={initialSecuritySubTab}
+                  onRefreshHosts={onRefreshHosts}
+                  onUserUpdated={onUserUpdated}
+                  onLogout={onLogout}
+                  onToast={onToast}
+                />
               )}
 
               {activePrimaryMenu === 'appearance' &&
                 (() => {
                   const activePresetDef = getThemePresetDefinition(themePreset);
                   return (
-                    <>
-                      <div className="cc-settings-pane-head">
-                        <div className="cc-settings-pane-copy">
-                          <h2 className="cc-settings-pane-title">外观与偏好</h2>
-                          <p className="cc-settings-pane-sub">
-                            切换视觉主题预设、日夜明暗双境、查看常用快捷键与安装桌面/手机应用
-                          </p>
-                        </div>
-                      </div>
-
-                      <div>
-                        <div className="v3-settings-group-title">视觉主题与明暗模式</div>
-                        <div className="v3-settings-group">
-                          <div
-                            ref={themeGridRef}
-                            className="v6-theme-grid"
-                            role="radiogroup"
-                            aria-label="选择视觉主题风格"
-                            onKeyDown={(e) =>
-                              handleRovingNavKeyDown(e, themeGridRef.current, '.v6-theme-card', 'both')
-                            }
-                          >
-                            {THEME_PRESETS.map((preset) => {
-                              const isActive = preset.id === activePresetDef.id;
-                              return (
-                                <button
-                                  key={preset.id}
-                                  type="button"
-                                  role="radio"
-                                  tabIndex={isActive ? 0 : -1}
-                                  aria-checked={isActive}
-                                  className={`v6-theme-card ${isActive ? 'active' : ''}`}
-                                  onClick={() => onSelectThemePreset?.(preset.id)}
-                                >
-                                  <div className="v6-theme-card-top">
-                                    <div>
-                                      <div className="v6-theme-card-name">{preset.name}</div>
-                                      <div className="v6-theme-card-en">{preset.englishName}</div>
-                                    </div>
-                                    {isActive && (
-                                      <span className="v6-theme-active-badge">
-                                        <CheckIcon size={12} /> 使用中
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="v6-theme-card-desc">{preset.tagline}</div>
-                                  <div className="v6-theme-swatches-pair">
-                                    <span className="v6-theme-swatch-group">
-                                      <span>浅</span>
-                                      <span className="v6-theme-swatch-bar" aria-hidden="true">
-                                        {preset.swatches.light.map((hex) => (
-                                          <span key={hex} style={{ background: hex }} />
-                                        ))}
-                                      </span>
-                                    </span>
-                                    <span className="v6-theme-swatch-group">
-                                      <span>深</span>
-                                      <span className="v6-theme-swatch-bar" aria-hidden="true">
-                                        {preset.swatches.dark.map((hex) => (
-                                          <span key={hex} style={{ background: hex }} />
-                                        ))}
-                                      </span>
-                                    </span>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <div className="v3-settings-row">
-                            <div>
-                              <div style={{ fontWeight: 500, color: 'var(--ink)' }}>日夜明暗模式</div>
-                              <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
-                                当前主题「{activePresetDef.name}」支持双境明暗直接切换。
-                              </div>
-                            </div>
-                            <div className="v3-segmented cc-theme-mode-seg" role="group" aria-label="日夜明暗切换">
-                              <button
-                                type="button"
-                                aria-pressed={theme === 'light'}
-                                className={theme === 'light' ? 'active' : ''}
-                                onClick={() => {
-                                  if (theme !== 'light') onToggleTheme();
-                                }}
-                              >
-                                <SunIcon size={13} />
-                                <span>浅色 · {activePresetDef.lightLabel}</span>
-                              </button>
-                              <button
-                                type="button"
-                                aria-pressed={theme === 'dark'}
-                                className={theme === 'dark' ? 'active' : ''}
-                                onClick={() => {
-                                  if (theme !== 'dark') onToggleTheme();
-                                }}
-                              >
-                                <MoonIcon size={13} />
-                                <span>深色 · {activePresetDef.darkLabel}</span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="v3-kbd-only">
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
-                          <div className="v3-settings-group-title" style={{ margin: 0 }}>高频全局快捷键</div>
-                          {onOpenShortcutsHelp && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              onClick={onOpenShortcutsHelp}
-                            >
-                              查看完整快捷键表 ({formatShortcutForOs('⌘/')})
-                            </Button>
-                          )}
-                        </div>
-                        <div className="cc-settings-kbd-grid">
-                          {SHORTCUT_ITEMS.map((sc) => (
-                            <div key={sc.kbd} className="cc-settings-kbd-card">
-                              <div className="cc-settings-kbd-copy">
-                                <strong>{sc.title}</strong>
-                                <span>{sc.desc}</span>
-                              </div>
-                              <span className="v3-kbd">{formatShortcutForOs(sc.kbd)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="cc-settings-disclosure">
-                        <button
-                          type="button"
-                          className="cc-settings-disclosure-head"
-                          aria-expanded={pwaGuideOpen}
-                          aria-controls="cc-settings-pwa-panel"
-                          onClick={() => setPwaGuideOpen((v) => !v)}
+                    <div className="cc-set-b3-pane">
+                      {/* Hybrid (A+B): Plan B Symmetric 2-Subtab Toolbar + Persistent Day/Night Segmented Toggle */}
+                      <div className="cc-set-toolbar">
+                        <div
+                          ref={appearanceSubtabsRef}
+                          className="cc-settings-subtabs"
+                          role="tablist"
+                          aria-label="外观与偏好子页面"
+                          onKeyDown={(e) =>
+                            handleRovingNavKeyDown(e, appearanceSubtabsRef.current, '.cc-settings-subtab', 'horizontal', true)
+                          }
                         >
-                          <ChevronRightIcon
-                            size={13}
-                            className={`v3-chev-svg ${pwaGuideOpen ? 'open' : ''}`}
-                          />
-                          <span className="cc-settings-disclosure-copy">
-                            <strong>安装为手机 / 桌面应用（PWA 主屏幕）</strong>
+                          <button
+                            type="button"
+                            role="tab"
+                            id="cc-appearance-tab-theme"
+                            aria-selected={appearanceSubTab === 'theme'}
+                            aria-controls="cc-appearance-panel-theme"
+                            tabIndex={appearanceSubTab === 'theme' ? 0 : -1}
+                            className={`cc-settings-subtab${appearanceSubTab === 'theme' ? ' active' : ''}`}
+                            onClick={() => setAppearanceSubTab('theme')}
+                          >
+                            <span>主题与快捷键</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            id="cc-appearance-tab-pwa"
+                            aria-selected={appearanceSubTab === 'pwa'}
+                            aria-expanded={appearanceSubTab === 'pwa' && pwaGuideOpen}
+                            aria-controls="cc-settings-pwa-panel"
+                            tabIndex={appearanceSubTab === 'pwa' ? 0 : -1}
+                            className={`cc-settings-subtab cc-settings-disclosure-head${appearanceSubTab === 'pwa' ? ' active' : ''}`}
+                            onClick={() => {
+                              setPwaGuideOpen(true);
+                              setAppearanceSubTab('pwa');
+                            }}
+                          >
                             <span>
+                              安装为应用 (PWA)
+                              <span className="cc-sr-only"> · 安装为手机 / 桌面应用（PWA 主屏幕）</span>
+                            </span>
+                          </button>
+                        </div>
+
+                        <div
+                          className="v3-segmented cc-theme-mode-seg cc-set-b3-mode-seg"
+                          role="group"
+                          aria-label="日夜明暗切换"
+                        >
+                          <button
+                            type="button"
+                            aria-pressed={theme === 'light'}
+                            className={theme === 'light' ? 'active' : ''}
+                            onClick={() => {
+                              if (theme !== 'light') onToggleTheme();
+                            }}
+                          >
+                            <SunIcon size={13} />
+                            <span>
+                              浅色<span className="cc-set-b3-mode-sub"> · {activePresetDef.lightLabel}</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={theme === 'dark'}
+                            className={theme === 'dark' ? 'active' : ''}
+                            onClick={() => {
+                              if (theme !== 'dark') onToggleTheme();
+                            }}
+                          >
+                            <MoonIcon size={13} />
+                            <span>
+                              深色<span className="cc-set-b3-mode-sub"> · {activePresetDef.darkLabel}</span>
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Sub-tab 1: Plan A 3-Column Miniature UI Canvas Theme Cards + Flattened Shortcuts */}
+                      <div
+                        role="tabpanel"
+                        id="cc-appearance-panel-theme"
+                        aria-labelledby="cc-appearance-tab-theme"
+                        className="cc-set-b3-tabpanel"
+                        hidden={appearanceSubTab !== 'theme'}
+                      >
+                        <div
+                          ref={themeGridRef}
+                          className="v6-theme-grid cc-set-b3-theme-grid"
+                          role="radiogroup"
+                          aria-label="选择视觉主题风格"
+                          onKeyDown={(e) =>
+                            handleRovingNavKeyDown(e, themeGridRef.current, '.v6-theme-card', 'both')
+                          }
+                        >
+                          {THEME_PRESETS.map((preset) => {
+                            const isActive = preset.id === activePresetDef.id;
+                            const sw = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                role="radio"
+                                tabIndex={isActive ? 0 : -1}
+                                aria-checked={isActive}
+                                className={`v6-theme-card cc-set-b3-theme-card ${isActive ? 'active' : ''}`}
+                                onClick={() => onSelectThemePreset?.(preset.id)}
+                              >
+                                <div className="cc-set-b3-mini-canvas" aria-hidden="true">
+                                  <div className="cc-set-b3-mini-rail" style={{ background: sw[0] }}>
+                                    <span className="cc-set-b3-mini-bar" style={{ background: sw[2] }} />
+                                    <span className="cc-set-b3-mini-bar is-short" style={{ background: sw[3] }} />
+                                    <span className="cc-set-b3-mini-bar is-short" style={{ background: sw[3] }} />
+                                  </div>
+                                  <div className="cc-set-b3-mini-main" style={{ background: sw[1] }}>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                      <span
+                                        className="cc-set-b3-mini-bar"
+                                        style={{ background: sw[3], width: '74%' }}
+                                      />
+                                      <span className="cc-set-b3-mini-bar is-short" style={{ background: sw[3] }} />
+                                    </div>
+                                    <span className="cc-set-b3-mini-pill" style={{ background: sw[2] }} />
+                                  </div>
+                                </div>
+
+                                <div className="cc-set-b3-card-head">
+                                  <span className="cc-set-b3-card-name">
+                                    {preset.name}
+                                    <span className="cc-sr-only">{preset.englishName}</span>
+                                  </span>
+                                  {isActive && (
+                                    <span className="v6-theme-active-badge">
+                                      <CheckIcon size={12} /> 使用中
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="cc-set-b3-card-desc">{preset.tagline}</div>
+
+                                <div className="cc-set-b3-swatch-row" aria-hidden="true">
+                                  <span>
+                                    {preset.lightLabel} / {preset.darkLabel}
+                                  </span>
+                                  <span className="cc-set-b3-dots">
+                                    <span className="cc-set-b3-dot" style={{ background: preset.swatches.light[1] }} />
+                                    <span className="cc-set-b3-dot" style={{ background: preset.swatches.light[2] }} />
+                                    <span className="cc-set-b3-dot" style={{ background: preset.swatches.dark[1] }} />
+                                    <span className="cc-set-b3-dot" style={{ background: preset.swatches.dark[2] }} />
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="v3-kbd-only cc-set-section-stack" style={{ gap: 8 }}>
+                          <div className="cc-set-section-head">
+                            <h3 className="cc-set-section-title" style={{ fontSize: 14 }}>
+                              高频全局快捷键
+                            </h3>
+                            {onOpenShortcutsHelp && (
+                              <button
+                                type="button"
+                                className="cc-set-act-btn"
+                                onClick={onOpenShortcutsHelp}
+                              >
+                                查看完整快捷键表 ({formatShortcutForOs('⌘/')})
+                              </button>
+                            )}
+                          </div>
+                          <div className="cc-set-b3-kbd-surface">
+                            {SHORTCUT_ITEMS.map((sc) => (
+                              <div key={sc.kbd} className="cc-set-b3-kbd-cell">
+                                <div className="cc-set-b3-kbd-copy">
+                                  <span className="cc-set-b3-kbd-title">{sc.title}</span>
+                                  <span className="cc-set-b3-kbd-desc">{sc.desc}</span>
+                                </div>
+                                <span className="cc-set-b3-kbd-chip mono">
+                                  {formatShortcutForOs(sc.kbd)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Sub-tab 2: Direct Flattened PWA Install Guide (Preserves lazy-mount aria-controls contract) */}
+                      {pwaGuideOpen && (
+                        <section
+                          id="cc-settings-pwa-panel"
+                          role="tabpanel"
+                          aria-labelledby="cc-appearance-tab-pwa"
+                          hidden={appearanceSubTab !== 'pwa'}
+                          className="cc-set-b3-pwa-panel"
+                        >
+                          <div className="cc-set-b3-pwa-head">
+                            <h3 className="cc-set-section-title" style={{ fontSize: 15 }}>
+                              安装为手机 / 桌面独立应用 (PWA)
+                            </h3>
+                            <span className="cc-set-section-sub">
                               {isMobileTouch
                                 ? '添加到主屏幕后可全屏无地址栏使用，支持手势与原生通知'
-                                : '在手机浏览器或桌面 Chrome 安装 PWA 独立应用窗口'}
+                                : `当前主题「${activePresetDef.name}」自动同步独立窗口状态栏配色`}
                             </span>
-                          </span>
-                        </button>
-                        {pwaGuideOpen && (
-                          <div id="cc-settings-pwa-panel" style={{ marginTop: 8 }}>
-                            <AddToHomeScreenGuide />
                           </div>
-                        )}
-                      </div>
-                    </>
+                          <div className="cc-set-b3-pwa-body">
+                            <AddToHomeScreenGuide embedded />
+                          </div>
+                        </section>
+                      )}
+                    </div>
                   );
                 })()}
             </ErrorBoundary>

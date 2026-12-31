@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { CheckIcon, CopyIcon } from '../../components/ui/icons';
-import { Banner, Button, Card, FieldHint } from '../../components/ui/primitives';
+import { Banner, Button, FieldHint } from '../../components/ui/primitives';
 import { useCopyFeedback } from '../../lib/shortcuts';
 import {
   dismissPwaInstallError,
@@ -11,7 +11,7 @@ import {
   triggerPwaInstall,
 } from './installPrompt';
 
-export function AddToHomeScreenGuide() {
+export function AddToHomeScreenGuide({ embedded = false }: { embedded?: boolean } = {}) {
   const copyUrl = useCopyFeedback(2000);
   const installState = useSyncExternalStore(
     subscribePwaInstallPrompt,
@@ -61,15 +61,17 @@ export function AddToHomeScreenGuide() {
       : '安装为手机 / 桌面独立应用 (PWA)';
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, maxWidth: 720 }}>
-      <div>
-        <h3 className="v3-settings-group-title" style={{ margin: 0, fontSize: 13.5, color: 'var(--ink)' }}>
-          {titleText}
-        </h3>
-        <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--dim)' }}>
-          安装为独立应用后，可全屏无地址栏使用、绑定设备 Passkey 快速登录并接收系统推送审批通知。
-        </p>
-      </div>
+    <div className="cc-set-b3-pwa-guide">
+      {!embedded && (
+        <div>
+          <h3 className="v3-settings-group-title" style={{ margin: 0, fontSize: 14, color: 'var(--text-1)' }}>
+            {titleText}
+          </h3>
+          <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--text-2)' }}>
+            安装为独立应用后，可全屏无地址栏使用、绑定设备 Passkey 快速登录并接收系统推送审批通知。
+          </p>
+        </div>
+      )}
 
       {env.isInsecureContext && (
         <Banner tone="amber">
@@ -131,17 +133,35 @@ export function AddToHomeScreenGuide() {
         </Banner>
       )}
 
-      <Card
-        title={env.isIOS ? 'iOS / iPadOS 3 步安装指南' : '手机 / 桌面安装指南'}
-        subtitle={env.isIOS ? '对齐 iOS 16.4+ Safari Web Push 要求' : '支持 Chrome、Edge、Android 与 iOS Safari'}
-      >
-        <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, color: 'var(--text)' }}>
+      <div className="cc-set-b3-pwa-steps-wrap">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <strong style={{ fontSize: 14, color: 'var(--text-1)' }}>
+            {env.isIOS ? 'iOS / iPadOS 3 步安装指南' : '手机 / 桌面安装指南'}
+          </strong>
+          <span style={{ fontSize: 12, color: 'var(--text-2)' }}>
+            {env.isIOS ? '对齐 iOS 16.4+ Safari Web Push 要求' : '支持 Chrome、Edge、Android 与 iOS Safari'}
+          </span>
+        </div>
+        <ol
+          style={{
+            margin: 0,
+            paddingLeft: 20,
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1fr)',
+            gap: 10,
+            fontSize: 12,
+            color: 'var(--text-1)',
+          }}
+        >
           <li style={{ minWidth: 0 }}>
-            <strong style={{ color: 'var(--ink)' }}>
+            <strong style={{ color: 'var(--text-1)' }}>
               {env.isIOS ? '用系统 Safari 打开控制台地址' : '在支持 PWA 的浏览器中打开控制台地址'}
             </strong>
             <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              <div className="cc-code-block" style={{ flex: '1 1 180px', minWidth: 0, overflowWrap: 'anywhere' }}>
+              <div
+                className="cc-code-block cc-set-b3-pwa-url mono"
+                style={{ flex: '1 1 180px', minWidth: 0, overflowWrap: 'anywhere' }}
+              >
                 {currentUrl}
               </div>
               <Button
@@ -160,25 +180,25 @@ export function AddToHomeScreenGuide() {
             )}
           </li>
           <li style={{ minWidth: 0 }}>
-            <strong style={{ color: 'var(--ink)' }}>
+            <strong style={{ color: 'var(--text-1)' }}>
               {env.isIOS
                 ? '点击底部「分享」按钮，选择「添加到主屏幕」'
                 : env.isAndroid
                   ? '点击浏览器右上角「⋮」菜单，选择「安装应用」或「添加到主屏幕」'
                   : '点击地址栏右侧「安装」图标（或菜单 → 安装 CC-AGENT）'}
             </strong>
-            <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 3 }}>
               确认应用名称为 <code className="cc-inline-code">CC-AGENT</code> 并确认安装即可生成独立桌面图标。
             </div>
           </li>
           <li style={{ minWidth: 0 }}>
-            <strong style={{ color: 'var(--ink)' }}>从桌面图标启动，并在「安全与审计」绑定设备 Passkey</strong>
-            <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
+            <strong style={{ color: 'var(--text-1)' }}>从桌面图标启动，并在「安全与审计」绑定设备 Passkey</strong>
+            <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 3 }}>
               独立模式下支持全屏手势审批与 Web Push 实时推送通知。
             </div>
           </li>
         </ol>
-      </Card>
+      </div>
     </div>
   );
 }

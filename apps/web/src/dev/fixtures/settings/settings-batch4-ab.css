@@ -1,0 +1,189 @@
+/* ============================================================================
+ * Batch 4 (Security & Audit) S3 A/B Candidate Stylesheet
+ * 100% Design Language v0.5 semantic tokens, zero #hex, zero !important
+ * ============================================================================ */
+
+.b4-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  width: 100%;
+}
+
+.b4-add-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.b4-add-bar > .cc-set-b2-input {
+  flex: 1 1 220px;
+}
+
+.b4-cred-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  padding: 10px var(--space-4);
+  border-bottom: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.b4-cred-row:last-child {
+  border-bottom: 0;
+}
+
+.b4-cred-lead {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: start;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.b4-cred-title-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.b4-cred-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.b4-cred-kind {
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.b4-cred-kind.is-warn {
+  color: var(--signal-ask);
+  font-weight: 600;
+}
+
+.b4-session-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-row);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.b4-audit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px var(--space-4);
+  border-bottom: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.b4-audit-row:last-child {
+  border-bottom: 0;
+}
+
+.b4-audit-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.b4-audit-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.b4-audit-time {
+  font-size: var(--fs-num);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.b4-audit-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: nowrap;
+  padding-left: 24px;
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.b4-audit-meta-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.b4-audit-bottom > .cc-set-act-btn {
+  flex-shrink: 0;
+}
+
+.b4-audit-pre {
+  margin: 6px 0 0 24px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--well);
+  color: var(--text-1);
+  font-size: var(--fs-num);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+@media (max-width: 860px) {
+  .b4-add-bar,
+  .b4-cred-row,
+  .b4-session-strip,
+  .b4-audit-row {
+    padding-left: var(--space-3);
+    padding-right: var(--space-3);
+  }
+
+  .b4-audit-bottom,
+  .b4-audit-pre {
+    padding-left: 0;
+    margin-left: 0;
+  }
+
+  .b4-audit-bottom {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+}
