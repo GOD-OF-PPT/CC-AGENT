@@ -51,6 +51,22 @@
     },
     {
       "path": "apps/web/src/features/automations/selfopt/SelfOptOnboardingCard.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/automations-workspace.css",
+      "maxImportant": 1
+    },
+    {
+      "path": "apps/web/src/features/automations/automationDiagnostics.ts"
+    },
+    {
+      "path": "apps/web/src/features/automations/SchedulesWorkspace.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/EvolutionFoundationPanel.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/automations/AutomationsWorkspace.fixtures.tsx"
     }
   ]
 }

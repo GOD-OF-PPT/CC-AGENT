@@ -31,6 +31,10 @@ import {
 } from '../../lib/useModalFocus';
 import { AutomationsUsagePage } from './AutomationsUsagePage';
 import {
+  hasRawMachineDiagnostic,
+  humanizeAutomationDiagnostic,
+} from './automationDiagnostics';
+import {
   FoundationLearningsList,
   type FoundationFilter,
   type FoundationLearningsListProps,
@@ -2526,9 +2530,13 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
       'features/automations/selfopt/SelfOptProjectLearnings.tsx',
       'features/automations/selfopt/FoundationLearningsList.tsx',
       'features/automations/AutomationsUsagePage.tsx',
+      'features/automations/SchedulesWorkspace.tsx',
+      'features/automations/EvolutionFoundationPanel.tsx',
+      'features/automations/automationDiagnostics.ts',
+      'features/automations/automations-workspace.css',
     ] as const;
 
-    it('contains zero occurrences of undefined tokens var(--panel), --shadow-sm, --shadow-md, or hardcoded #d97706 across all 5 Round-13 files', () => {
+    it('contains zero occurrences of undefined tokens var(--panel), --shadow-sm, --shadow-md, or hardcoded #d97706 across all automation files', () => {
       const forbiddenPatterns: ReadonlyArray<{ label: string; regex: RegExp }> = [
         { label: 'var(--panel)', regex: /var\(--panel\b/ },
         { label: '--shadow-sm', regex: /--shadow-sm\b/ },
@@ -2544,23 +2552,41 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
       }
     });
 
-    it('clamps all repeat(auto-fit, ...) inline grids in AutomationsUsagePage.tsx with minmax(min(100%, ...)) and preserves mobile touch/batch strip CSS rules', () => {
-      const pageSrc = fs.readFileSync(
-        path.join(WEB_SRC, 'features/automations/AutomationsUsagePage.tsx'),
+    it('clamps all repeat(auto-fit, ...) grids across AutomationsUsagePage + extracted CSS/TSX with minmax(min(100%, ...)) and preserves mobile touch/batch strip & H16/H21 rules', () => {
+      const jsxFiles = [
+        'features/automations/AutomationsUsagePage.tsx',
+        'features/automations/SchedulesWorkspace.tsx',
+        'features/automations/EvolutionFoundationPanel.tsx',
+      ];
+      const autoFitGrids: string[] = [];
+      for (const rel of jsxFiles) {
+        const src = fs.readFileSync(path.join(WEB_SRC, rel), 'utf8');
+        for (const m of src.matchAll(/gridTemplateColumns:\s*['"`]([^'"`]+)['"`]/g)) {
+          if (m[1]!.includes('repeat(auto-fit')) autoFitGrids.push(`${rel}: ${m[1]!}`);
+        }
+      }
+      const autoCss = fs.readFileSync(
+        path.join(WEB_SRC, 'features/automations/automations-workspace.css'),
         'utf8',
       );
-      const gridMatches = Array.from(
-        pageSrc.matchAll(/gridTemplateColumns:\s*['"`]([^'"`]+)['"`]/g),
-      ).map((m) => m[1]!);
+      for (const m of autoCss.matchAll(/grid-template-columns:\s*([^;]+);/g)) {
+        if (m[1]!.includes('repeat(auto-fit')) {
+          autoFitGrids.push(`automations-workspace.css: ${m[1]!.trim()}`);
+        }
+      }
 
-      const autoFitGrids = gridMatches.filter((g) => g.includes('repeat(auto-fit'));
       expect(autoFitGrids.length).toBeGreaterThanOrEqual(4);
       for (const gridVal of autoFitGrids) {
         expect(
           gridVal,
-          `Inline auto-fit grid must clamp with min(100%, ...): ${gridVal}`,
+          `Auto-fit grid must clamp with min(100%, ...): ${gridVal}`,
         ).toMatch(/minmax\(\s*min\(\s*100%\s*,/);
       }
+
+      // Design Language v0.5 H16/H21 & container-aware collapse invariants
+      expect(autoCss).toMatch(/\.cc-auto-rail\s*\{[^}]*max-height:/);
+      expect(autoCss).toMatch(/\.cc-auto-dir-list\s*>\s*\.cc-auto-dir-item\s*>\s*\.cc-auto-dir-row\s*\{/);
+      expect(autoCss).toMatch(/@container\s+automations-shell\s*\(max-width:\s*880px\)/);
 
       const soCss = fs.readFileSync(
         path.join(WEB_SRC, 'features/automations/self-optimize.css'),
@@ -2571,6 +2597,225 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
       expect(soCss).toMatch(/\.cc-so-batch-actions\b/);
       // Coarse pointer 44px hit target for checkbox labels
       expect(soCss).toMatch(/\.cc-so-root\s+\.cc-so-check-hit\s*\{[^}]*min-height:\s*44px/);
+    });
+  });
+
+  // =========================================================================
+  // 6. Design Language v0.5 Proposal B Master-Detail Schedules & Evolution
+  // =========================================================================
+  describe('6. Proposal B Master-Detail SchedulesWorkspace, EvolutionFoundationPanel & Diagnostics', () => {
+    it('humanizeAutomationDiagnostic folds raw CLI/enum diagnostics into <=45 char headlines while keeping verbatim raw text', () => {
+      const samples = [
+        'command_error: pnpm --filter @cc-agent/web test exited 1 (allowedFiles: apps/web/src/App.tsx)',
+        'INFRA_ERROR: host disconnected during cc-ckpt-42',
+        'NEEDS_OPTIMIZATION -> bug_boundary:MEGA_11 TOUCHED_14_FILES',
+        'REWORK_LIMIT reached after 3 attempts',
+        'HEALTHY_NOOP: zero diffs detected',
+      ];
+      for (const raw of samples) {
+        const res = humanizeAutomationDiagnostic(raw, '默认标题');
+        expect(res.headline.length).toBeLessThanOrEqual(45);
+        expect(hasRawMachineDiagnostic(res.headline)).toBe(false);
+        expect(res.rawDiagnostic).toBe(raw);
+      }
+
+      const longProse =
+        '这是一段超过四十四字符的自然语言说明文本，用来验证列表标题会在摘要处自动截断并把完整原文收入折叠详情区';
+      const truncated = humanizeAutomationDiagnostic(longProse, '回退标题');
+      expect(truncated.headline.length).toBeLessThanOrEqual(45);
+      expect(truncated.rawDiagnostic).toBe(longProse);
+
+      const cleanShort = humanizeAutomationDiagnostic('巡检已按计划派发', '回退标题');
+      expect(cleanShort).toEqual({ headline: '巡检已按计划派发', rawDiagnostic: null });
+    });
+
+    it('paginates 26 schedules to 12, supports search/filter/reset, IME 229 Enter guard, Master-Detail selection, scoped runs, pane switch, and Escape-cancelled delete arm', async () => {
+      const hostOnline = makeHost({ id: 'host_mac', name: 'MacBook-Pro', online: true });
+      const hostOffline = makeHost({ id: 'host_win', name: 'Win-Box', online: false });
+      const project = makeProject();
+
+      const autos: AutomationItem[] = Array.from({ length: 26 }, (_, idx) =>
+        makeAutomation({
+          id: `auto_${idx + 1}`,
+          name: idx === 15 ? '第16号特殊巡检' : `定时任务 #${idx + 1}`,
+          hostId: idx % 5 === 0 ? 'host_win' : 'host_mac',
+          mode: idx % 3 === 0 ? 'backlog_drain' : 'task',
+          enabled: idx % 4 !== 0,
+          cronExpr: `0 ${idx % 24} * * *`,
+        }),
+      );
+      const runs = [
+        {
+          id: 'run_1',
+          automationId: 'auto_1',
+          taskId: 't_1',
+          status: 'failed',
+          note: 'command_error: vitest exited 1 (INFRA_ERROR)',
+          triggeredAt: NOW_ISO,
+        },
+        {
+          id: 'run_2',
+          automationId: 'auto_2',
+          taskId: 't_2',
+          status: 'dispatched',
+          note: '正常派发执行',
+          triggeredAt: NOW_ISO,
+        },
+      ];
+
+      mockAutomationsPageApis({ autos, runs });
+
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = mountRoot(host);
+
+      await act(async () => {
+        root.render(
+          <AutomationsUsagePage
+            projects={[project]}
+            hosts={[hostOnline, hostOffline]}
+            tasks={[]}
+            initialTab="schedules"
+            embeddedInSecondaryModal
+            onOpenTask={vi.fn()}
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // H9 pagination: 12 directory rows rendered initially + expand toggle
+      expect(host.querySelectorAll('.cc-auto-dir-row')).toHaveLength(12);
+      const expandBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('展开全部 (26)'),
+      );
+      expect(expandBtn?.getAttribute('aria-expanded')).toBe('false');
+
+      // H13/H19: Raw machine diagnostic folded into <details> and humanized in visible headline
+      const runRow1 = host.querySelector('[data-testid="automation-run-row-run_1"]')!;
+      expect(runRow1.querySelector('.cc-auto-run-title')?.textContent).not.toMatch(/command_error|INFRA_ERROR/);
+      expect(runRow1.querySelector('details pre')?.textContent).toContain('command_error:');
+
+      // Expand all 26 rows and select item #2
+      await act(async () => {
+        expandBtn!.click();
+      });
+      expect(host.querySelectorAll('.cc-auto-dir-row')).toHaveLength(26);
+
+      const dirRows = Array.from(host.querySelectorAll<HTMLButtonElement>('.cc-auto-dir-row'));
+      await act(async () => {
+        dirRows[1]!.click();
+      });
+      expect(host.querySelector('.cc-auto-hero-title')?.textContent).toBe('定时任务 #2');
+
+      // Scoped run toggle: '仅当前任务' filters to auto_2 only
+      const scopedBtn = Array.from(host.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '仅当前任务',
+      );
+      expect(scopedBtn).toBeTruthy();
+      await act(async () => {
+        scopedBtn!.click();
+      });
+      expect(host.querySelectorAll('[data-testid^="automation-run-row-"]')).toHaveLength(1);
+      expect(host.querySelector('[data-testid="automation-run-row-run_2"]')).not.toBeNull();
+
+      // Search input + IME 229 Enter guard + H2 reset
+      const searchInput = host.querySelector<HTMLInputElement>('input[aria-label="搜索定时任务"]')!;
+      const imeEv = dispatchKeyDown(searchInput, 'Enter', { keyCode: 229, isComposing: true });
+      expect(imeEv.defaultPrevented).toBe(true);
+
+      await act(async () => {
+        setInputValue(searchInput, '不存在的关键词XYZ');
+      });
+      expect(host.textContent).toContain('无匹配定时任务');
+      const resetBtn = Array.from(host.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '重置筛选',
+      );
+      expect(resetBtn).toBeTruthy();
+      await act(async () => {
+        resetBtn!.click();
+      });
+      expect(searchInput.value).toBe('');
+
+      // Mobile/narrow pane switcher toggles data-mobile-pane
+      const paneGroup = host.querySelector('[role="group"][aria-label="切换定时任务视图"]')!;
+      const runsPaneBtn = Array.from(paneGroup.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('触发记录'),
+      );
+      await act(async () => {
+        runsPaneBtn!.click();
+      });
+      expect(host.querySelector('.cc-auto-split')?.getAttribute('data-mobile-pane')).toBe('runs');
+
+      // ConfirmArm two-step delete + Escape cancellation
+      const delBtn = host.querySelector<HTMLButtonElement>('button[aria-label="删除 定时任务 #2"]')!;
+      await act(async () => {
+        delBtn.click();
+      });
+      expect(host.querySelector('button[aria-label="确认删除 定时任务 #2"]')).not.toBeNull();
+      expect(hasActiveConfirmArm()).toBe(true);
+
+      await act(async () => {
+        dispatchKeyDown(window, 'Escape');
+      });
+      expect(host.querySelector('button[aria-label="删除 定时任务 #2"]')).not.toBeNull();
+      expect(hasActiveConfirmArm()).toBe(false);
+    });
+
+    it('renders EvolutionFoundationPanel with single rail category filter (zero duplicate bar) and 3 collapsed H18 inline disclosures', async () => {
+      const hostOnline = makeHost();
+      const project = makeProject();
+      const learnings = [
+        makeLearning({ id: 'l_style', category: 'persona_style', status: 'applied', title: '风格规则 A' }),
+        makeLearning({ id: 'l_guard', category: 'defect_guardrail', status: 'proposed', title: '盲区护栏 B' }),
+      ];
+      mockAutomationsPageApis({ learnings });
+
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = mountRoot(host);
+
+      await act(async () => {
+        root.render(
+          <AutomationsUsagePage
+            projects={[project]}
+            hosts={[hostOnline]}
+            tasks={[]}
+            initialTab="evolution"
+            embeddedInSecondaryModal
+            onOpenTask={vi.fn()}
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Exactly 1 category filter group (rendered in Proposal B left rail, hidden inside FoundationLearningsList)
+      const filterGroups = host.querySelectorAll('[role="group"][aria-label="筛选底座记忆分类"]');
+      expect(filterGroups).toHaveLength(1);
+      expect(filterGroups[0]!.closest('.cc-auto-rail')).not.toBeNull();
+
+      // H18: 3 collapsed quiet inline disclosures on initial mount
+      const inlineStrip = host.querySelector('.cc-auto-inline-strip');
+      expect(inlineStrip).not.toBeNull();
+      const disclosures = Array.from(
+        inlineStrip!.querySelectorAll<HTMLDetailsElement>(':scope > details.cc-auto-inline-disclosure'),
+      );
+      expect(disclosures).toHaveLength(3);
+      expect(disclosures.every((d) => !d.open)).toBe(true);
+
+      // Clicking left rail '盲区护栏' filters learnings list immediately
+      const guardBtn = Array.from(filterGroups[0]!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('盲区护栏'),
+      );
+      expect(guardBtn).toBeTruthy();
+      await act(async () => {
+        guardBtn!.click();
+      });
+      expect(host.textContent).toContain('盲区护栏 B');
+      expect(host.textContent).not.toContain('风格规则 A');
     });
   });
 });
