@@ -339,7 +339,7 @@ describe('Codex quota account & reset-card metadata retention', () => {
   });
 });
 
-describe('Codex account Free RPC admission', () => {
+describe('Quota report admission and Codex Free RPC conflicts', () => {
   const hostId = 'paid-host';
   const now = Date.parse('2026-12-27T00:00:00Z');
   const day = 24 * 60 * 60 * 1000;
@@ -363,6 +363,7 @@ describe('Codex account Free RPC admission', () => {
   let handle: DbHandle;
   let receive: HostFrameHandler;
   const broadcasts: WSFrame[] = [];
+  const notifyOwner = vi.fn(async () => {});
   const report = (item: QuotaSnapshotItem, id = hostId) =>
     receive(id, createWSFrame('quota.report', { items: [item] }));
   const row = async () => {
@@ -380,12 +381,13 @@ describe('Codex account Free RPC admission', () => {
       setHostFrameHandler(handler: HostFrameHandler) { receive = handler; },
       broadcastToClients(frame: WSFrame) { broadcasts.push(frame); },
     } as unknown as HostHub;
-    new QuotaService(handle.db, hub, { async notifyOwner() {} } as unknown as PushService);
+    new QuotaService(handle.db, hub, { notifyOwner } as unknown as PushService);
   });
 
   beforeEach(async () => {
     await handle.db.delete(quotaStates);
     broadcasts.length = 0;
+    notifyOwner.mockClear();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(now);
   });
@@ -396,6 +398,256 @@ describe('Codex account Free RPC admission', () => {
   });
 
   afterAll(async () => { await handle.close(); });
+
+  const limited: QuotaSnapshotItem = {
+    ...paid, status: 'exhausted', usedPercent: 100, source: 'passive_event', resetAt: undefined,
+    detail: { reason: '429', sampledAt: new Date(now - day).toISOString() },
+  };
+
+  // Let a real report commit after the initial read, before the losing SQL statement executes.
+  function raceReport(path: 'insert' | 'update', winner: QuotaSnapshotItem) {
+    if (path === 'insert') {
+      const insert = handle.db.insert.bind(handle.db);
+      vi.spyOn(handle.db, 'insert').mockImplementationOnce((table) =>
+        deferQueryAfter(insert(table), report(winner)));
+    } else {
+      const update = handle.db.update.bind(handle.db);
+      vi.spyOn(handle.db, 'update').mockImplementationOnce((table) =>
+        deferQueryAfter(update(table), report(winner)));
+    }
+  }
+
+  it.each([
+    ['insert', 'passive_stats', undefined],
+    ['update', 'local_transcript_est', new Date(now + day).toISOString()],
+    ['insert', 'local_transcript', new Date(now + day).toISOString()],
+    ['update', 'local_transcript', undefined],
+  ] as const)('rechecks %s conflicts for %s against a winning 429', async (path, source, resetAt) => {
+    if (path === 'update') {
+      await report({ ...paid, resetAt: undefined, detail: { sampledAt: new Date(now - 2000).toISOString() } });
+    }
+    broadcasts.length = 0;
+    raceReport(path, { ...limited, resetAt });
+    await report({
+      ...paid, source, status: 'warning', usedPercent: 85,
+      detail: { sampledAt: new Date(now - 1000).toISOString() },
+    });
+    expect(await row()).toMatchObject({
+      status: 'exhausted', usedPercent: 100, source: 'passive_event', updatedAt: new Date(now),
+      resetAt: resetAt ? new Date(resetAt) : null, detailJson: limited.detail,
+    });
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(notifyOwner).toHaveBeenCalledWith(expect.objectContaining({ urgent: true }));
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0]).toMatchObject({
+      type: 'quota.report', payload: { hostId, item: { ...limited, resetAt } },
+    });
+  });
+
+  it.each(['insert', 'update'] as const)('rejects an obsolete transcript after a newer %s', async (path) => {
+    if (path === 'update') await report(paid);
+    broadcasts.length = 0;
+    const newer = { ...paid, usedPercent: 60, detail: { sampledAt: new Date(now + 2000).toISOString() } };
+    raceReport(path, newer);
+    await report({
+      ...paid, source: 'local_transcript', status: 'exhausted', usedPercent: 100,
+      detail: { sampledAt: new Date(now + 1000).toISOString() },
+    });
+    expect(await row()).toMatchObject({ source: newer.source, usedPercent: 60, detailJson: newer.detail });
+    expect(notifyOwner).not.toHaveBeenCalled();
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0].payload).toMatchObject({ hostId, item: newer });
+  });
+
+  it('rejects an undated transcript that loses an insert race against a newer snapshot', async () => {
+    broadcasts.length = 0;
+    const newer = { ...paid, usedPercent: 60, detail: { sampledAt: new Date(now + 2000).toISOString() } };
+    raceReport('insert', newer);
+    await report({ ...paid, source: 'local_transcript', status: 'exhausted', usedPercent: 100, detail: {} });
+    expect(await row()).toMatchObject({ source: newer.source, usedPercent: 60, detailJson: newer.detail });
+    expect(notifyOwner).not.toHaveBeenCalled();
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0].payload).toMatchObject({ hostId, item: newer });
+  });
+
+  it('anchors passive evidence to the event and prevents same-second status and usage regressions', async () => {
+    await report(limited);
+    const original = await row();
+    for (const sampledAt of [undefined, 'invalid', new Date(now - 1).toISOString(), new Date(now + 999).toISOString()]) {
+      await report({ ...paid, source: 'local_transcript', detail: { sampledAt } });
+    }
+    expect(await row()).toEqual(original);
+    expect(broadcasts).toHaveLength(1);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(now + 1000);
+    const fresh = { ...paid, source: 'local_transcript', detail: { sampledAt: new Date(now + 1000).toISOString() } };
+    await report(fresh);
+    await report({ ...fresh, usedPercent: 30 });
+    await report({ ...fresh, status: 'warning', usedPercent: 90 });
+    await report({ ...fresh, status: 'normal', usedPercent: 95 });
+    expect(await row()).toMatchObject({ status: 'warning', usedPercent: 90, source: 'local_transcript' });
+    expect(broadcasts).toHaveLength(3);
+    expect(notifyOwner).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['claude-account', 'opus', 'passive_stats', 300_000],
+    ['opus', 'claude-account', 'local_transcript_est', 600_000],
+  ] as const)('protects the Claude %s sibling until cooldown expiry', async (modelKey, alias, source, duration) => {
+    const resetAt = duration === 300_000 ? undefined : new Date(now + duration).toISOString();
+    await report({ ...limited, harness: 'claude', modelKey, resetAt });
+    const estimate: QuotaSnapshotItem = { harness: 'claude', modelKey: alias, status: 'normal', usedPercent: 12, source };
+    vi.setSystemTime(now + duration - 1);
+    await report(estimate);
+    expect(await handle.db.select().from(quotaStates)).toEqual([
+      expect.objectContaining({ modelKey, status: 'exhausted', updatedAt: new Date(now) }),
+    ]);
+    expect(broadcasts).toHaveLength(1);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(now + duration);
+    await report(estimate);
+    const rows = await handle.db.select().from(quotaStates);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.status === 'normal' && r.usedPercent === 12)).toBe(true);
+    expect(broadcasts).toHaveLength(2);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['insert', 'update'] as const)('checks Claude sibling evidence during the %s itself', async (path) => {
+    const opus: QuotaSnapshotItem = { harness: 'claude', modelKey: 'opus', status: 'normal', source: 'active_rpc' };
+    if (path === 'update') await report(opus);
+    broadcasts.length = 0;
+    raceReport(path, { ...limited, harness: 'claude', modelKey: 'claude-account' });
+    await report({ ...opus, source: 'passive_stats', usedPercent: 9 });
+    const rows = await handle.db.select().from(quotaStates);
+    expect(rows.find((r) => r.modelKey === 'claude-account')).toMatchObject({ status: 'exhausted' });
+    expect(rows.find((r) => r.modelKey === 'opus')?.source).toBe(path === 'update' ? 'active_rpc' : undefined);
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0].payload).toMatchObject({ hostId, item: { modelKey: 'claude-account', status: 'exhausted' } });
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['insert', 'update'] as const)('rechecks Claude sibling exhaustion during a %s estimate conflict', async (path) => {
+    const opus: QuotaSnapshotItem = { harness: 'claude', modelKey: 'opus', status: 'normal', source: 'active_rpc' };
+    const account: QuotaSnapshotItem = {
+      harness: 'claude', modelKey: 'claude-account', status: 'normal', source: 'active_rpc',
+    };
+    if (path === 'update') await report(opus);
+    await report(account);
+    broadcasts.length = 0;
+    notifyOwner.mockClear();
+    raceReport(path, { ...limited, harness: 'claude', modelKey: 'claude-account' });
+    await report({ ...opus, source: 'passive_stats', usedPercent: 9 });
+    const rows = await handle.db.select().from(quotaStates);
+    const opusRow = rows.find((r) => r.modelKey === 'opus');
+    if (path === 'update') {
+      expect(opusRow).toMatchObject({ status: 'normal', source: 'active_rpc' });
+    } else {
+      expect(opusRow).toBeUndefined();
+    }
+    expect(rows.find((r) => r.modelKey === 'claude-account')).toMatchObject({
+      status: 'exhausted', source: 'passive_event', usedPercent: 100, updatedAt: new Date(now),
+    });
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(notifyOwner).toHaveBeenCalledWith(expect.objectContaining({ urgent: true }));
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0]).toMatchObject({
+      type: 'quota.report', payload: { hostId, item: { modelKey: 'claude-account', status: 'exhausted', usedPercent: 100 } },
+    });
+  });
+
+  it.each([
+    ['expired', -1000, 300_000],
+    ['future', 600_000, 600_000],
+  ] as const)('rechecks a bare Claude 429 racing an opus estimate with an %s prior reset', async (_, offset, duration) => {
+    const account: QuotaSnapshotItem = {
+      harness: 'claude', modelKey: 'claude-account', source: 'active_rpc', status: 'normal',
+      resetAt: new Date(now + offset).toISOString(),
+    };
+    const estimate: QuotaSnapshotItem = {
+      harness: 'claude', modelKey: 'opus', source: 'passive_stats', status: 'normal', usedPercent: 9,
+    };
+    await report(account);
+    broadcasts.length = 0;
+    raceReport('insert', { ...limited, harness: 'claude', modelKey: account.modelKey });
+    await report(estimate);
+    const saved = await row();
+    expect(saved).toMatchObject({
+      modelKey: account.modelKey, source: 'passive_event', status: 'exhausted', usedPercent: 100,
+      resetAt: offset > 0 ? new Date(now + offset) : null, updatedAt: new Date(now),
+    });
+    vi.setSystemTime(now + duration - 1);
+    const insert = vi.spyOn(handle.db, 'insert').mockClear();
+    const update = vi.spyOn(handle.db, 'update');
+    await report({ ...estimate, modelKey: account.modelKey, source: 'local_transcript_est' });
+    await report(estimate);
+    expect(insert).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(await handle.db.select().from(quotaStates)).toEqual([saved]);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(notifyOwner).toHaveBeenCalledWith(expect.objectContaining({ urgent: true }));
+    expect(broadcasts).toHaveLength(1);
+    expect(broadcasts[0]).toMatchObject({
+      type: 'quota.report', payload: { hostId, item: { modelKey: account.modelKey, status: 'exhausted', usedPercent: 100 } },
+    });
+
+    vi.setSystemTime(now + duration);
+    await report(estimate);
+    const rows = await handle.db.select().from(quotaStates);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.status === 'normal' && r.usedPercent === 9)).toBe(true);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(broadcasts).toHaveLength(2);
+    expect(broadcasts[1]).toMatchObject({ type: 'quota.report', payload: { hostId, item: estimate } });
+  });
+
+  it('uses the retry clock at the exact reset and emits only committed transitions', async () => {
+    const resetAt = new Date(now + 1000).toISOString();
+    const insert = handle.db.insert.bind(handle.db);
+    vi.spyOn(handle.db, 'insert').mockImplementationOnce((table) => {
+      const winner = Promise.resolve(report({ ...limited, resetAt })).then(() => vi.setSystemTime(now + 1000));
+      return deferQueryAfter(insert(table), winner);
+    });
+    await report({ ...paid, source: 'passive_stats' });
+    expect(await row()).toMatchObject({ status: 'normal', source: 'passive_stats', updatedAt: new Date(now + 1000) });
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+    expect(broadcasts.map((frame) => frame.payload)).toMatchObject([
+      { item: { status: 'exhausted' } }, { item: { status: 'normal', source: 'passive_stats' } },
+    ]);
+  });
+
+  it('keeps the paid transcript repair exception and rejects undated overwrites of the repaired row', async () => {
+    await report(free);
+    const repair = {
+      ...paid, source: 'local_transcript',
+      detail: { planType: 'plus', sampledAt: new Date(now - 60_000).toISOString() },
+    };
+    await report(repair);
+    const saved = await row();
+    expect(saved).toMatchObject({ source: 'local_transcript', usedPercent: 41, detailJson: repair.detail });
+    await report({ ...repair, usedPercent: 0, detail: {} });
+    expect(await row()).toEqual(saved);
+    expect(broadcasts).toHaveLength(2);
+    expect(notifyOwner).not.toHaveBeenCalled();
+  });
+
+  it('isolates Claude aliases by host, harness and channel, and accepts an authoritative recovery', async () => {
+    await report({ ...limited, harness: 'claude', modelKey: 'claude-account' });
+    const estimate: QuotaSnapshotItem = { harness: 'claude', modelKey: 'opus', status: 'normal', source: 'passive_stats' };
+    await report(estimate, 'other-host');
+    await report({ ...estimate, modelKey: 'channel:relay' });
+    await report({ ...estimate, harness: 'antigravity' });
+    expect(await handle.db.select().from(quotaStates)).toHaveLength(4);
+    const beforeRecovery = await handle.db.select().from(quotaStates);
+    expect(beforeRecovery.find((r) => r.hostId === hostId && r.modelKey === 'claude-account'))
+      .toMatchObject({ status: 'exhausted' });
+    await report({ ...estimate, source: 'active_rpc' });
+    const rows = await handle.db.select().from(quotaStates);
+    expect(rows).toHaveLength(5);
+    expect(rows.every((r) => r.status === 'normal')).toBe(true);
+    expect(broadcasts).toHaveLength(5);
+    expect(notifyOwner).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['local_transcript', 'active_push'])('protects %s for 24 hours without extending evidence on repeated Free reports', async (source) => {
     await report({ ...paid, source });
@@ -497,6 +749,14 @@ describe('Codex account Free RPC admission', () => {
     await report(free);
     expect(await row()).toMatchObject({ status: 'normal', detailJson: { planType: 'free' } });
     expect(broadcasts).toHaveLength(2);
+  });
+
+  it('propagates a failed insert without broadcasting', async () => {
+    vi.spyOn(handle.db, 'insert').mockImplementationOnce(() => { throw new Error('insert failed'); });
+    await expect(report(paid)).rejects.toThrow('insert failed');
+    expect(await row()).toBeUndefined();
+    expect(broadcasts).toHaveLength(0);
+    expect(notifyOwner).not.toHaveBeenCalled();
   });
 
   it('does not broadcast a failed guarded write and enforces the guard again on retry', async () => {

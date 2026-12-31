@@ -21,6 +21,8 @@ export interface FoundationLearningsListProps {
   onBatchAction: (ids: string[], action: 'apply' | 'archive') => Promise<boolean>;
   renderArchiveButton: (item: LearningItem) => ReactNode;
   renderRevisionsSection: (item: LearningItem) => ReactNode;
+  /** Hides the inline horizontal category filter bar when an outer side rail renders it. */
+  hideFilterBar?: boolean;
 }
 
 const DEFAULT_PAGE_SIZE = 12;
@@ -49,6 +51,7 @@ export function FoundationLearningsList({
   onBatchAction,
   renderArchiveButton,
   renderRevisionsSection,
+  hideFilterBar = false,
 }: FoundationLearningsListProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [showAll, setShowAll] = useState(false);
@@ -213,73 +216,75 @@ export function FoundationLearningsList({
 
   return (
     <div className="cc-so-root cc-so-stack cc-so-learnings">
-      <div className="cc-so-learning-toolbar">
-        <div
-          className="cc-so-learning-filter-pills"
-          role="group"
-          aria-label="筛选底座记忆分类"
-        >
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'all'}
-            onClick={() => onChangeFilter('all')}
+      {!hideFilterBar && (
+        <div className="cc-so-learning-toolbar">
+          <div
+            className="cc-so-learning-filter-pills"
+            role="group"
+            aria-label="筛选底座记忆分类"
           >
-            全部 ({globalActiveLearnings.length})
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'proposed'}
-            onClick={() => onChangeFilter('proposed')}
-          >
-            待审批 ({globalProposedCount})
-            {globalProposedCount > 0 && (
-              <span className="cc-sr-only">
-                有 {globalProposedCount} 条 L5 自进化提案等待人工审批
-              </span>
-            )}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'persona_style'}
-            onClick={() => onChangeFilter('persona_style')}
-          >
-            个人风格
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'expression_defect'}
-            onClick={() => onChangeFilter('expression_defect')}
-          >
-            表达转译
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'defect_guardrail'}
-            onClick={() => onChangeFilter('defect_guardrail')}
-          >
-            盲区护栏
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-pressed={filter === 'portable_skill'}
-            onClick={() => onChangeFilter('portable_skill')}
-          >
-            跨项目技能
-          </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'all'}
+              onClick={() => onChangeFilter('all')}
+            >
+              全部 ({globalActiveLearnings.length})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'proposed'}
+              onClick={() => onChangeFilter('proposed')}
+            >
+              待审批 ({globalProposedCount})
+              {globalProposedCount > 0 && (
+                <span className="cc-sr-only">
+                  有 {globalProposedCount} 条 L5 自进化提案等待人工审批
+                </span>
+              )}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'persona_style'}
+              onClick={() => onChangeFilter('persona_style')}
+            >
+              个人风格
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'expression_defect'}
+              onClick={() => onChangeFilter('expression_defect')}
+            >
+              表达转译
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'defect_guardrail'}
+              onClick={() => onChangeFilter('defect_guardrail')}
+            >
+              盲区护栏
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-pressed={filter === 'portable_skill'}
+              onClick={() => onChangeFilter('portable_skill')}
+            >
+              跨项目技能
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
       {visibleLearnings.length > 0 && (
         <div

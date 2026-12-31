@@ -9,6 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import './self-optimize.css';
+import './automations-workspace.css';
 import {
   approvalsApi,
   automationsApi,
@@ -44,7 +45,12 @@ import {
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
-import { FoundationLearningsList } from './selfopt/FoundationLearningsList';
+import { EvolutionFoundationPanel } from './EvolutionFoundationPanel';
+import {
+  SchedulesWorkspace,
+  type CreateAutomationMode,
+  type ScheduleDraft,
+} from './SchedulesWorkspace';
 import { FeatureModuleExpansionContext } from './FeatureTreePipelinePanels';
 import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
 import { getOptimizationMergeBlock, getOptimizationReviewGates, OptimizationReviewDiffContext } from './selfopt/learningHelpers';
@@ -63,7 +69,7 @@ import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import { SubscriptionQuotaDashboard } from '../quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from '../usage/UsageAnalyticsPage';
 import { formatUiError } from '../../lib/uiError';
-import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatePanel, StudioSelect } from '../../components/ui/primitives';
+import { Badge, Banner, Button, StatePanel, StudioSelect } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   EFFORT_LABELS,
@@ -88,10 +94,6 @@ interface AutomationsUsagePageProps {
   onRefreshChannels?: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
 }
-
-type CreateAutomationMode = 'task' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
-type ScheduleFields = Pick<AutomationItem, 'cronExpr' | 'prompt'>;
-type ScheduleDraft = ScheduleFields & { id: string; original: ScheduleFields };
 
 type OptimizationDiffRead = {
   loading?: boolean;
@@ -133,15 +135,6 @@ function parseBacklogDrainSpecClient(
   }
   return { mode: 'parallel', maxConcurrency: 2 };
 }
-
-const TASK_DOMAIN_LABELS: Record<string, string> = {
-  ui_pwa: 'Web / 移动端 UI',
-  backend_db: '后端 / 数据库',
-  host_go: 'Go / 宿主机',
-  devops_deploy: '部署 / 运维',
-  arch_plan: '架构 / 规划',
-  general: '通用研发',
-};
 
 function summaryCountForStatus(
   summary: ProjectOptimizationFindingsSummaryItem | null | undefined,
@@ -714,7 +707,7 @@ export function AutomationsUsagePage({
     evolutionBusy === 'update-foundation-primary' ||
     evolutionBusy === 'update-foundation-chain';
   const isGlobalActionBusy = Boolean(evolutionBusy && !isInlineExecSaveBusy);
-  const [createOpen, setCreateOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 640));
+  const [createOpen, setCreateOpen] = useState(false);
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
   const [mode, setMode] = useState<CreateAutomationMode>('task');
@@ -2499,14 +2492,6 @@ export function AutomationsUsagePage({
     }
   }
 
-  function renderModeBadge(autoMode: AutomationItem['mode']) {
-    if (autoMode === 'watchdog_task') return <Badge tone="amber">防停守护</Badge>;
-    if (autoMode === 'wake_task') return <Badge tone="purple">定时唤醒</Badge>;
-    if (autoMode === 'backlog_drain') return <Badge tone="green">定时清池</Badge>;
-    if (autoMode === 'workflow') return <Badge tone="blue">工作流</Badge>;
-    return <Badge tone="default">新建任务</Badge>;
-  }
-
   function formatRunStatus(status: string): string {
     return formatAutomationRunStatus(status);
   }
@@ -2657,38 +2642,26 @@ export function AutomationsUsagePage({
     };
 
     return (
-      <div
-        style={{
-          display: 'grid',
-          gap: 8,
-          paddingTop: 8,
-          borderTop: '1px dashed var(--hair)',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 6,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+      <div className="cc-auto-rotation-wrap">
+        <div className="cc-auto-rotation-head">
+          <div className="cc-auto-rotation-slot-meta">
+            <strong style={{ color: 'var(--text-1)' }}>
               额度耗尽轮转备选链 ({fallbacks.length}/5)
-            </span>
+            </strong>
             {primarySlot && (
-              <Badge tone={primarySlot.healthy ? 'green' : 'amber'}>
+              <span
+                className="cc-auto-signal-text"
+                data-tone={primarySlot.healthy ? 'ok' : 'ask'}
+              >
                 {primarySlot.healthy
                   ? primarySlot.usedPercent > 0
                     ? `主模型健康 · 已用 ${Math.round(primarySlot.usedPercent)}%`
                     : '主模型额度正常'
                   : `主模型额度告急 (${Math.round(primarySlot.usedPercent)}%)`}
-              </Badge>
+              </span>
             )}
             {effectiveNext?.usedFallback && (
-              <Badge tone="purple">
+              <span className="cc-auto-signal-text" data-tone="live">
                 下次自动轮转：
                 {effectiveNext.channelName
                   ? `${effectiveNext.channelName} · `
@@ -2696,7 +2669,7 @@ export function AutomationsUsagePage({
                     ? `[${effectiveNext.hostName}] `
                     : ''}
                 {effectiveNext.harness}/{effectiveNext.model}
-              </Badge>
+              </span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -2748,7 +2721,7 @@ export function AutomationsUsagePage({
         </div>
 
         {fallbacks.length > 0 && (
-          <div style={{ display: 'grid', gap: 6 }}>
+          <div className="cc-auto-rotation-list">
             {fallbacks.map((slot, idx) => {
               const slotHealth = chain?.slots?.[idx + 1];
               const slotHostId = !slot.channelId && slot.hostId ? slot.hostId : targetHostId;
@@ -2856,54 +2829,43 @@ export function AutomationsUsagePage({
                 <div
                   key={`${systemKey}_fb_${idx}`}
                   data-testid={`rotation-slot-${systemKey}-${idx}`}
-                  style={{
-                    display: 'grid',
-                    gap: 6,
-                    padding: '7px 9px',
-                    borderRadius: 6,
-                    background: 'var(--raised)',
-                    border: isDupPrimary
-                      ? '1px solid var(--amber, var(--accent))'
-                      : slotHealth?.isActiveCandidate
-                        ? '1px solid var(--accent, var(--ink))'
-                        : '1px solid var(--hair)',
-                    minWidth: 0,
-                  }}
+                  className={`cc-auto-rotation-slot${isDupPrimary ? ' is-warn' : slotHealth?.isActiveCandidate ? ' is-active' : ''}`}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <Badge tone="blue">顺位 #{idx + 2}</Badge>
+                  <div className="cc-auto-rotation-slot-head">
+                    <div className="cc-auto-rotation-slot-meta">
+                      <strong style={{ color: 'var(--text-1)' }}>顺位 #{idx + 2}</strong>
                       {slotHostName && (activeHosts.length > 1 || slot.hostId) && (
-                        <Badge tone="default">主机 {slotHostName}</Badge>
+                        <span className="cc-auto-num">主机 {slotHostName}</span>
                       )}
                       {isDupPrimary ? (
-                        <Badge tone="amber">与主模型重复 · 轮转将跳过</Badge>
+                        <span className="cc-auto-signal-text" data-tone="ask">
+                          与主模型重复 · 轮转将跳过
+                        </span>
                       ) : (
                         <>
                           {slotHealth && (
-                            <Badge tone={slotHealth.healthy ? 'green' : 'amber'}>
+                            <span
+                              className="cc-auto-signal-text"
+                              data-tone={slotHealth.healthy ? 'ok' : 'ask'}
+                            >
                               {slotHealth.healthy
                                 ? slotHealth.usedPercent > 0
                                   ? `健康 · 已用 ${Math.round(slotHealth.usedPercent)}%`
                                   : '健康可用'
                                 : slotHealth.reason || `额度已满 (${Math.round(slotHealth.usedPercent)}%)`}
-                            </Badge>
+                            </span>
                           )}
                           {isSamePool && (
-                            <Badge tone="amber">同配额池 · 主模型耗尽时联动受限</Badge>
+                            <span className="cc-auto-signal-text" data-tone="ask">
+                              同配额池 · 主模型耗尽时联动受限
+                            </span>
                           )}
                         </>
                       )}
                       {!isDupPrimary && slotHealth?.isActiveCandidate && (
-                        <Badge tone="purple">当前接管顺位</Badge>
+                        <span className="cc-auto-signal-text" data-tone="live">
+                          当前接管顺位
+                        </span>
                       )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -2939,14 +2901,7 @@ export function AutomationsUsagePage({
                       </Button>
                     </div>
                   </div>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 135px), 1fr))',
-                      gap: 6,
-                      minWidth: 0,
-                    }}
-                  >
+                  <div className="cc-auto-rotation-selects">
                     <StudioSelect
                       ariaLabel={`${systemLabel} 轮转备选 #${idx + 2} 执行器`}
                       value={slotSelectValue}
@@ -3027,15 +2982,13 @@ export function AutomationsUsagePage({
           </div>
         )}
 
-        <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+        <div className="cc-auto-num">
           顺位策略：主模型 → 备选顺位 #2…#{Math.max(2, fallbacks.length + 1)} →{' '}
           {autoPoolEnabled ? '同宿主机富余订阅自动兜底' : '已关闭富余池自动兜底'}；备选接管不改动主绑定，主模型额度恢复后下次自动回切。
         </div>
       </div>
     );
   }
-
-  const visibleRuns = showAllRuns ? runs : runs.slice(0, 12);
 
   const handleSectionTabKeyDown = (
     e: ReactKeyboardEvent<HTMLButtonElement>,
@@ -3060,139 +3013,147 @@ export function AutomationsUsagePage({
     sectionTabRefs.current[next]?.focus();
   };
 
-  const guardImeEnterKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) {
-      if (e.key === 'Enter') e.preventDefault();
-    }
-  };
-
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
+    <div className="cc-auto-shell">
       <div className="cc-so-root">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-          <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
+        <header className="cc-auto-header">
+          <div className="cc-auto-title-wrap">
+            <h1 className="cc-auto-title">
               {embeddedInSecondaryModal ? '定时自动化与自优化' : '定时自动化与用量统计'}
             </h1>
-            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+            <p className="cc-auto-subtitle">
               {embeddedInSecondaryModal
-                ? '云端 Cron 与倒计时调度 · 个人自进化记忆底座 · 隔离沙箱多 Agent 自优化'
-                : '标准 5 段 Cron 与单次倒计时云端调度 · 多平台 Token 与限流趋势统计'}
+                ? '定时调度 · 个人记忆底座 · 沙箱自优化'
+                : 'Cron 与倒计时调度 · 订阅额度与用量统计'}
             </p>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+          <div className="cc-auto-header-controls">
             <div className="cc-so-subtabs" style={{ minWidth: 0 }}>
               <div
                 className="v3-segmented cc-auto-section-tabs"
                 role="tablist"
                 aria-label="自动化与用量分区"
-                style={{ flexWrap: 'wrap', maxWidth: '100%' }}
               >
-              <button
-                ref={(el) => {
-                  sectionTabRefs.current.schedules = el;
-                }}
-                id={`${sectionTabIdPrefix}-tab-schedules`}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'schedules'}
-                aria-controls={`${sectionTabIdPrefix}-panel-schedules`}
-                tabIndex={activeTab === 'schedules' ? 0 : -1}
-                className={activeTab === 'schedules' ? 'active' : ''}
-                onKeyDown={(e) => handleSectionTabKeyDown(e, 'schedules')}
-                onClick={() => handleSelectSectionTab('schedules')}
-              >
-                定时任务 ({autos.length})
-              </button>
-              {!embeddedInSecondaryModal && (
-                <>
-                  <button
-                    ref={(el) => {
-                      sectionTabRefs.current.subscriptions = el;
-                    }}
-                    id={`${sectionTabIdPrefix}-tab-subscriptions`}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'subscriptions'}
-                    aria-controls={`${sectionTabIdPrefix}-panel-subscriptions`}
-                    tabIndex={activeTab === 'subscriptions' ? 0 : -1}
-                    className={activeTab === 'subscriptions' ? 'active' : ''}
-                    onKeyDown={(e) => handleSectionTabKeyDown(e, 'subscriptions')}
-                    onClick={() => handleSelectSectionTab('subscriptions')}
-                  >
-                    订阅额度
-                  </button>
-                  <button
-                    ref={(el) => {
-                      sectionTabRefs.current.usage = el;
-                    }}
-                    id={`${sectionTabIdPrefix}-tab-usage`}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'usage'}
-                    aria-controls={`${sectionTabIdPrefix}-panel-usage`}
-                    tabIndex={activeTab === 'usage' ? 0 : -1}
-                    className={activeTab === 'usage' ? 'active' : ''}
-                    onKeyDown={(e) => handleSectionTabKeyDown(e, 'usage')}
-                    onClick={() => handleSelectSectionTab('usage')}
-                  >
-                    用量统计
-                  </button>
-                </>
-              )}
-              <button
-                ref={(el) => {
-                  sectionTabRefs.current.evolution = el;
-                }}
-                id={`${sectionTabIdPrefix}-tab-evolution`}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'evolution'}
-                aria-controls={`${sectionTabIdPrefix}-panel-evolution`}
-                tabIndex={activeTab === 'evolution' ? 0 : -1}
-                className={activeTab === 'evolution' ? 'active' : ''}
-                onKeyDown={(e) => handleSectionTabKeyDown(e, 'evolution')}
-                onClick={() => handleSelectSectionTab('evolution')}
-              >
-                自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
-              </button>
-              <button
-                ref={(el) => {
-                  sectionTabRefs.current.self_optimize = el;
-                }}
-                id={`${sectionTabIdPrefix}-tab-self_optimize`}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'self_optimize'}
-                aria-controls={`${sectionTabIdPrefix}-panel-self_optimize`}
-                tabIndex={activeTab === 'self_optimize' ? 0 : -1}
-                className={activeTab === 'self_optimize' ? 'active' : ''}
-                onKeyDown={(e) => handleSectionTabKeyDown(e, 'self_optimize')}
-                onClick={() => handleSelectSectionTab('self_optimize')}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  columnGap: 6,
-                  rowGap: 2,
-                  maxWidth: '100%',
-                }}
-              >
-                <span>
-                  CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
-                </span>
-                {pendingApprovalRuns.length > 0 && (
-                  <Badge tone="amber">待审批 {pendingApprovalRuns.length}</Badge>
+                <button
+                  ref={(el) => {
+                    sectionTabRefs.current.schedules = el;
+                  }}
+                  id={`${sectionTabIdPrefix}-tab-schedules`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'schedules'}
+                  aria-controls={`${sectionTabIdPrefix}-panel-schedules`}
+                  tabIndex={activeTab === 'schedules' ? 0 : -1}
+                  className={activeTab === 'schedules' ? 'active' : ''}
+                  onKeyDown={(e) => handleSectionTabKeyDown(e, 'schedules')}
+                  onClick={() => handleSelectSectionTab('schedules')}
+                >
+                  定时任务 ({autos.length})
+                </button>
+                {!embeddedInSecondaryModal && (
+                  <>
+                    <button
+                      ref={(el) => {
+                        sectionTabRefs.current.subscriptions = el;
+                      }}
+                      id={`${sectionTabIdPrefix}-tab-subscriptions`}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'subscriptions'}
+                      aria-controls={`${sectionTabIdPrefix}-panel-subscriptions`}
+                      tabIndex={activeTab === 'subscriptions' ? 0 : -1}
+                      className={activeTab === 'subscriptions' ? 'active' : ''}
+                      onKeyDown={(e) => handleSectionTabKeyDown(e, 'subscriptions')}
+                      onClick={() => handleSelectSectionTab('subscriptions')}
+                    >
+                      订阅额度
+                    </button>
+                    <button
+                      ref={(el) => {
+                        sectionTabRefs.current.usage = el;
+                      }}
+                      id={`${sectionTabIdPrefix}-tab-usage`}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'usage'}
+                      aria-controls={`${sectionTabIdPrefix}-panel-usage`}
+                      tabIndex={activeTab === 'usage' ? 0 : -1}
+                      className={activeTab === 'usage' ? 'active' : ''}
+                      onKeyDown={(e) => handleSectionTabKeyDown(e, 'usage')}
+                      onClick={() => handleSelectSectionTab('usage')}
+                    >
+                      用量统计
+                    </button>
+                  </>
                 )}
-                {pendingReviewRuns.length > 0 && (
-                  <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
-                )}
-              </button>
+                <button
+                  ref={(el) => {
+                    sectionTabRefs.current.evolution = el;
+                  }}
+                  id={`${sectionTabIdPrefix}-tab-evolution`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'evolution'}
+                  aria-controls={`${sectionTabIdPrefix}-panel-evolution`}
+                  tabIndex={activeTab === 'evolution' ? 0 : -1}
+                  className={activeTab === 'evolution' ? 'active' : ''}
+                  onKeyDown={(e) => handleSectionTabKeyDown(e, 'evolution')}
+                  onClick={() => handleSelectSectionTab('evolution')}
+                >
+                  自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
+                </button>
+                <button
+                  ref={(el) => {
+                    sectionTabRefs.current.self_optimize = el;
+                  }}
+                  id={`${sectionTabIdPrefix}-tab-self_optimize`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'self_optimize'}
+                  aria-controls={`${sectionTabIdPrefix}-panel-self_optimize`}
+                  tabIndex={activeTab === 'self_optimize' ? 0 : -1}
+                  className={activeTab === 'self_optimize' ? 'active' : ''}
+                  onKeyDown={(e) => handleSectionTabKeyDown(e, 'self_optimize')}
+                  onClick={() => handleSelectSectionTab('self_optimize')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    columnGap: 6,
+                    rowGap: 2,
+                    maxWidth: '100%',
+                  }}
+                >
+                  <span>
+                    CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
+                  </span>
+                  {pendingApprovalRuns.length > 0 && (
+                    <Badge tone="amber">待审批 {pendingApprovalRuns.length}</Badge>
+                  )}
+                  {pendingReviewRuns.length > 0 && (
+                    <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
+                  )}
+                </button>
+              </div>
             </div>
-            </div>
+            {activeTab === 'schedules' && autos.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant={createOpen ? 'default' : 'primary'}
+                aria-expanded={createOpen}
+                onClick={() => {
+                  setCreateOpen((v) => !v);
+                  if (!createOpen && scheduleDraft) setScheduleDraft(null);
+                }}
+              >
+                {createOpen ? '返回列表' : '+ 新建任务'}
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"
+              variant="ghost"
               loading={refreshing}
               loadingLabel="刷新中…"
               disabled={refreshing || initialLoading}
@@ -3201,7 +3162,7 @@ export function AutomationsUsagePage({
               刷新数据
             </Button>
           </div>
-        </div>
+        </header>
       </div>
 
       {error && (
@@ -3251,952 +3212,354 @@ export function AutomationsUsagePage({
         />
       )}
 
-      {activeTab === 'evolution' && (
-        <div className="cc-so-root">
-          <Card title="个人自进化记忆底座（经验沉淀 · 人类表达缺陷洗炼 · 专属助手养成）">
-            <div style={{ display: 'grid', gap: 10 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: '1 1 260px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong style={{ color: 'var(--ink)' }}>System 1 · 个人自进化记忆底座</strong>
-                    <Badge tone="purple">跨全项目个人助手底座</Badge>
-                    <Badge tone={foundationStatus?.config?.hostOnline !== false ? 'green' : 'amber'}>
-                      {foundationStatus?.config?.hostName
-                        ? `${foundationStatus.config.hostName} ${foundationStatus.config.hostOnline ? '在线' : '离线'}`
-                        : '底座就绪'}
-                    </Badge>
-                    {foundationStatus?.automation && (
-                      <Badge tone={foundationStatus.automation.enabled ? 'purple' : 'default'}>
-                        定时增量洗炼 {foundationStatus.automation.cronExpr}
-                      </Badge>
-                    )}
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-pressed={foundationStatus?.config?.autoRefineEnabled ?? true}
-                      disabled={Boolean(evolutionBusy)}
-                      onClick={async () => {
-                        const nextEnabled = !(foundationStatus?.config?.autoRefineEnabled ?? true);
-                        setEvolutionBusy('toggle-auto-refine');
-                        setError(null);
-                        setNotice(null);
-                        try {
-                          const updated = await learningsApi.updateFoundationExecutor({
-                            autoRefineEnabled: nextEnabled,
-                          });
-                          setFoundationStatus(updated);
-                          setNotice(
-                            nextEnabled
-                              ? '已开启底座定时增量 AI 洗炼（宿主机上线及每小时自动增量采集并洗炼高信号经验）'
-                              : '已暂停底座定时增量 AI 洗炼（仍可手动点击「AI 模型洗炼」）',
-                          );
-                        } catch (err) {
-                          setError(formatUiError(err, '切换自动后台洗炼状态失败'));
-                        } finally {
-                          setEvolutionBusy(null);
-                        }
-                      }}
-                    >
-                      {(foundationStatus?.config?.autoRefineEnabled ?? true)
-                        ? '自动后台洗炼：已开启'
-                        : '自动后台洗炼：已暂停'}
-                    </Button>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--dim)' }}>
-                    持续记录你在所有项目中的日常开发经验与「作为人类表达的简写/隐含意图缺陷」，经独立模型洗炼为你的专属助手画像，也是「CC-AGENT 自优化」系统的底层记忆底座。
-                  </div>
-                  {(foundationStatus?.aiRefinement || residentStatus?.aiDistillation) && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--dim)' }}>
-                      {aiRefiningActive ? (
-                        <Badge tone="purple">
-                          底座 AI 洗炼运行中 ·{' '}
-                          {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.harness}/
-                          {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.model}
-                        </Badge>
-                      ) : (foundationStatus?.aiRefinement?.lastStatus ?? residentStatus?.aiDistillation?.lastStatus) === 'completed' ? (
-                        <Badge tone="green">
-                          最近 AI 洗炼完成 ·{' '}
-                          {formatDateTimeSafe(
-                            foundationStatus?.aiRefinement?.lastRunAt ?? residentStatus?.aiDistillation?.lastRunAt,
-                          )}
-                        </Badge>
-                      ) : (foundationStatus?.aiRefinement?.lastStatus ?? residentStatus?.aiDistillation?.lastStatus) === 'failed' ? (
-                        <Badge tone="amber">最近 AI 洗炼异常（待洗炼物料已保留）</Badge>
-                      ) : null}
-                      {foundationStatus?.config?.lastRefineNote && (
-                        <span>{foundationStatus.config.lastRefineNote}</span>
-                      )}
-                      {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.usedFallback &&
-                        (foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason && (
-                          <span style={{ color: 'var(--amber)' }}>
-                            {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason}
-                          </span>
-                        )}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    loading={evolutionBusy === 'refine-ai'}
-                    loadingLabel="派发 AI 洗炼…"
-                    disabled={Boolean(evolutionBusy) || aiRefiningActive}
-                    onClick={async () => {
-                      setEvolutionBusy('refine-ai');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        const overrideSpec: DistillationExecutorSpec | undefined =
-                          foundExecMode === 'override' && foundModel.trim()
-                            ? {
-                                harness: foundHarness,
-                                channelId: foundChannelId,
-                                model: foundModel.trim(),
-                                effort: foundEffort,
-                              }
-                            : undefined;
-                        const res = await learningsApi.refineFoundationWithAi({
-                          maxBatches: 2,
-                          ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
-                        });
-                        if (res.foundation) setFoundationStatus(res.foundation);
-                        if (res.triggered) {
-                          setNotice(
-                            `已启动底座 AI 语义洗炼（${res.executor?.channelName ? `${res.executor.channelName} · ` : ''}${res.executor?.harness}/${res.executor?.model}，本批 ${res.candidateCount} 条经验与表达物料${res.executor?.usedFallback && res.executor.fallbackReason ? ` · ${res.executor.fallbackReason}` : ''}）`,
-                          );
-                        } else if (res.reason === 'no_pending_episodes') {
-                          setNotice('当前没有待 AI 洗炼的高信号物料（所有有效物料已转化完毕）');
-                        } else if (res.reason === 'already_running') {
-                          setNotice('底座 AI 洗炼会话正在后台运行，完成后自动刷新记忆库');
-                        } else if (res.reason === 'host_offline') {
-                          setError('当前无在线宿主机，无法启动底座 AI 洗炼');
-                        }
-                        await refresh(false);
-                      } catch (err) {
-                        setError(formatUiError(err, '触发底座 AI 语义洗炼失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    AI 模型洗炼
-                    {(foundationStatus?.aiRefinement?.pendingHighSignalCount ??
-                      residentStatus?.aiDistillation?.pendingHighSignalCount ??
-                      episodeCounts.pending) > 0
-                      ? ` (${
-                          foundationStatus?.aiRefinement?.pendingHighSignalCount ??
-                          residentStatus?.aiDistillation?.pendingHighSignalCount ??
-                          episodeCounts.pending
-                        })`
-                      : ''}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    loading={evolutionBusy === 'run-pipeline'}
-                    loadingLabel="清洗洗炼中…"
-                    disabled={Boolean(evolutionBusy)}
-                    onClick={async () => {
-                      setEvolutionBusy('run-pipeline');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        const overrideSpec: DistillationExecutorSpec | undefined =
-                          foundExecMode === 'override' && foundModel.trim()
-                            ? {
-                                harness: foundHarness,
-                                channelId: foundChannelId,
-                                model: foundModel.trim(),
-                                effort: foundEffort,
-                              }
-                            : undefined;
-                        const res = await learningsApi.runPipeline({
-                          includeExternalTranscripts: true,
-                          triggerAiDistill: true,
-                          ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
-                        });
-                        const aiNote = res.aiDistillation?.triggered
-                          ? `；已启动底座 AI 语义洗炼（${res.aiDistillation.executor?.harness}/${res.aiDistillation.executor?.model}${res.aiDistillation.executor?.usedFallback ? ' · 备用订阅兜底' : ''}，批次 ${res.aiDistillation.candidateCount} 条）`
-                          : '';
-                        setNotice(
-                          `历史清洗关联完成：清洗 ${res.stats.cleanedTurnCount} 条对话（剔除噪声 ${res.stats.droppedNoiseCount}、脱敏 ${res.stats.secretsRedactedCount}），关联 ${res.stats.correlatedArcCount} 条因果弧，强化 ${res.updatedLearningCount} 条记忆${aiNote}`,
-                        );
-                        await refresh(false);
-                      } catch (err) {
-                        setError(formatUiError(err, '执行历史对话清洗洗炼失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    运行历史清洗洗炼
-                  </Button>
-                </div>
-              </div>
+      {activeTab === 'evolution' && (() => {
+        const foundationHostId =
+          foundationStatus?.config?.hostId ??
+          activeHosts.find((h) => h.online)?.id ??
+          activeHosts[0]?.id ??
+          null;
+        const foundSubSelect = buildSubscriptionSelectOptions({
+          activeHosts,
+          subscriptionCards,
+          catalogs: effectiveCatalogs,
+          quotas,
+          enabledChannels,
+          currentHostId: foundationHostId,
+          currentHarness: foundHarness,
+          currentChannelId: foundChannelId,
+        });
+        const foundExecSelectValue = foundChannelId
+          ? `channel:${foundChannelId}`
+          : foundSubSelect.usePerHostNative && foundationHostId
+            ? `host:${foundationHostId}::builtin:${foundHarness}`
+            : `builtin:${foundHarness}`;
+        const activeCh = foundChannelId ? channelById.get(foundChannelId) : undefined;
+        const resolvedCat = activeCh
+          ? resolveChannelModels(activeCh, foundModel, effectiveCatalogs, foundationHostId)
+          : resolveHarnessModels(effectiveCatalogs, foundationHostId, foundHarness, foundModel);
 
-              {(() => {
-                const foundationHostId =
-                  foundationStatus?.config?.hostId ??
-                  activeHosts.find((h) => h.online)?.id ??
-                  activeHosts[0]?.id ??
-                  null;
-                const foundSubSelect = buildSubscriptionSelectOptions({
-                  activeHosts,
-                  subscriptionCards,
-                  catalogs: effectiveCatalogs,
-                  quotas,
-                  enabledChannels,
-                  currentHostId: foundationHostId,
-                  currentHarness: foundHarness,
-                  currentChannelId: foundChannelId,
+        const applyFoundationExecChange = async (
+          nextHarness: HarnessKind,
+          nextChannelId: string | null,
+          nextModel: string,
+          nextEffort: string,
+          overrideHostId?: string | null,
+        ) => {
+          const targetHost = overrideHostId !== undefined ? overrideHostId : foundationHostId;
+          setFoundHarness(nextHarness);
+          setFoundChannelId(nextChannelId);
+          setFoundModel(nextModel);
+          setFoundEffort(nextEffort);
+          if (foundExecMode === 'override' && overrideHostId === undefined) return;
+          setEvolutionBusy('update-foundation-primary');
+          setError(null);
+          setNotice(null);
+          try {
+            const updated = await learningsApi.updateFoundationExecutor({
+              hostId: targetHost,
+              harness: nextHarness,
+              channelId: nextChannelId,
+              model: nextModel,
+              effort: nextEffort,
+            });
+            setFoundationStatus(updated);
+            const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
+            const hostLabel = targetHost
+              ? activeHosts.find((h) => h.id === targetHost)?.name
+              : null;
+            setNotice(
+              `已保存自进化底座洗炼模型：${hostLabel ? `[${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${nextHarness}/${nextModel} (${nextEffort})（独立于 CC-AGENT 自优化管家）`,
+            );
+          } catch (err) {
+            setError(formatUiError(err, '保存自进化底座洗炼模型失败'));
+          } finally {
+            setEvolutionBusy(null);
+          }
+        };
+
+        return (
+          <EvolutionFoundationPanel
+            learnings={learnings}
+            episodes={episodes}
+            episodeCounts={episodeCounts}
+            foundationStatus={foundationStatus}
+            residentStatus={residentStatus}
+            projects={projects}
+            activeHosts={activeHosts}
+            quotas={quotas}
+            effectiveCatalogs={effectiveCatalogs}
+            channelById={channelById}
+            aiRefiningActive={aiRefiningActive}
+            evolutionBusy={evolutionBusy}
+            selfOptLearningOpBusy={selfOptBusy.learningOp}
+            foundationFilter={foundationFilter}
+            onChangeFoundationFilter={setFoundationFilter}
+            foundExecMode={foundExecMode}
+            onChangeFoundExecMode={setFoundExecMode}
+            foundHarness={foundHarness}
+            foundChannelId={foundChannelId}
+            foundModel={foundModel}
+            foundEffort={foundEffort}
+            foundSubSelectOptions={foundSubSelect.options}
+            foundExecSelectValue={foundExecSelectValue}
+            foundationHostId={foundationHostId}
+            onToggleAutoRefine={async () => {
+              const nextEnabled = !(foundationStatus?.config?.autoRefineEnabled ?? true);
+              setEvolutionBusy('toggle-auto-refine');
+              setError(null);
+              setNotice(null);
+              try {
+                const updated = await learningsApi.updateFoundationExecutor({
+                  autoRefineEnabled: nextEnabled,
                 });
-                const foundExecSelectValue = foundChannelId
-                  ? `channel:${foundChannelId}`
-                  : foundSubSelect.usePerHostNative && foundationHostId
-                    ? `host:${foundationHostId}::builtin:${foundHarness}`
-                    : `builtin:${foundHarness}`;
-                const activeCh = foundChannelId ? channelById.get(foundChannelId) : undefined;
-                const resolvedCat = activeCh
-                  ? resolveChannelModels(activeCh, foundModel, effectiveCatalogs, foundationHostId)
-                  : resolveHarnessModels(effectiveCatalogs, foundationHostId, foundHarness, foundModel);
-                const exactHostCat =
-                  !activeCh && foundationHostId
-                    ? effectiveCatalogs.find(
-                        (c) => c.hostId === foundationHostId && c.harness === foundHarness,
-                      )
+                setFoundationStatus(updated);
+                setNotice(
+                  nextEnabled
+                    ? '已开启底座定时增量 AI 洗炼（宿主机上线及每小时自动增量采集并洗炼高信号经验）'
+                    : '已暂停底座定时增量 AI 洗炼（仍可手动点击「AI 模型洗炼」）',
+                );
+              } catch (err) {
+                setError(formatUiError(err, '切换自动后台洗炼状态失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onRefineWithAi={async () => {
+              setEvolutionBusy('refine-ai');
+              setError(null);
+              setNotice(null);
+              try {
+                const overrideSpec: DistillationExecutorSpec | undefined =
+                  foundExecMode === 'override' && foundModel.trim()
+                    ? {
+                        harness: foundHarness,
+                        channelId: foundChannelId,
+                        model: foundModel.trim(),
+                        effort: foundEffort,
+                      }
                     : undefined;
-                const installedPeerHost =
-                  !activeCh && exactHostCat?.installed === false
-                    ? activeHosts.find(
-                        (h) =>
-                          h.id !== foundationHostId &&
-                          effectiveCatalogs.some(
-                            (c) => c.hostId === h.id && c.harness === foundHarness && c.installed,
-                          ),
-                      )
-                    : undefined;
-                const modelOptions = resolvedCat.models.map((m) => ({
-                  value: m.id,
-                  label: formatModelOptionLabel(m),
-                }));
-                if (foundModel && !modelOptions.some((o) => o.value === foundModel)) {
-                  modelOptions.unshift({ value: foundModel, label: `◎ ${foundModel}` });
+                const res = await learningsApi.refineFoundationWithAi({
+                  maxBatches: 2,
+                  ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
+                });
+                if (res.foundation) setFoundationStatus(res.foundation);
+                if (res.triggered) {
+                  setNotice(
+                    `已启动底座 AI 语义洗炼（${res.executor?.channelName ? `${res.executor.channelName} · ` : ''}${res.executor?.harness}/${res.executor?.model}，本批 ${res.candidateCount} 条经验与表达物料${res.executor?.usedFallback && res.executor.fallbackReason ? ` · ${res.executor.fallbackReason}` : ''}）`,
+                  );
+                } else if (res.reason === 'no_pending_episodes') {
+                  setNotice('当前没有待 AI 洗炼的高信号物料（所有有效物料已转化完毕）');
+                } else if (res.reason === 'already_running') {
+                  setNotice('底座 AI 洗炼会话正在后台运行，完成后自动刷新记忆库');
+                } else if (res.reason === 'host_offline') {
+                  setError('当前无在线宿主机，无法启动底座 AI 洗炼');
                 }
-                const availableEfforts = resolvedCat.effortsForModel(foundModel || resolvedCat.defaultModel);
-                const resolvedEfforts = availableEfforts.length > 0 ? availableEfforts : ['low', 'medium', 'high'];
-                const singleFixedEffort = resolvedEfforts.length === 1;
-                const effortOptions = resolvedEfforts.map((e) => {
-                  const baseLabel = EFFORT_LABELS[e] || e;
-                  return {
-                    value: e,
-                    label: singleFixedEffort ? `${baseLabel} (固定)` : baseLabel,
-                  };
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, '触发底座 AI 语义洗炼失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onRunPipeline={async () => {
+              setEvolutionBusy('run-pipeline');
+              setError(null);
+              setNotice(null);
+              try {
+                const overrideSpec: DistillationExecutorSpec | undefined =
+                  foundExecMode === 'override' && foundModel.trim()
+                    ? {
+                        harness: foundHarness,
+                        channelId: foundChannelId,
+                        model: foundModel.trim(),
+                        effort: foundEffort,
+                      }
+                    : undefined;
+                const res = await learningsApi.runPipeline({
+                  includeExternalTranscripts: true,
+                  triggerAiDistill: true,
+                  ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
                 });
-
-                const matchingQuota = quotas.find((q) => {
-                  if (foundationHostId && q.hostId !== foundationHostId) return false;
-                  if (foundChannelId) return q.modelKey === `channel:${foundChannelId}`;
-                  if (foundHarness === 'antigravity') {
-                    const poolKey = /(?:claude|gpt)/i.test(foundModel) ? 'claude-gpt-models' : 'gemini-models';
-                    return q.harness === 'antigravity' && q.modelKey === poolKey;
-                  }
-                  return q.harness === foundHarness && !q.modelKey.startsWith('channel:');
-                });
-                const selectedQuotaExhausted =
-                  Boolean(matchingQuota) &&
-                  (matchingQuota?.status === 'exhausted' || (matchingQuota?.usedPercent ?? 0) >= 95);
-
-                const applyFoundationExecChange = async (
-                  nextHarness: HarnessKind,
-                  nextChannelId: string | null,
-                  nextModel: string,
-                  nextEffort: string,
-                  overrideHostId?: string | null,
-                ) => {
-                  const targetHost = overrideHostId !== undefined ? overrideHostId : foundationHostId;
-                  setFoundHarness(nextHarness);
-                  setFoundChannelId(nextChannelId);
-                  setFoundModel(nextModel);
-                  setFoundEffort(nextEffort);
-                  if (foundExecMode === 'override' && overrideHostId === undefined) return;
-                  setEvolutionBusy('update-foundation-primary');
+                const aiNote = res.aiDistillation?.triggered
+                  ? `；已启动底座 AI 语义洗炼（${res.aiDistillation.executor?.harness}/${res.aiDistillation.executor?.model}${res.aiDistillation.executor?.usedFallback ? ' · 备用订阅兜底' : ''}，批次 ${res.aiDistillation.candidateCount} 条）`
+                  : '';
+                setNotice(
+                  `历史清洗关联完成：清洗 ${res.stats.cleanedTurnCount} 条对话（剔除噪声 ${res.stats.droppedNoiseCount}、脱敏 ${res.stats.secretsRedactedCount}），关联 ${res.stats.correlatedArcCount} 条因果弧，强化 ${res.updatedLearningCount} 条记忆${aiNote}`,
+                );
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, '执行历史对话清洗洗炼失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onSyncLiveModels={(hostId, chId) =>
+              void handleSyncLiveModels({ hostId, channelId: chId })
+            }
+            onSelectFoundationExecutorRaw={(raw) => {
+              const parsed = parseExecutorSelectValue(raw, foundationHostId);
+              if (parsed.kind === 'channel') {
+                const ch = channelById.get(parsed.channelId);
+                if (ch) {
+                  const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, foundationHostId);
+                  void applyFoundationExecChange(
+                    ch.carrierHarness,
+                    ch.id,
+                    cat.defaultModel || foundModel,
+                    cat.defaultEffort || 'high',
+                  );
+                }
+              } else {
+                const nextH = parsed.harness;
+                const nextHostId = parsed.hostId ?? foundationHostId;
+                const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
+                void applyFoundationExecChange(
+                  nextH,
+                  null,
+                  cat.defaultModel || foundModel,
+                  cat.defaultEffort || 'high',
+                  nextHostId && nextHostId !== foundationHostId ? nextHostId : undefined,
+                );
+              }
+            }}
+            onApplyFoundationExecChange={(h, c, m, e, overrideHostId) =>
+              void applyFoundationExecChange(h, c, m, e, overrideHostId)
+            }
+            onPromoteCrossProject={async () => {
+              setEvolutionBusy('promote-cross');
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.promoteCrossProject();
+                setNotice(
+                  res.promotedCount > 0
+                    ? `已跨项目晋升 ${res.promotedCount} 条同构经验至全局自进化底座并同步至宿主机 ~/.agents/`
+                    : '当前暂无新增跨 ≥2 个项目验证同构的待晋升规则',
+                );
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, '执行跨项目共性晋升失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onRecomputeRoutingPriors={async () => {
+              setEvolutionBusy('recompute-routing');
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.recomputeRoutingPriors(
+                  foundationStatus?.config?.hostId ?? undefined,
+                );
+                setNotice(
+                  `已重算个人跨引擎胜率（采集跨引擎救场 ${res.harvested.rescueHarvested} 条、黄金一次过 ${res.harvested.goldenHarvested} 条，共 ${res.priors.length} 项路由先验）`,
+                );
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, '重算跨引擎路由先验失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onDistillNow={async () => {
+              setEvolutionBusy('distill-now');
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.distillNow({ notifyResident: false });
+                setNotice(
+                  `已归并 ${res.processedCount} 条待处理操作物料，强化 ${res.updatedLearningCount} 条记忆`,
+                );
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, '归并待处理物料失败'));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onApplySingleLearning={async (item) => {
+              setEvolutionBusy(`apply:${item.id}`);
+              setError(null);
+              setNotice(null);
+              try {
+                const applied = await learningsApi.apply(item.id);
+                if (applied.sync && applied.sync.writtenToHost === false) {
+                  setNotice(
+                    `已批准云端生效「${item.title}」，当前宿主机离线（重连后自动同步至 ~/.agents/）`,
+                  );
+                } else {
+                  setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
+                }
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, `应用「${item.title}」失败`));
+              } finally {
+                setEvolutionBusy(null);
+              }
+            }}
+            onBatchLearningAction={(ids, action) => handleBatchLearningAction(ids, action, 'global')}
+            renderRotationChain={() =>
+              renderRotationChainSection({
+                systemKey: 'foundation',
+                systemLabel: '自进化底座',
+                hostId: foundationHostId,
+                primary: {
+                  hostId: foundationHostId,
+                  harness: foundHarness,
+                  channelId: foundChannelId,
+                  model: foundModel || resolvedCat.defaultModel,
+                },
+                chain: foundationStatus?.rotationChain,
+                busy: evolutionBusy === 'update-foundation-chain',
+                onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
+                  const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
+                    ...(item.hostId
+                      ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
+                      : {}),
+                    harness: item.harness,
+                    channelId: item.channelId ?? null,
+                    channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
+                    model: item.model,
+                    effort: item.effort || 'high',
+                  }));
+                  setFoundationStatus((prev) =>
+                    prev && prev.rotationChain
+                      ? {
+                          ...prev,
+                          rotationChain: {
+                            ...prev.rotationChain,
+                            fallbackExecutors: optimisticSlots,
+                            autoPoolFallbackEnabled,
+                          },
+                        }
+                      : prev,
+                  );
+                  setEvolutionBusy('update-foundation-chain');
                   setError(null);
                   setNotice(null);
                   try {
                     const updated = await learningsApi.updateFoundationExecutor({
-                      hostId: targetHost,
-                      harness: nextHarness,
-                      channelId: nextChannelId,
-                      model: nextModel,
-                      effort: nextEffort,
+                      fallbackExecutors,
+                      autoPoolFallbackEnabled,
                     });
                     setFoundationStatus(updated);
-                    const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
-                    const hostLabel = targetHost
-                      ? activeHosts.find((h) => h.id === targetHost)?.name
-                      : null;
                     setNotice(
-                      `已保存自进化底座洗炼模型：${hostLabel ? `[${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${nextHarness}/${nextModel} (${nextEffort})（独立于 CC-AGENT 自优化管家）`,
+                      `已更新自进化底座轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
                     );
                   } catch (err) {
-                    setError(formatUiError(err, '保存自进化底座洗炼模型失败'));
+                    setError(formatUiError(err, '保存自进化底座轮转备选链失败'));
                   } finally {
                     setEvolutionBusy(null);
                   }
-                };
-
-                return (
-                  <div
-                    style={{
-                      display: 'grid',
-                      gap: 8,
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                          自进化底座洗炼模型
-                        </span>
-                        <Badge tone="default">共 {modelOptions.length} 个可选模型</Badge>
-                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          {foundExecMode === 'bind'
-                            ? '专门负责洗炼全项目开发经验与人类表达缺陷，独立于 CC-AGENT 自优化管家，配额耗尽自动兜底'
-                            : '仅对下次「AI 模型洗炼 / 运行历史清洗洗炼」临时生效，不改动底座绑定'}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          loading={evolutionBusy === 'sync-live-models'}
-                          loadingLabel="同步模型中…"
-                          disabled={Boolean(evolutionBusy)}
-                          onClick={() =>
-                            void handleSyncLiveModels({
-                              hostId: foundationHostId,
-                              channelId: foundChannelId,
-                            })
-                          }
-                        >
-                          刷新实时模型
-                        </Button>
-                        <div className="v3-segmented cc-so-subtabs" role="group" aria-label="底座洗炼模型生效模式">
-                          <button
-                            type="button"
-                            className={foundExecMode === 'bind' ? 'active' : ''}
-                            aria-pressed={foundExecMode === 'bind'}
-                            onClick={() => setFoundExecMode('bind')}
-                          >
-                            持久化绑定底座
-                          </button>
-                          <button
-                            type="button"
-                            className={foundExecMode === 'override' ? 'active' : ''}
-                            aria-pressed={foundExecMode === 'override'}
-                            onClick={() => setFoundExecMode('override')}
-                          >
-                            仅本次临时改选
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))',
-                        gap: 8,
-                        minWidth: 0,
-                      }}
-                    >
-                      {activeHosts.length > 1 && (
-                        <StudioSelect
-                          ariaLabel="选择自进化底座运行宿主机"
-                          value={foundationHostId ?? ''}
-                          disabled={evolutionBusy === 'update-foundation-primary'}
-                          onChange={(nextHostId) => {
-                            void applyFoundationExecChange(
-                              foundHarness,
-                              foundChannelId,
-                              foundModel || resolvedCat.defaultModel,
-                              foundEffort,
-                              nextHostId || null,
-                            );
-                          }}
-                          options={activeHosts.map((h) => ({
-                            value: h.id,
-                            label: `${h.name}${h.online ? ' · 在线' : ' · 离线'}`,
-                          }))}
-                        />
-                      )}
-                      <StudioSelect
-                        ariaLabel="选择自进化底座洗炼执行器"
-                        value={foundExecSelectValue}
-                        disabled={evolutionBusy === 'update-foundation-primary'}
-                        searchable
-                        searchPlaceholder="搜索主机、Antigravity、Codex、Droid 订阅…"
-                        onChange={(raw) => {
-                          const parsed = parseExecutorSelectValue(raw, foundationHostId);
-                          if (parsed.kind === 'channel') {
-                            const ch = channelById.get(parsed.channelId);
-                            if (ch) {
-                              const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, foundationHostId);
-                              void applyFoundationExecChange(
-                                ch.carrierHarness,
-                                ch.id,
-                                cat.defaultModel || foundModel,
-                                cat.defaultEffort || 'high',
-                              );
-                            }
-                          } else {
-                            const nextH = parsed.harness;
-                            const nextHostId = parsed.hostId ?? foundationHostId;
-                            const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
-                            void applyFoundationExecChange(
-                              nextH,
-                              null,
-                              cat.defaultModel || foundModel,
-                              cat.defaultEffort || 'high',
-                              nextHostId && nextHostId !== foundationHostId ? nextHostId : undefined,
-                            );
-                          }
-                        }}
-                        options={foundSubSelect.options}
-                      />
-                      <StudioSelect
-                        ariaLabel="选择自进化底座洗炼模型"
-                        value={foundModel || resolvedCat.defaultModel}
-                        disabled={evolutionBusy === 'update-foundation-primary' || modelOptions.length === 0}
-                        searchable
-                        allowCustomValue
-                        searchPlaceholder="搜索模型 ID 或名称（支持直接输入新模型 ID）…"
-                        onChange={(nextModel) => {
-                          const effList = resolvedCat.effortsForModel(nextModel);
-                          const nextEff = effList.includes(foundEffort)
-                            ? foundEffort
-                            : effList.includes('high')
-                              ? 'high'
-                              : effList[effList.length - 1] || 'high';
-                          void applyFoundationExecChange(foundHarness, foundChannelId, nextModel, nextEff);
-                        }}
-                        options={modelOptions}
-                      />
-                      <StudioSelect
-                        ariaLabel="选择自进化底座洗炼思考档位"
-                        value={effortOptions.some((o) => o.value === foundEffort) ? foundEffort : effortOptions[0]?.value || 'high'}
-                        disabled={evolutionBusy === 'update-foundation-primary' || singleFixedEffort}
-                        onChange={(nextEffort) => {
-                          void applyFoundationExecChange(
-                            foundHarness,
-                            foundChannelId,
-                            foundModel || resolvedCat.defaultModel,
-                            nextEffort,
-                          );
-                        }}
-                        options={effortOptions}
-                      />
-                    </div>
-
-                    {installedPeerHost && (
-                      <FieldHint tone="warn">
-                        <span>
-                          当前宿主机未安装 {foundHarness.toUpperCase()} CLI，但 {installedPeerHost.name}{' '}
-                          {installedPeerHost.online ? '在线且已安装' : '已安装'}。
-                        </span>{' '}
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={Boolean(evolutionBusy)}
-                          onClick={() =>
-                            void applyFoundationExecChange(
-                              foundHarness,
-                              foundChannelId,
-                              foundModel || resolvedCat.defaultModel,
-                              foundEffort,
-                              installedPeerHost.id,
-                            )
-                          }
-                        >
-                          切换宿主机至 {installedPeerHost.name}
-                        </Button>
-                      </FieldHint>
-                    )}
-
-                    {selectedQuotaExhausted && (
-                      <FieldHint>
-                        当前所选订阅配额已满（{Math.round(matchingQuota?.usedPercent ?? 100)}%），触发 AI 洗炼时将按下方轮转备选链自动切换兜底，不改动主绑定配置。
-                      </FieldHint>
-                    )}
-
-                    {renderRotationChainSection({
-                      systemKey: 'foundation',
-                      systemLabel: '自进化底座',
-                      hostId: foundationHostId,
-                      primary: {
-                        hostId: foundationHostId,
-                        harness: foundHarness,
-                        channelId: foundChannelId,
-                        model: foundModel || resolvedCat.defaultModel,
-                      },
-                      chain: foundationStatus?.rotationChain,
-                      busy: evolutionBusy === 'update-foundation-chain',
-                      onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
-                        const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
-                          ...(item.hostId
-                            ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
-                            : {}),
-                          harness: item.harness,
-                          channelId: item.channelId ?? null,
-                          channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
-                          model: item.model,
-                          effort: item.effort || 'high',
-                        }));
-                        setFoundationStatus((prev) =>
-                          prev && prev.rotationChain
-                            ? {
-                                ...prev,
-                                rotationChain: {
-                                  ...prev.rotationChain,
-                                  fallbackExecutors: optimisticSlots,
-                                  autoPoolFallbackEnabled,
-                                },
-                              }
-                            : prev,
-                        );
-                        setEvolutionBusy('update-foundation-chain');
-                        setError(null);
-                        setNotice(null);
-                        try {
-                          const updated = await learningsApi.updateFoundationExecutor({
-                            fallbackExecutors,
-                            autoPoolFallbackEnabled,
-                          });
-                          setFoundationStatus(updated);
-                          setNotice(
-                            `已更新自进化底座轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
-                          );
-                        } catch (err) {
-                          setError(formatUiError(err, '保存自进化底座轮转备选链失败'));
-                        } finally {
-                          setEvolutionBusy(null);
-                        }
-                      },
-                    })}
-                  </div>
-                );
-              })()}
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 120px), 1fr))',
-                  gap: 8,
-                  paddingTop: 4,
-                  borderTop: '1px solid var(--hair)',
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>个人风格习惯</div>
-                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
-                    {foundationStatus?.globalCounts?.personaStyle ??
-                      learnings.filter((l) => l.status === 'applied' && l.category === 'persona_style').length}
-                  </strong>
-                </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>人类表达缺陷转译</div>
-                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
-                    {foundationStatus?.globalCounts?.expressionDefect ??
-                      learnings.filter((l) => l.status === 'applied' && l.category === 'expression_defect').length}
-                  </strong>
-                </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>工程盲区护栏</div>
-                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
-                    {foundationStatus?.globalCounts?.defectGuardrail ??
-                      learnings.filter((l) => l.status === 'applied' && l.category === 'defect_guardrail').length}
-                  </strong>
-                </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>跨项目全局技能</div>
-                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
-                    {foundationStatus?.globalCounts?.portableSkill ??
-                      learnings.filter((l) => l.status === 'applied' && l.category === 'portable_skill').length}
-                  </strong>
-                </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
-                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>清洗关联物料</div>
-                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
-                    {episodeCounts.total || foundationStatus?.episodeCounts?.total || 0}
-                    <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--dim)', marginLeft: 4 }}>
-                      (待洗炼 {episodeCounts.pending || foundationStatus?.episodeCounts?.pending || 0})
-                    </span>
-                  </strong>
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--well)',
-                  border: '1px solid var(--hair)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
-                  <Badge tone="purple">
-                    首轮核心槽位 {foundationStatus?.slotBudget?.turn1CoreUsed ?? 0}/{foundationStatus?.slotBudget?.turn1CoreMax ?? 14}
-                  </Badge>
-                  <Badge tone="blue">
-                    领域动态挂载 {foundationStatus?.slotBudget?.domainTriggeredCount ?? 0}
-                  </Badge>
-                  <Badge tone="default">
-                    按需全局技能 {foundationStatus?.slotBudget?.onDemandSkillCount ?? 0}
-                  </Badge>
-                  <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                    防 SkillFlow 碎片化：超额规则自动按领域动态挂载，低效用条目自动降级
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    loading={evolutionBusy === 'promote-cross'}
-                    loadingLabel="扫描晋升中…"
-                    disabled={Boolean(evolutionBusy)}
-                    onClick={async () => {
-                      setEvolutionBusy('promote-cross');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        const res = await learningsApi.promoteCrossProject();
-                        setNotice(
-                          res.promotedCount > 0
-                            ? `已跨项目晋升 ${res.promotedCount} 条同构经验至全局自进化底座并同步至宿主机 ~/.agents/`
-                            : '当前暂无新增跨 ≥2 个项目验证同构的待晋升规则',
-                        );
-                        await refresh(false);
-                      } catch (err) {
-                        setError(formatUiError(err, '执行跨项目共性晋升失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    跨项目共性晋升
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    loading={evolutionBusy === 'recompute-routing'}
-                    loadingLabel="重算中…"
-                    disabled={Boolean(evolutionBusy)}
-                    onClick={async () => {
-                      setEvolutionBusy('recompute-routing');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        const res = await learningsApi.recomputeRoutingPriors(foundationStatus?.config?.hostId ?? undefined);
-                        setNotice(
-                          `已重算个人跨引擎胜率（采集跨引擎救场 ${res.harvested.rescueHarvested} 条、黄金一次过 ${res.harvested.goldenHarvested} 条，共 ${res.priors.length} 项路由先验）`,
-                        );
-                        await refresh(false);
-                      } catch (err) {
-                        setError(formatUiError(err, '重算跨引擎路由先验失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    刷新跨引擎胜率
-                  </Button>
-                </div>
-              </div>
-
-              {(foundationStatus?.routingPriors?.length ?? 0) > 0 && (
-                <details
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    background: 'var(--well)',
-                    border: '1px solid var(--hair)',
-                    fontSize: 12,
-                  }}
-                >
-                  <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' }}>
-                    个人跨引擎胜率与路由先验 — MGM 图式对比 ({foundationStatus!.routingPriors!.length} 项)
-                  </summary>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
-                      gap: 6,
-                      marginTop: 8,
-                      minWidth: 0,
-                    }}
-                  >
-                    {foundationStatus!.routingPriors!.slice(0, 6).map((rp) => (
-                      <div
-                        key={rp.id}
-                        style={{
-                          padding: '7px 9px',
-                          borderRadius: 6,
-                          background: 'var(--raised)',
-                          border: '1px solid var(--hair)',
-                          display: 'grid',
-                          gap: 3,
-                          minWidth: 0,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                          <Badge tone="blue">{TASK_DOMAIN_LABELS[rp.taskDomain] || rp.taskDomain}</Badge>
-                          <Badge tone={rp.compositeScore >= 0.6 ? 'green' : 'default'}>
-                            综合 {Math.round(rp.compositeScore * 100)}%
-                          </Badge>
-                        </div>
-                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink)' }}>
-                          {rp.channelName ? `${rp.channelName} · ` : ''}
-                          {rp.harness}/{rp.model}
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--dim)' }}>
-                          样本 {rp.sampleCount} · 一次通过 {Math.round(rp.oneShotSuccessRate * 100)}% · 救场胜率 {Math.round(rp.switchInWinRate * 100)}%
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-
-              {(foundationStatus?.recentRuns?.length ?? 0) > 0 && (
-                <div
-                  style={{
-                    display: 'grid',
-                    gap: 6,
-                    paddingTop: 6,
-                    borderTop: '1px solid var(--hair)',
-                    fontSize: 12,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>近期底座定时洗炼记录</span>
-                    <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-                      累计调度：{foundationStatus?.automation?.runCount ?? 0} 次
-                    </span>
-                  </div>
-                  <div style={{ display: 'grid', gap: 4 }}>
-                    {foundationStatus!.recentRuns!.slice(0, 4).map((run) => (
-                      <div
-                        key={run.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: 6,
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          background: 'var(--well)',
-                          border: '1px solid var(--hair)',
-                          fontSize: 11.5,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                          <Badge
-                            tone={
-                              run.status === 'woken' || run.status === 'dispatched' || run.status === 'healthy_running'
-                                ? 'green'
-                                : run.status === 'failed'
-                                  ? 'red'
-                                  : 'default'
-                            }
-                          >
-                            {formatRunStatus(run.status)}
-                          </Badge>
-                          <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                            {run.note || run.id}
-                          </span>
-                        </div>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                          {formatDateTimeSafe(run.triggeredAt)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  paddingTop: 6,
-                  borderTop: '1px solid var(--hair)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Badge tone="green">全项目自动注入</Badge>
-                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                    已自动覆盖全部现有项目（
-                    {foundationStatus?.autoInjectedProjectCount ??
-                      projects.filter((p) => !p.id.startsWith('proj_chat_')).length}{' '}
-                    个）及后续新建/自动发现项目，无需手动选择：主会话首轮自动挂载个人风格、人类表达意图转译与盲区护栏，宿主机全局{' '}
-                    <code className="mono">~/.agents/</code> 实时同步，无{' '}
-                    <code className="mono">AGENTS.md</code> 的新项目自动初始化三端规范（绝不覆盖已有自定义规范）。
-                  </span>
-                </div>
-              </div>
-            </div>
-          </Card>
-
-          <Card
-            title={`个人自进化底座记忆库：个人风格 · 人类表达转译 · 盲区护栏 · 跨项目技能 (${learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})`}
-          >
-            <FoundationLearningsList
-              learnings={learnings}
-              filter={foundationFilter}
-              busyKey={evolutionBusy ?? (selfOptBusy.learningOp ? `selfopt:${selfOptBusy.learningOp}` : null)}
-              onChangeFilter={setFoundationFilter}
-              onApplySingle={async (item) => {
-                setEvolutionBusy(`apply:${item.id}`);
-                setError(null);
-                setNotice(null);
-                try {
-                  const applied = await learningsApi.apply(item.id);
-                  if (applied.sync && applied.sync.writtenToHost === false) {
-                    setNotice(
-                      `已批准云端生效「${item.title}」，当前宿主机离线（重连后自动同步至 ~/.agents/）`,
-                    );
-                  } else {
-                    setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
-                  }
-                  await refresh(false);
-                } catch (err) {
-                  setError(formatUiError(err, `应用「${item.title}」失败`));
-                } finally {
-                  setEvolutionBusy(null);
-                }
-              }}
-              onBatchAction={(ids, action) => handleBatchLearningAction(ids, action, 'global')}
-              renderArchiveButton={renderLearningArchiveButton}
-              renderRevisionsSection={renderLearningRevisionsSection}
-            />
-          </Card>
-
-          <Card title={`全项目日常清洗关联物料流 (${episodeCounts.total})`}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                你在任意项目中的纠偏、插队（Steer）、回滚（Rewind）与驳回都会经脱敏清洗并关联为因果弧，喂养自进化底座模型洗炼
-              </span>
-              {episodeCounts.pending > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  loading={evolutionBusy === 'distill-now'}
-                  loadingLabel="归并中…"
-                  disabled={Boolean(evolutionBusy)}
-                  onClick={async () => {
-                    setEvolutionBusy('distill-now');
-                    setError(null);
-                    setNotice(null);
-                    try {
-                      const res = await learningsApi.distillNow({ notifyResident: false });
-                      setNotice(
-                        `已归并 ${res.processedCount} 条待处理操作物料，强化 ${res.updatedLearningCount} 条记忆`,
-                      );
-                      await refresh(false);
-                    } catch (err) {
-                      setError(formatUiError(err, '归并待处理物料失败'));
-                    } finally {
-                      setEvolutionBusy(null);
-                    }
-                  }}
-                >
-                  快速规则归并 ({episodeCounts.pending})
-                </Button>
-              )}
-            </div>
-            {episodes.length === 0 ? (
-              <StatePanel
-                variant="empty"
-                title="暂无已采集操作物料"
-                description="点击上方「运行历史清洗洗炼」导入历史对话，或继续日常开发即自动积累。"
-              />
-            ) : (
-              <details open={episodes.length <= 8}>
-                <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dim)', marginBottom: 6 }}>
-                  查看近期清洗关联因果弧（展示最新 {episodes.length} 条）
-                </summary>
-                <div style={{ display: 'grid', gap: 6 }}>
-                  {episodes.slice(0, 20).map((ep) => (
-                    <div
-                      key={ep.id}
-                      style={{
-                        display: 'grid',
-                        gap: 3,
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--well)',
-                        border: '1px solid var(--hair)',
-                        fontSize: 12,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <Badge tone={ep.scopeHint === 'global' ? 'purple' : 'blue'}>
-                          {ep.scopeHint === 'global' ? '全局信号' : '项目信号'}
-                        </Badge>
-                        <Badge tone={ep.status === 'distilled' ? 'green' : 'amber'}>
-                          {ep.status === 'distilled' ? '已转化为记忆' : ep.status === 'skipped' ? '已跳过' : '待洗炼'}
-                        </Badge>
-                        <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                          {ep.signalType} · 权重 {ep.signalWeight} · {ep.clusterKey}
-                        </code>
-                      </div>
-                      <div className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                        {ep.userExcerpt}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-          </Card>
-        </div>
-      )}
+                },
+              })
+            }
+            renderArchiveButton={renderLearningArchiveButton}
+            renderRevisionsSection={renderLearningRevisionsSection}
+            formatRunStatus={formatRunStatus}
+          />
+        );
+      })()}
 
       {activeTab === 'self_optimize' && (() => {
         if (!optProjectAvailable) {
@@ -5034,751 +4397,175 @@ export function AutomationsUsagePage({
       })()}
 
       {activeTab === 'schedules' && (
-        <div className="cc-so-root">
-          <details
-            className="cc-card cc-auto-create-details"
-            open={createOpen}
-            onToggle={(e) => setCreateOpen(e.currentTarget.open)}
-          >
-            <summary className="cc-auto-create-summary">
-              <div>
-                <strong>新建定时自动化</strong>
-                <span>支持 Cron 周期任务、云端防停守护与单次倒计时唤醒</span>
-              </div>
-              <span className="cc-auto-create-toggle-pill">
-                {createOpen ? '收起配置' : '+ 配置'}
-              </span>
-            </summary>
-            <form
-              noValidate
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (busyKey !== null || !name.trim()) return;
-                void handleCreate();
-              }}
-              style={{ display: 'grid', gap: 12, marginTop: 12 }}
-            >
-              <div className="cc-auto-fields-grid" style={{ alignItems: 'start' }}>
-                <div className="cc-field">
-                  <span className="cc-label">自动化模式</span>
-                  <StudioSelect
-                    ariaLabel="选择自动化模式"
-                    value={mode}
-                    onChange={(raw) => {
-                      const next = raw as CreateAutomationMode;
-                      const wasDefaultCron = Object.values(DEFAULT_CRON_BY_MODE).includes(cronExpr.trim());
-                      setMode(next);
-                      setFormError(null);
-                      if (next === 'watchdog_task') {
-                        setTriggerKind('cron');
-                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.watchdog_task);
-                        setOfflinePolicy('skip');
-                      } else if (next === 'wake_task') {
-                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.wake_task);
-                        setOfflinePolicy('skip');
-                      } else if (next === 'backlog_drain') {
-                        setTriggerKind('cron');
-                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.backlog_drain);
-                        setOfflinePolicy('queue');
-                        const nonChatFallback = projects.find((p) => !p.id.startsWith('proj_chat_'))?.id;
-                        const defaultOptPid =
-                          (selectedOptProjectId && !selectedOptProjectId.startsWith('proj_chat_')
-                            ? selectedOptProjectId
-                            : null) ||
-                          (selfOptStatus?.project?.id && !selfOptStatus.project.id.startsWith('proj_chat_')
-                            ? selfOptStatus.project.id
-                            : null) ||
-                          nonChatFallback;
-                        if (defaultOptPid) setProjectId(defaultOptPid);
-                        if (!name.trim()) setName('每日凌晨并发修复功能树与问题池全部待修');
-                      } else {
-                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.task);
-                        setOfflinePolicy('queue');
-                      }
-                    }}
-                    options={[
-                      { value: 'task', label: '新建独立会话' },
-                      { value: 'backlog_drain', label: '定时并发清池（功能树与问题池全部待修）' },
-                      { value: 'watchdog_task', label: '防停守护已有会话' },
-                      { value: 'wake_task', label: '定时唤醒已有会话 / 巡检汇报' },
-                    ]}
-                  />
-                </div>
-                <div className="cc-field">
-                  <span className="cc-label">
-                    {mode === 'task' || mode === 'backlog_drain' ? '目标项目' : '目标会话'}
-                  </span>
-                  {mode === 'task' || mode === 'backlog_drain' ? (
-                    <StudioSelect
-                      ariaLabel="选择目标项目"
-                      value={projectId}
-                      onChange={setProjectId}
-                      placeholder="暂无已登记项目（请先新建项目）"
-                      options={
-                        mode === 'backlog_drain' && (selfOptStatus?.managedProjects?.length ?? 0) > 0
-                          ? [
-                              ...selfOptStatus!.managedProjects!.map((mp) => ({
-                                value: mp.projectId,
-                                label: `${mp.projectName} (${mp.hostName || mp.hostId})`,
-                                group: '已托管自优化仓库',
-                              })),
-                              ...projects
-                                .filter(
-                                  (p) =>
-                                    !p.id.startsWith('proj_chat_') &&
-                                    !selfOptStatus!.managedProjects!.some((mp) => mp.projectId === p.id),
-                                )
-                                .map((p) => ({ value: p.id, label: p.name, group: '其他项目' })),
-                            ]
-                          : mode === 'backlog_drain'
-                            ? projects
-                                .filter((p) => !p.id.startsWith('proj_chat_'))
-                                .map((p) => ({ value: p.id, label: p.name }))
-                            : projects.map((p) => ({ value: p.id, label: p.name }))
-                      }
-                    />
-                  ) : (
-                    <div style={{ display: 'grid', gap: 6 }}>
-                      {tasks.filter((t) => t.status !== 'cancelled' && t.status !== 'completed').length > 0 && (
-                        <StudioSelect
-                          ariaLabel="选择目标会话"
-                          value={
-                            tasks.some((t) => t.id === targetTaskId.trim())
-                              ? targetTaskId.trim()
-                              : ''
-                          }
-                          placeholder="从已有会话中选择目标…"
-                          onChange={(val) => {
-                            setTargetTaskId(val);
-                            if (formError) setFormError(null);
-                            if (!name.trim()) {
-                              const picked = tasks.find((t) => t.id === val);
-                              if (picked) {
-                                const title = (picked.title?.trim() || picked.id).slice(0, 32);
-                                setName(
-                                  mode === 'watchdog_task'
-                                    ? `${title} · 防停守护`
-                                    : `${title} · 定时唤醒`,
-                                );
-                              }
-                            }
-                          }}
-                          options={[...tasks]
-                            .filter((t) => t.status !== 'cancelled' && t.status !== 'completed')
-                            .sort(
-                              (a, b) =>
-                                Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''),
-                            )
-                            .slice(0, 60)
-                            .map((t) => ({
-                              value: t.id,
-                              label: [t.title?.trim().slice(0, 36), t.harness.toUpperCase(), t.id].filter(Boolean).join(' · '),
-                            }))}
-                        />
-                      )}
-                      <input
-                        className="cc-input mono"
-                        aria-label="目标会话 ID"
-                        value={targetTaskId}
-                        onKeyDown={guardImeEnterKeyDown}
-                        onChange={(e) => {
-                          setTargetTaskId(e.target.value);
-                          if (formError) setFormError(null);
-                        }}
-                        placeholder={
-                          tasks.length > 0
-                            ? '或直接输入目标会话 ID，如 t-d1694dd2'
-                            : '目标会话 ID，如 t-d1694dd2'
-                        }
-                      />
-                    </div>
-                  )}
-                </div>
-                <label className="cc-field">
-                  <span className="cc-label">任务名称</span>
-                  <input
-                    className="cc-input"
-                    value={name}
-                    onKeyDown={guardImeEnterKeyDown}
-                    onChange={(e) => {
-                      setName(e.target.value);
-                      if (formError) setFormError(null);
-                    }}
-                    placeholder="任务名称（如每日巡检依赖）"
-                  />
-                </label>
-                {mode !== 'watchdog_task' && (
-                  <div className="cc-field">
-                    <span className="cc-label">触发方式</span>
-                    <StudioSelect
-                      ariaLabel="选择触发方式"
-                      value={triggerKind}
-                      onChange={(raw) => {
-                        setTriggerKind(raw as 'cron' | 'delay');
-                        setFormError(null);
-                      }}
-                      options={[
-                        { value: 'cron', label: '周期 Cron' },
-                        { value: 'delay', label: '单次倒计时 (分钟)' },
-                      ]}
-                    />
-                  </div>
-                )}
-                <label className="cc-field">
-                  <span className="cc-label">{triggerKind === 'cron' ? 'Cron 表达式 (上海时区)' : '倒计时分钟数'}</span>
-                  {triggerKind === 'cron' ? (
-                    <>
-                      <input
-                        className="cc-input mono"
-                        value={cronExpr}
-                        onKeyDown={guardImeEnterKeyDown}
-                        onChange={(e) => {
-                          setCronExpr(e.target.value);
-                          if (formError) setFormError(null);
-                        }}
-                        placeholder="0 9 * * *"
-                      />
-                      <FieldHint>5 段格式（分 时 日 月 周），如 0 9 * * *（每日 9:00）</FieldHint>
-                    </>
-                  ) : (
-                    <input
-                      type="number"
-                      min={0.1}
-                      step="any"
-                      inputMode="numeric"
-                      className="cc-input mono"
-                      value={delayMinutes}
-                      onKeyDown={guardImeEnterKeyDown}
-                      onChange={(e) => {
-                        setDelayMinutes(e.target.value);
-                        if (formError) setFormError(null);
-                      }}
-                      placeholder="分钟数，如 15"
-                    />
-                  )}
-                </label>
-                {mode === 'backlog_drain' ? (
-                  <div className="cc-field">
-                    <span className="cc-label">清池调度并发</span>
-                    <StudioSelect
-                      ariaLabel="选择定时清池并发策略"
-                      value={drainPreset}
-                      onChange={(raw) => setDrainPreset(raw as 'parallel:2' | 'parallel:3' | 'serial:1')}
-                      options={[
-                        { value: 'parallel:2', label: '并行 2 路（推荐 · 单 Worktree 内文件互斥）' },
-                        { value: 'parallel:3', label: '并行 3 路（高速 · 单 Worktree 内文件互斥）' },
-                        { value: 'serial:1', label: '串行 1 路（稳健单通道）' },
-                      ]}
-                    />
-                    <FieldHint>将自动沿用目标项目「策略与模型」已保存的 6 角色模型与备选轮转链</FieldHint>
-                  </div>
-                ) : mode === 'task' ? (() => {
-                  const createHostId = projects.find((p) => p.id === (projectId || projects[0]?.id))?.hostId ?? null;
-                  const createCh = channelId ? channelById.get(channelId) : undefined;
-                  const createCat = createCh
-                    ? resolveChannelModels(createCh, autoModel || undefined, effectiveCatalogs, createHostId)
-                    : resolveHarnessModels(effectiveCatalogs, createHostId, harness, autoModel || undefined);
-                  const createModelOptions = createCat.models.map((m) => ({
-                    value: m.id,
-                    label: formatModelOptionLabel(m),
-                  }));
-                  const effectiveCreateModel = autoModel || createCat.defaultModel;
-                  if (effectiveCreateModel && !createModelOptions.some((o) => o.value === effectiveCreateModel)) {
-                    createModelOptions.unshift({ value: effectiveCreateModel, label: `◎ ${effectiveCreateModel}` });
-                  }
-                  const createEffortsRaw = createCat.effortsForModel(effectiveCreateModel);
-                  const createEfforts = createEffortsRaw.length > 0 ? createEffortsRaw : ['low', 'medium', 'high'];
-                  const createSingleEff = createEfforts.length === 1;
-                  const createEffortOptions = createEfforts.map((e) => ({
-                    value: e,
-                    label: createSingleEff ? `${EFFORT_LABELS[e] || e} (固定)` : EFFORT_LABELS[e] || e,
-                  }));
-                  const effectiveCreateEffort = createEffortOptions.some((o) => o.value === autoEffort)
-                    ? autoEffort
-                    : createEffortOptions[0]?.value || 'high';
-
-                  return (
-                    <>
-                      <div className="cc-field">
-                        <span className="cc-label">执行器 / 模型渠道</span>
-                        <StudioSelect
-                          ariaLabel="选择执行器或自定义渠道"
-                          value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
-                          onChange={(raw) => {
-                            if (raw.startsWith('channel:')) {
-                              const cid = raw.slice('channel:'.length);
-                              const ch = channelById.get(cid);
-                              if (ch) {
-                                const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, createHostId);
-                                setChannelId(ch.id);
-                                setHarness(ch.carrierHarness);
-                                setAutoModel(cat.defaultModel || '');
-                                setAutoEffort(cat.defaultEffort || 'high');
-                              }
-                            } else {
-                              const nextH = (raw.replace(/^builtin:/, '') || 'codex') as HarnessKind;
-                              const cat = resolveHarnessModels(effectiveCatalogs, createHostId, nextH);
-                              setChannelId(null);
-                              setHarness(nextH);
-                              setAutoModel(cat.defaultModel || '');
-                              setAutoEffort(cat.defaultEffort || 'high');
-                            }
-                          }}
-                          options={[
-                            { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
-                            { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
-                            { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
-                            { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
-                            { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
-                            ...enabledChannels.map((ch) => ({
-                              value: `channel:${ch.id}`,
-                              label: `${ch.name} (${ch.carrierHarness})`,
-                              group: '自定义模型渠道',
-                            })),
-                          ]}
-                        />
-                      </div>
-                      <div className="cc-field">
-                        <span className="cc-label">执行模型 ({createModelOptions.length})</span>
-                        <StudioSelect
-                          ariaLabel="选择定时任务执行模型"
-                          value={effectiveCreateModel}
-                          disabled={createModelOptions.length === 0}
-                          searchable
-                          allowCustomValue
-                          searchPlaceholder="搜索模型 ID 或名称…"
-                          onChange={(nextModel) => {
-                            setAutoModel(nextModel);
-                            const effs = createCat.effortsForModel(nextModel);
-                            if (effs.length > 0 && !effs.includes(autoEffort)) {
-                              setAutoEffort(effs.includes('high') ? 'high' : effs[effs.length - 1] || 'high');
-                            }
-                          }}
-                          options={createModelOptions}
-                        />
-                      </div>
-                      <div className="cc-field">
-                        <span className="cc-label">思考档位</span>
-                        <StudioSelect
-                          ariaLabel="选择定时任务思考档位"
-                          value={effectiveCreateEffort}
-                          disabled={createSingleEff}
-                          onChange={setAutoEffort}
-                          options={createEffortOptions}
-                        />
-                      </div>
-                    </>
-                  );
-                })() : <FieldHint>沿用目标会话的执行器和模型</FieldHint>}
-                {mode !== 'watchdog_task' && (
-                  <div className="cc-field">
-                    <span className="cc-label">宿主机离线策略</span>
-                    <StudioSelect
-                      ariaLabel="选择主机离线策略"
-                      value={offlinePolicy}
-                      onChange={(val) => setOfflinePolicy(val as 'queue' | 'skip')}
-                      options={[
-                        { value: 'queue', label: '入离线队列，上线后补跑' },
-                        { value: 'skip', label: '跳过本次触发' },
-                      ]}
-                    />
-                  </div>
-                )}
-              </div>
-
-              <label className="cc-field">
-                <span className="cc-label">触发指令（选填，留空默认使用任务名称）</span>
-                <textarea
-                  className="cc-input"
-                  style={{ minHeight: 68, padding: 8, resize: 'vertical' }}
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="定时触发后下发给 Agent 的指令…"
-                />
-              </label>
-
-              {formError && <FieldHint tone="error">{formError}</FieldHint>}
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                {!name.trim() ? (
-                  <FieldHint>请先填写任务名称后再创建</FieldHint>
-                ) : (
-                  <span />
-                )}
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="sm"
-                  data-tip={!name.trim() ? '请先填写任务名称后再创建' : undefined}
-                  loading={busyKey === 'create'}
-                  loadingLabel="创建中…"
-                  disabled={busyKey !== null || !name.trim()}
-                >
-                  创建定时任务
-                </Button>
-              </div>
-            </form>
-          </details>
-
-          <Card title={`已配置的定时任务 (${autos.length})`}>
-            {initialLoading ? (
-              <StatePanel variant="loading" compact title="正在加载定时任务…" />
-            ) : loadFailed && autos.length === 0 ? (
-              <StatePanel
-                variant="error"
-                compact
-                title="定时任务列表加载失败"
-                description={error || '无法连接服务端拉取定时任务配置。'}
-                actionLabel="重试"
-                onAction={() => void refresh(true)}
-              />
-            ) : autos.length === 0 ? (
-              <StatePanel
-                variant="empty"
-                compact
-                title="尚未配置定时自动化任务"
-                description="可在上方展开配置 Cron 周期任务、防停守护或单次倒计时唤醒。"
-              />
-            ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {autos.map((a) => {
-                  const toggleKey = `toggle:${a.id}`;
-                  const triggerKey = `trigger:${a.id}`;
-                  const delKey = `delete:${a.id}`;
-                  const draft = scheduleDraft?.id === a.id ? scheduleDraft : null;
-                  const saving = savingScheduleId === a.id;
-                  const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey || saving;
-                  const targetId = a.targetTaskId;
-                  const targetTitle = tasks.find((task) => task.id === targetId)?.title?.trim();
-                  const usesTargetExecutor = a.mode === 'watchdog_task' || a.mode === 'wake_task';
-                  const drainSpec = a.mode === 'backlog_drain' ? parseBacklogDrainSpecClient(a) : null;
-                  const targetHost = hostById.get(a.hostId) ?? null;
-                  const isTargetHostOffline = Boolean(targetHost && !targetHost.online);
-                  const projName =
-                    selfOptStatus?.managedProjects?.find((mp) => mp.projectId === a.projectId)?.projectName ||
-                    projects.find((p) => p.id === a.projectId)?.name ||
-                    null;
-                  return (
-                    <div
-                      key={a.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 10,
-                        padding: '10px 12px',
-                        borderRadius: 8,
-                        background: 'var(--well)',
-                        border: '1px solid var(--hair)',
-                        minWidth: 0,
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
-                          {renderModeBadge(a.mode)}
-                          {drainSpec && (
-                            <Badge tone="blue">
-                              {drainSpec.mode === 'parallel'
-                                ? `并行 ${drainSpec.maxConcurrency} 路`
-                                : '串行 1 路'}
-                            </Badge>
-                          )}
-                          <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
-                          {isTargetHostOffline && <Badge tone="amber">宿主机离线</Badge>}
-                          {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
-                            <Badge tone="blue">
-                              {a.maxRuns != null ? `${a.runCount ?? 0}/${a.maxRuns} 次` : `已执行 ${a.runCount ?? 0} 次`}
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 3 }}>
-                          {a.cronExpr === '@once' && a.runAt
-                            ? `单次 ${formatDateTimeSafe(a.runAt)}`
-                            : `${a.cronExpr} (${a.timezone || 'Asia/Shanghai'})`}
-                          {' · '}
-                          {a.mode === 'backlog_drain'
-                            ? `${projName ? `${projName} · ` : ''}沿用项目 6 角色模型与轮转链`
-                            : usesTargetExecutor
-                              ? '沿用目标会话执行器'
-                              : a.channelId
-                              ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})`
-                              : a.harness}
-                          {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
-                          {a.lastRunAt ? ` · 上次：${formatDateTimeSafe(a.lastRunAt)}` : ''}
-                        </div>
-                        {targetId ? (
-                          <div style={{ marginTop: 4 }}>
-                            {targetId.startsWith('t-foundation-') ? (
-                              <Badge tone="purple">内部只读洗炼载体</Badge>
-                            ) : (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                style={{ maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
-                                onClick={() => onOpenTask(targetId)}
-                              >
-                                目标会话：{targetTitle || targetId} →
-                              </Button>
-                            )}
-                          </div>
-                        ) : a.mode === 'backlog_drain' ? (
-                          <div style={{ marginTop: 4 }}>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              data-testid={`open-backlog-for-${a.id}`}
-                              onClick={() => handleOpenBacklogForProject(a.projectId)}
-                            >
-                              查看问题池与清池进度 →
-                            </Button>
-                          </div>
-                        ) : null}
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`编辑定时规则 ${a.name}`}
-                          aria-expanded={Boolean(draft)}
-                          disabled={rowBusy || scheduleDraft !== null || savingScheduleId !== null}
-                          onClick={() => startScheduleEdit(a)}
-                        >
-                          编辑定时规则
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          loading={busyKey === toggleKey}
-                          loadingLabel={a.enabled ? '暂停中…' : '启用中…'}
-                          disabled={rowBusy || Boolean(draft)}
-                          onClick={async () => {
-                            setBusyKey(toggleKey);
-                            setError(null);
-                            setNotice(null);
-                            try {
-                              await automationsApi.update(a.id, { enabled: !a.enabled });
-                              setNotice(a.enabled ? `已暂停「${a.name}」` : `已启用「${a.name}」`);
-                              await refresh(false);
-                            } catch (err) {
-                              setError(formatUiError(err, '更新状态失败'));
-                            } finally {
-                              setBusyKey(null);
-                            }
-                          }}
-                        >
-                          {a.enabled ? '暂停' : '启用'}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="default"
-                          loading={busyKey === triggerKey}
-                          loadingLabel="触发中…"
-                          disabled={rowBusy || Boolean(draft)}
-                          onClick={async () => {
-                            setBusyKey(triggerKey);
-                            setError(null);
-                            setNotice(null);
-                            try {
-                              const r = await automationsApi.trigger(a.id);
-                              setNotice(`已触发「${a.name}」（状态：${formatRunStatus(r.status)}）`);
-                              await refresh(false);
-                            } catch (err) {
-                              setError(formatUiError(err, '手动触发失败'));
-                            } finally {
-                              setBusyKey(null);
-                            }
-                          }}
-                        >
-                          立即触发
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="danger"
-                          aria-label={deleteConfirm.armedKey === a.id ? `确认删除 ${a.name}` : `删除 ${a.name}`}
-                          data-tip={deleteConfirm.armedKey === a.id ? '3.5 秒内再次点击确认，按 Esc 取消' : undefined}
-                          loading={busyKey === delKey}
-                          loadingLabel="删除中…"
-                          disabled={rowBusy || Boolean(draft)}
-                          onClick={() =>
-                            deleteConfirm.trigger(a.id, async () => {
-                              setBusyKey(delKey);
-                              setError(null);
-                              setNotice(null);
-                              try {
-                                await automationsApi.delete(a.id);
-                                setNotice(`已删除定时任务「${a.name}」`);
-                                await refresh(false);
-                              } catch (err) {
-                                setError(formatUiError(err, `删除定时任务「${a.name}」失败`));
-                              } finally {
-                                setBusyKey(null);
-                              }
-                            })
-                          }
-                        >
-                          {deleteConfirm.armedKey === a.id ? '确认删除？' : '删除'}
-                        </Button>
-                      </div>
-                      {draft && (
-                        <form
-                          aria-label={`编辑定时规则 ${a.name}`}
-                          className="cc-so-stack"
-                          style={{ flex: '1 1 100%', minWidth: 0 }}
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            void saveScheduleEdit(a, draft);
-                          }}
-                        >
-                          {draft.original.cronExpr !== '@once' && (
-                            <label className="cc-field">
-                              <span className="cc-label">Cron 表达式 ({a.timezone || 'Asia/Shanghai'})</span>
-                              <input
-                                className="cc-input mono"
-                                value={draft.cronExpr}
-                                disabled={saving}
-                                onKeyDown={guardImeEnterKeyDown}
-                                onChange={(event) => {
-                                  setScheduleDraft({ ...draft, cronExpr: event.target.value });
-                                  setScheduleEditError(null);
-                                }}
-                              />
-                              <FieldHint>5 段格式（分 时 日 月 周）</FieldHint>
-                            </label>
-                          )}
-                          <label className="cc-field">
-                            <span className="cc-label">触发指令</span>
-                            <textarea
-                              className="cc-input"
-                              rows={3}
-                              style={{ resize: 'vertical' }}
-                              value={draft.prompt}
-                              disabled={saving}
-                              onChange={(event) => {
-                                setScheduleDraft({ ...draft, prompt: event.target.value });
-                                setScheduleEditError(null);
-                              }}
-                            />
-                          </label>
-                          {scheduleEditError && <div role="alert"><FieldHint tone="error">{scheduleEditError}</FieldHint></div>}
-                          <div className="cc-so-flex-wrap">
-                            <Button type="submit" size="sm" variant="primary" disabled={!scheduleDirty || rowBusy}
-                              loading={saving} loadingLabel="保存中…">
-                              保存定时规则
-                            </Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setScheduleDraft(null)}>
-                              取消编辑
-                            </Button>
-                          </div>
-                        </form>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Card>
-
-          {runs.length > 0 && (
-            <Card title={`近期触发记录 (${runs.length})`}>
-              <div style={{ display: 'grid', gap: 6 }}>
-                {visibleRuns.map((r) => {
-                  const ownerAuto = autoById.get(r.automationId) ?? null;
-                  const runTone: 'green' | 'amber' | 'blue' | 'red' | 'default' =
-                    r.status === 'dispatched' ||
-                    r.status === 'revived' ||
-                    r.status === 'woken' ||
-                    r.status === 'healthy_running' ||
-                    r.status === 'completed_target'
-                      ? 'green'
-                      : r.status === 'queued_offline' ||
-                          r.status === 'skipped_offline' ||
-                          r.status === 'skipped_waiting_human' ||
-                          r.status === 'skipped_backoff'
-                        ? 'amber'
-                        : r.status === 'skipped_busy' || r.status === 'healthy_waiting_subtasks'
-                          ? 'blue'
-                          : r.status === 'failed' || r.status === 'error'
-                            ? 'red'
-                            : 'default';
-                  return (
-                    <div
-                      key={r.id}
-                      data-testid={`automation-run-row-${r.id}`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        padding: '7px 10px',
-                        borderRadius: 6,
-                        background: 'var(--well)',
-                        border: '1px solid var(--hair)',
-                        fontSize: 12,
-                        minWidth: 0,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 180px', overflowWrap: 'anywhere' }}>
-                        <Badge tone={runTone}>
-                          {formatRunStatus(r.status)}
-                        </Badge>
-                        {ownerAuto && (
-                          <strong className="cc-auto-run-name">
-                            {ownerAuto.name}
-                          </strong>
-                        )}
-                        <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                          {r.note || (ownerAuto ? '' : r.automationId)}
-                        </span>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                          {formatDateTimeSafe(r.triggeredAt)}
-                        </span>
-                      </div>
-                      {r.taskId && !r.taskId.startsWith('t-foundation-') ? (
-                        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId!)}>
-                          打开任务 →
-                        </Button>
-                      ) : ownerAuto?.mode === 'backlog_drain' ? (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => handleOpenBacklogForProject(ownerAuto.projectId)}
-                        >
-                          查看问题池 →
-                        </Button>
-                      ) : null}
-                    </div>
-                  );
-                })}
-                {runs.length > 12 && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                      {showAllRuns ? `已显示全部 ${runs.length} 条记录` : `当前仅显示最近 12 条（共 ${runs.length} 条）`}
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-expanded={showAllRuns}
-                      onClick={() => setShowAllRuns((v) => !v)}
-                    >
-                      {showAllRuns ? '收起' : `展开全部 (${runs.length})`}
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </Card>
-          )}
-        </div>
+        <SchedulesWorkspace
+          autos={autos}
+          runs={runs}
+          projects={projects}
+          tasks={tasks}
+          hostById={hostById}
+          autoById={autoById}
+          enabledChannels={enabledChannels}
+          channelById={channelById}
+          effectiveCatalogs={effectiveCatalogs}
+          selfOptStatus={selfOptStatus}
+          selectedOptProjectId={selectedOptProjectId}
+          initialLoading={initialLoading}
+          loadFailed={loadFailed}
+          error={error}
+          busyKey={busyKey}
+          createOpen={createOpen}
+          onChangeCreateOpen={setCreateOpen}
+          showAllRuns={showAllRuns}
+          onToggleShowAllRuns={() => setShowAllRuns((v) => !v)}
+          mode={mode}
+          onChangeMode={(next) => {
+            const wasDefaultCron = Object.values(DEFAULT_CRON_BY_MODE).includes(cronExpr.trim());
+            setMode(next);
+            setFormError(null);
+            if (next === 'watchdog_task') {
+              setTriggerKind('cron');
+              if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.watchdog_task);
+              setOfflinePolicy('skip');
+            } else if (next === 'wake_task') {
+              if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.wake_task);
+              setOfflinePolicy('skip');
+            } else if (next === 'backlog_drain') {
+              setTriggerKind('cron');
+              if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.backlog_drain);
+              setOfflinePolicy('queue');
+              const nonChatFallback = projects.find((p) => !p.id.startsWith('proj_chat_'))?.id;
+              const defaultOptPid =
+                (selectedOptProjectId && !selectedOptProjectId.startsWith('proj_chat_')
+                  ? selectedOptProjectId
+                  : null) ||
+                (selfOptStatus?.project?.id && !selfOptStatus.project.id.startsWith('proj_chat_')
+                  ? selfOptStatus.project.id
+                  : null) ||
+                nonChatFallback;
+              if (defaultOptPid) setProjectId(defaultOptPid);
+              if (!name.trim()) setName('每日凌晨并发修复功能树与问题池全部待修');
+            } else {
+              if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.task);
+              setOfflinePolicy('queue');
+            }
+          }}
+          projectId={projectId}
+          onChangeProjectId={setProjectId}
+          targetTaskId={targetTaskId}
+          onChangeTargetTaskId={setTargetTaskId}
+          name={name}
+          onChangeName={setName}
+          triggerKind={triggerKind}
+          onChangeTriggerKind={setTriggerKind}
+          delayMinutes={delayMinutes}
+          onChangeDelayMinutes={setDelayMinutes}
+          cronExpr={cronExpr}
+          onChangeCronExpr={setCronExpr}
+          drainPreset={drainPreset}
+          onChangeDrainPreset={setDrainPreset}
+          harness={harness}
+          channelId={channelId}
+          autoModel={autoModel}
+          autoEffort={autoEffort}
+          onSelectCreateExecutor={(raw, createHostId) => {
+            if (raw.startsWith('channel:')) {
+              const cid = raw.slice('channel:'.length);
+              const ch = channelById.get(cid);
+              if (ch) {
+                const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, createHostId);
+                setChannelId(ch.id);
+                setHarness(ch.carrierHarness);
+                setAutoModel(cat.defaultModel || '');
+                setAutoEffort(cat.defaultEffort || 'high');
+              }
+            } else {
+              const nextH = (raw.replace(/^builtin:/, '') || 'codex') as HarnessKind;
+              const cat = resolveHarnessModels(effectiveCatalogs, createHostId, nextH);
+              setChannelId(null);
+              setHarness(nextH);
+              setAutoModel(cat.defaultModel || '');
+              setAutoEffort(cat.defaultEffort || 'high');
+            }
+          }}
+          onSelectCreateModel={(nextModel, effs) => {
+            setAutoModel(nextModel);
+            if (effs.length > 0 && !effs.includes(autoEffort)) {
+              setAutoEffort(effs.includes('high') ? 'high' : effs[effs.length - 1] || 'high');
+            }
+          }}
+          onChangeAutoEffort={setAutoEffort}
+          offlinePolicy={offlinePolicy}
+          onChangeOfflinePolicy={setOfflinePolicy}
+          prompt={prompt}
+          onChangePrompt={setPrompt}
+          formError={formError}
+          onClearFormError={() => setFormError(null)}
+          onCreate={() => void handleCreate()}
+          scheduleDraft={scheduleDraft}
+          scheduleDirty={scheduleDirty}
+          scheduleEditError={scheduleEditError}
+          savingScheduleId={savingScheduleId}
+          onStartEdit={startScheduleEdit}
+          onUpdateDraft={(next) => {
+            setScheduleDraft(next);
+            setScheduleEditError(null);
+          }}
+          onCancelEdit={() => setScheduleDraft(null)}
+          onSaveEdit={(item, draft) => void saveScheduleEdit(item, draft)}
+          onToggleEnabled={async (a) => {
+            const toggleKey = `toggle:${a.id}`;
+            setBusyKey(toggleKey);
+            setError(null);
+            setNotice(null);
+            try {
+              await automationsApi.update(a.id, { enabled: !a.enabled });
+              setNotice(a.enabled ? `已暂停「${a.name}」` : `已启用「${a.name}」`);
+              await refresh(false);
+            } catch (err) {
+              setError(formatUiError(err, '更新状态失败'));
+            } finally {
+              setBusyKey(null);
+            }
+          }}
+          onTriggerNow={async (a) => {
+            const triggerKey = `trigger:${a.id}`;
+            setBusyKey(triggerKey);
+            setError(null);
+            setNotice(null);
+            try {
+              const r = await automationsApi.trigger(a.id);
+              setNotice(`已触发「${a.name}」（状态：${formatRunStatus(r.status)}）`);
+              await refresh(false);
+            } catch (err) {
+              setError(formatUiError(err, '手动触发失败'));
+            } finally {
+              setBusyKey(null);
+            }
+          }}
+          armedDeleteId={deleteConfirm.armedKey}
+          onRequestDelete={(a) =>
+            deleteConfirm.trigger(a.id, async () => {
+              const delKey = `delete:${a.id}`;
+              setBusyKey(delKey);
+              setError(null);
+              setNotice(null);
+              try {
+                await automationsApi.delete(a.id);
+                setNotice(`已删除定时任务「${a.name}」`);
+                await refresh(false);
+              } catch (err) {
+                setError(formatUiError(err, `删除定时任务「${a.name}」失败`));
+              } finally {
+                setBusyKey(null);
+              }
+            })
+          }
+          onOpenTask={onOpenTask}
+          onOpenBacklogForProject={handleOpenBacklogForProject}
+          onRefresh={() => void refresh(true)}
+          formatRunStatus={formatRunStatus}
+          parseBacklogDrainSpec={parseBacklogDrainSpecClient}
+        />
       )}
       </div>
     </div>
