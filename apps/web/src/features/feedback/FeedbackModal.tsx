@@ -61,9 +61,12 @@ import {
   processFeedbackImageFiles,
   type LocalFeedbackScreenshot,
 } from './feedbackImageUtils';
+import { hasRawMachineDiagnostic } from '../automations/automationDiagnostics';
+import './feedback.css';
 
 const DRAFT_STORAGE_KEY = 'cc_feedback_modal_draft_v1';
 const MAX_MESSAGE_CHARS = 10_000;
+const HISTORY_PAGE_SIZE = 12;
 
 interface StoredFeedbackDraft {
   kind: FeedbackKind;
@@ -243,6 +246,31 @@ function formatContextPreview(ctx: FeedbackClientContext): string {
   return parts.join(' · ');
 }
 
+function FeedbackText({ text, diagnostic = false }: { text: string; diagnostic?: boolean }) {
+  const firstLine = text.split('\n', 1)[0]?.trim() || '';
+  const diagnosticOnly =
+    diagnostic || hasRawMachineDiagnostic(firstLine) || firstLine.startsWith('```');
+  const characters = Array.from(firstLine);
+  if (!diagnosticOnly && firstLine === text && characters.length <= 45) {
+    return <p className="cc-feedback-item-message">{text}</p>;
+  }
+  const preview = diagnosticOnly ? '' : characters.slice(0, 44).join('').trim();
+  return (
+    <details className="cc-feedback-full-text">
+      <summary tabIndex={0}>
+        {preview && (
+          <span>
+            {preview}
+            {preview.length < firstLine.length && '…'}
+          </span>
+        )}
+        <strong>{diagnosticOnly ? '查看诊断' : '查看全文'}</strong>
+      </summary>
+      <p className="cc-feedback-item-message">{text}</p>
+    </details>
+  );
+}
+
 export interface FeedbackModalProps {
   open: boolean;
   initialTab?: 'submit' | 'history';
@@ -289,6 +317,7 @@ export function FeedbackModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [formNotice, setFormNotice] = useState<string | null>(null);
 
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
   const [historyFilter, setHistoryFilter] = useState<'all' | 'active' | 'review' | 'done'>('all');
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
@@ -312,6 +341,8 @@ export function FeedbackModal({
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const guideRef = useRef<HTMLDetailsElement>(null);
+  const pendingFocusId = useRef<string | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const lightboxBackdropRef = useRef<HTMLDivElement | null>(null);
   const lightboxCardRef = useRef<HTMLDivElement | null>(null);
@@ -384,6 +415,17 @@ export function FeedbackModal({
     }
     return feedbacks;
   }, [feedbacks, historyFilter]);
+
+  // A notification can point beyond the first page, including during a refresh.
+  const highlightedIndex =
+    activeTab === 'history' && highlightFeedbackId
+      ? filteredFeedbacks.findIndex((item) => item.id === highlightFeedbackId)
+      : -1;
+  const visibleFeedbacks = filteredFeedbacks.slice(
+    0,
+    Math.max(historyLimit, highlightedIndex + 1),
+  );
+  const remaining = filteredFeedbacks.length - visibleFeedbacks.length;
 
   const supportsScreenCapture = useMemo(() => canCaptureDisplayScreenshot(), []);
   const submitShortcutLabel = useMemo(() => formatShortcutForOs('⌘⏎'), []);
@@ -464,6 +506,14 @@ export function FeedbackModal({
     setFormNotice(null);
   }, []);
 
+  const dismissGuide = useCallback(() => {
+    const guide = guideRef.current;
+    if (!guide?.open) return false;
+    guide.open = false;
+    guide.querySelector('summary')?.focus();
+    return true;
+  }, []);
+
   const requestClose = useCallback(() => {
     if (isModalBusyRef.current || discardConfirmOpenRef.current) return;
     if (screenshotsRef.current.length > 0 || hasUnsavedRejectNoteRef.current) {
@@ -489,6 +539,7 @@ export function FeedbackModal({
       disarmClearDraft();
       return;
     }
+    setHistoryLimit(HISTORY_PAGE_SIZE);
     setActiveTab(initialTab);
     if (highlightFeedbackId) {
       setHistoryFilter('all');
@@ -547,6 +598,15 @@ export function FeedbackModal({
     prevRejectingIdRef.current = rejectingId;
   }, [rejectingId]);
 
+  // Restore the reading position when the last "more" button leaves the DOM.
+  useEffect(() => {
+    const id = pendingFocusId.current;
+    if (!id) return;
+    pendingFocusId.current = null;
+    const cards = cardRef.current?.querySelectorAll<HTMLElement>('.cc-feedback-item-card');
+    Array.from(cards ?? []).find((el) => el.dataset.testid === 'feedback-item-' + id)?.focus();
+  }, [historyLimit]);
+
   // Reset modal inner scroll offset when switching tabs (PWA hierarchy invariant)
   useEffect(() => {
     if (!open) return;
@@ -558,13 +618,14 @@ export function FeedbackModal({
   // Auto-scroll highlighted feedback card into view (e.g. from Push deep-link)
   useEffect(() => {
     if (!open || activeTab !== 'history' || !highlightFeedbackId) return;
-    const cardEl = cardRef.current?.querySelector<HTMLElement>(
-      `[data-testid="feedback-item-${highlightFeedbackId}"]`,
-    );
+    if (highlightedIndex < 0) return;
+    const cardEl = cardRef.current?.querySelectorAll<HTMLElement>(
+      '.cc-feedback-item-card',
+    )[highlightedIndex];
     if (cardEl && typeof cardEl.scrollIntoView === 'function') {
       cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [open, activeTab, highlightFeedbackId, feedbacks.length]);
+  }, [open, activeTab, highlightFeedbackId, highlightedIndex, feedbacks.length]);
 
   // Persist text/option draft automatically
   useEffect(() => {
@@ -610,13 +671,40 @@ export function FeedbackModal({
     };
   }, [open, lightbox]);
 
-  // Capture Escape inside Lightbox or Reject-note inline editor without closing parent FeedbackModal
+  // Dismiss the explanation when focus moves, including non-focusable pointer targets.
   useEffect(() => {
-    if (!open || (!lightbox && !rejectingId)) return;
+    if (!open) return;
+    const dismissOutside = (event: Event) => {
+      const guide = guideRef.current;
+      if (guide?.open && event.target instanceof Node && !guide.contains(event.target)) {
+        guide.open = false;
+      }
+    };
+    document.addEventListener('pointerdown', dismissOutside, true);
+    document.addEventListener('focusin', dismissOutside, true);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside, true);
+      document.removeEventListener('focusin', dismissOutside, true);
+    };
+  }, [open]);
+
+  // Escape belongs to the innermost feedback surface.
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (discardConfirmOpenRef.current) return;
+      if (
+        guideRef.current?.open &&
+        cardRef.current &&
+        isTopmostModalContainer(cardRef.current)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissGuide();
+        return;
+      }
       if (hasActiveConfirmArm()) return;
 
       if (lightbox) {
@@ -642,7 +730,7 @@ export function FeedbackModal({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, activeTab, lightbox, rejectingId, closeLightbox, closeRejectBox]);
+  }, [open, activeTab, lightbox, rejectingId, closeLightbox, closeRejectBox, dismissGuide]);
 
   // Single stable LIFO back-gesture dismissal handler
   useBackDismiss(
@@ -655,6 +743,7 @@ export function FeedbackModal({
         closeLightbox(true);
         return false;
       }
+      if (dismissGuide()) return false;
       if (isModalBusyRef.current) {
         return false;
       }
@@ -1132,12 +1221,17 @@ export function FeedbackModal({
             <span className="cc-feedback-head-icon" aria-hidden="true">
               <FeedbackIcon size={17} />
             </span>
-            <div>
-              <strong>问题反馈与 CC-AGENT 自优化</strong>
-              <span className="cc-feedback-head-sub">
-                支持文字与截图，提交后自动接入自优化流程修复并回传进度
-              </span>
-            </div>
+            <strong>
+              问题反馈与 <span className="cc-feedback-brand">CC-AGENT </span>自优化
+            </strong>
+            <details className="cc-feedback-guide" ref={guideRef}>
+              <summary tabIndex={0} aria-label="反馈说明">说明</summary>
+              <div>
+                <p><strong>问题修复</strong> 适合报错、错位、卡死或交互异常。</p>
+                <p><strong>体验优化</strong> 适合交互、信息层级或功能建议。</p>
+                <p>支持文字与截图，提交后自动接入自优化流程修复并回传进度</p>
+              </div>
+            </details>
           </div>
           <button
             type="button"
@@ -1200,6 +1294,7 @@ export function FeedbackModal({
           {activeTab === 'submit' ? (
             <div
               className="cc-feedback-form"
+              aria-busy={isSubmitFormLocked}
               role="tabpanel"
               id={submitPanelId}
               aria-labelledby={submitTabId}
@@ -1295,6 +1390,7 @@ export function FeedbackModal({
                 </div>
                 <textarea
                   id="cc-feedback-msg-input"
+                  aria-describedby={`${idPrefix}-draft-hint`}
                   ref={textareaRef}
                   className="cc-input cc-feedback-textarea"
                   rows={5}
@@ -1310,12 +1406,14 @@ export function FeedbackModal({
                   }
                 />
                 <FieldHint>
-                  <span className="v3-kbd-only">按 {submitShortcutLabel} 快捷提交；</span>
-                  草稿会自动暂存，支持选图、粘贴或拖入截图。
+                  <span id={`${idPrefix}-draft-hint`}>
+                    <span className="v3-kbd-only">按 {submitShortcutLabel} 快捷提交；</span>
+                    草稿会自动暂存，支持选图、粘贴或拖入截图。
+                  </span>
                 </FieldHint>
               </div>
 
-              {/* Screenshots Zone */}
+              {/* Screenshots */}
               <div className="cc-feedback-section">
                 <div className="cc-feedback-label-row">
                   <span className="cc-feedback-label">
@@ -1325,10 +1423,10 @@ export function FeedbackModal({
                     <input
                       ref={fileInputRef}
                       type="file"
+                      hidden
                       accept="image/png,image/jpeg,image/webp,image/gif"
                       multiple
                       disabled={isSubmitFormLocked}
-                      className="sr-only"
                       tabIndex={-1}
                       aria-label="选择截图图片文件"
                       onChange={(e) => {
@@ -1528,6 +1626,7 @@ export function FeedbackModal({
           ) : (
             <div
               className="cc-feedback-history"
+              aria-busy={loadingList || refreshingList}
               role="tabpanel"
               id={historyPanelId}
               aria-labelledby={historyTabId}
@@ -1557,7 +1656,10 @@ export function FeedbackModal({
                       className={`cc-feedback-filter-pill${
                         historyFilter === pill.key ? ' active' : ''
                       }`}
-                      onClick={() => setHistoryFilter(pill.key)}
+                      onClick={() => {
+                        if (pill.key !== historyFilter) setHistoryLimit(HISTORY_PAGE_SIZE);
+                        setHistoryFilter(pill.key);
+                      }}
                     >
                       {pill.label}
                     </button>
@@ -1635,13 +1737,16 @@ export function FeedbackModal({
                   actionLabel={feedbacks.length === 0 ? '立即提交反馈' : '查看全部'}
                   onAction={() => {
                     if (feedbacks.length === 0) setActiveTab('submit');
-                    else setHistoryFilter('all');
+                    else {
+                      setHistoryFilter('all');
+                      setHistoryLimit(HISTORY_PAGE_SIZE);
+                    }
                   }}
                   compact
                 />
               ) : (
                 <div className="cc-feedback-card-list">
-                  {filteredFeedbacks.map((item) => {
+                  {visibleFeedbacks.map((item) => {
                     const statusMeta = formatFeedbackStatusMeta(item.status);
                     const isHighlighted = highlightFeedbackId === item.id;
                     const isMergeArmed = mergeConfirm.armedKey === item.id;
@@ -1665,11 +1770,13 @@ export function FeedbackModal({
                     );
                     const stageByRole = new Map(item.stages.map((s) => [s.role, s]));
                     const ctxSummary = formatContextPreview(item.context);
+                    const receipt = item.resolutionSummary || item.deliveryNote;
                     const currentRejectNote = rejectNotesById[item.id] ?? '';
 
                     return (
                       <article
                         key={item.id}
+                        tabIndex={-1}
                         className={`cc-feedback-item-card${isHighlighted ? ' is-highlighted' : ''}`}
                         data-testid={`feedback-item-${item.id}`}
                       >
@@ -1690,7 +1797,7 @@ export function FeedbackModal({
                           </span>
                         </div>
 
-                        <p className="cc-feedback-item-message">{item.message}</p>
+                        <FeedbackText text={item.message} />
 
                         {item.attachments.length > 0 && (
                           <div className="cc-feedback-item-thumbs">
@@ -1730,7 +1837,10 @@ export function FeedbackModal({
                         )}
 
                         {ctxSummary && (
-                          <div className="cc-feedback-item-context">{ctxSummary}</div>
+                          <details className="cc-feedback-item-context">
+                            <summary tabIndex={0}>页面上下文</summary>
+                            <div>{ctxSummary}</div>
+                          </details>
                         )}
 
                         {item.stages.length > 0 && (() => {
@@ -1797,7 +1907,7 @@ export function FeedbackModal({
                           );
                         })()}
 
-                        {(item.resolutionSummary || item.deliveryNote || item.lastError) && (
+                        {(receipt || item.lastError) && (
                           <div
                             className={`cc-feedback-receipt is-${item.status}`}
                             data-testid={`feedback-receipt-${item.id}`}
@@ -1821,28 +1931,23 @@ export function FeedbackModal({
                                 </code>
                               )}
                             </div>
-                            <p>
-                              {item.resolutionSummary || item.deliveryNote || item.lastError}
-                            </p>
+                            {receipt && <FeedbackText text={receipt} />}
+                            {item.lastError && item.lastError !== receipt && (
+                              <FeedbackText text={item.lastError} diagnostic />
+                            )}
                             {(item.touchedFiles.length > 0 ||
                               item.additions > 0 ||
                               item.deletions > 0) && (
-                              <div className="cc-feedback-diff-summary">
-                                <span>
-                                  改动 {item.touchedFiles.length} 个文件（+{item.additions} / -
-                                  {item.deletions}）
-                                </span>
-                                {item.touchedFiles.slice(0, 4).map((fp) => (
-                                  <code key={fp} className="cc-feedback-file-chip">
-                                    {fp}
-                                  </code>
-                                ))}
-                                {item.touchedFiles.length > 4 && (
-                                  <span className="cc-feedback-more-files">
-                                    +{item.touchedFiles.length - 4}
-                                  </span>
-                                )}
-                              </div>
+                              <details className="cc-feedback-file-list">
+                                <summary tabIndex={0}>
+                                  改动 {item.touchedFiles.length} 个文件（+{item.additions} / -{item.deletions}）
+                                </summary>
+                                <div className="cc-feedback-diff-summary">
+                                  {item.touchedFiles.map((fp) => (
+                                    <code key={fp} className="cc-feedback-file-chip">{fp}</code>
+                                  ))}
+                                </div>
+                              </details>
                             )}
                           </div>
                         )}
@@ -1869,7 +1974,7 @@ export function FeedbackModal({
                               <Button
                                 type="button"
                                 size="sm"
-                                variant={isMergeArmed ? 'danger' : 'primary'}
+                                variant={isMergeArmed ? 'danger' : 'default'}
                                 loading={isMerging}
                                 loadingLabel="合入中…"
                                 disabled={Boolean(busyActionKey)}
@@ -2085,6 +2190,18 @@ export function FeedbackModal({
                       </article>
                     );
                   })}
+                  {remaining > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        pendingFocusId.current = filteredFeedbacks[visibleFeedbacks.length]?.id ?? null;
+                        setHistoryLimit(visibleFeedbacks.length + HISTORY_PAGE_SIZE);
+                      }}
+                    >
+                      显示更多（剩余 {remaining} 条）
+                    </Button>
+                  )}
                 </div>
               )}
             </div>

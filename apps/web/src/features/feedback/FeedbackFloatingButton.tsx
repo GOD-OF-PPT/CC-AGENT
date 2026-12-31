@@ -84,6 +84,7 @@ export function FeedbackFloatingButton({
     pendingDy: number;
     lastRatio: number | null;
   } | null>(null);
+  const restoreOnReveal = useRef(false);
   const suppressNextClickRef = useRef(false);
   const suppressTimerRef = useRef<number | null>(null);
 
@@ -150,6 +151,14 @@ export function FeedbackFloatingButton({
   useEffect(() => {
     if (hidden) {
       abortActiveDrag();
+      return;
+    }
+    // The modal captures focus after the overlay has already hidden its trigger.
+    if (restoreOnReveal.current) {
+      restoreOnReveal.current = false;
+      if (document.activeElement === document.body) {
+        btnRef.current?.focus({ preventScroll: true });
+      }
     }
   }, [hidden, abortActiveDrag]);
 
@@ -298,6 +307,7 @@ export function FeedbackFloatingButton({
 
   const handleClick = () => {
     if (suppressNextClickRef.current) return;
+    restoreOnReveal.current = document.activeElement === btnRef.current;
     onOpen(reviewReadyCount > 0 || hasUnreadResult ? 'history' : 'submit');
   };
 
