@@ -85,6 +85,116 @@
       "path": "apps/web/src/features/quotas/QuotaPage.tsx"
     },
     {
+      "path": "apps/web/src/features/quotas/quotas-dashboard.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/features/quotas/quotaDiagnostics.ts"
+    },
+    {
+      "path": "apps/web/src/features/quotas/SubscriptionQuotaDashboard.tsx"
+    },
+    {
+      "path": "apps/web/src/features/quotas/CodexQuotaInfoPopover.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/quotas/quotas-fixture.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/quotas/quotas-ab.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/quotas/QuotasBaseline.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/quotas/QuotasABProposals.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/quotas/QuotasAB.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/features/usage/usage-analytics.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/features/usage/usageDiagnostics.ts"
+    },
+    {
+      "path": "apps/web/src/features/usage/UsageAnalyticsPage.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/usage/usage-fixture.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/usage/usage-ab.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/usage/UsageBaseline.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/usage/UsageABProposals.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/usage/UsageAB.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/features/workflows/workflow-studio.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/features/workflows/workflowRunDiagnostics.ts"
+    },
+    {
+      "path": "apps/web/src/features/workflows/WorkflowPage.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/workflow-fixture.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/workflow-ab.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/workflow-runs-ab.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/workflow-library-ab.css",
+      "maxImportant": 0
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowBaseline.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowABProposals.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowAB.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowRunsBaseline.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowRunsABProposals.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowRunsAB.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowLibraryBaseline.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowLibraryABProposals.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/workflows/WorkflowLibraryAB.fixtures.tsx"
+    },
+    {
       "path": "apps/web/src/features/pwa/AddToHomeScreenGuide.tsx"
     },
     {

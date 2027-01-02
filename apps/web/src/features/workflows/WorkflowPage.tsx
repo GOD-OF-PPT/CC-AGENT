@@ -53,6 +53,17 @@ import {
   StudioSelect,
   type StudioSelectOption,
 } from '../../components/ui/primitives';
+import './workflow-studio.css';
+import {
+  WORKFLOW_RUN_PAGE_SIZE,
+  sanitizeWorkflowRunHeadline,
+  shortenWorkflowModelLabel,
+  sortWorkflowRunsForDisplay,
+  translateWorkflowStepVerdict,
+  workflowArtifactBasename,
+  workflowRunShortStatusLabel,
+  workflowRunStatusBucket,
+} from './workflowRunDiagnostics';
 import {
   EFFORT_LABELS,
   formatModelOptionLabel,
@@ -2269,12 +2280,15 @@ export function WorkflowPage({
   const orchTeamSelectWrapRef = useRef<HTMLDivElement | null>(null);
   const scenarioSwitchConfirmRef = useRef<HTMLDivElement | null>(null);
   const scenarioGridRef = useRef<HTMLDivElement | null>(null);
+  const workflowNavTabsRef = useRef<HTMLDivElement | null>(null);
 
   // Runs view state
   const [runFilter, setRunFilter] = useState<'all' | 'active' | 'completed' | 'ended_error'>('all');
   const [showAllRuns, setShowAllRuns] = useState(false);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const runFilterTabsRef = useRef<HTMLDivElement | null>(null);
 
   // Team library editor state
   const teamLock = useRef(false);
@@ -2295,7 +2309,10 @@ export function WorkflowPage({
   // Custom workflow builder state
   const [wfEditorOpen, setWfEditorOpen] = useState(false);
   const [editingWfId, setEditingWfId] = useState<string | null>(null);
+  const [selectedLibWfId, setSelectedLibWfId] = useState<string | null>(null);
   const [wfDraftName, setWfDraftName] = useState('');
+  const librarySubtabsRef = useRef<HTMLDivElement | null>(null);
+  const libraryTeamTabsRef = useRef<HTMLDivElement | null>(null);
   const [wfDraftDesc, setWfDraftDesc] = useState('');
   const [wfDraftSteps, setWfDraftSteps] = useState<WorkflowStepDef[]>([]);
   const [wfEditorInitialSnapshot, setWfEditorInitialSnapshot] = useState('');
@@ -3440,7 +3457,7 @@ export function WorkflowPage({
     return attempt?.verdict !== 'SAFETY_LIMIT' && attempt?.verdict !== 'MAX_LOOPS_REACHED';
   }
 
-  function reviewAction(run: WorkflowRunItem) {
+  function reviewAction(run: WorkflowRunItem, emphasizePrimary = false) {
     const step = run.steps?.[run.steps.length - 1];
     if (run.status !== 'paused' || step?.status !== 'paused' || !step.verdict || !REVIEW_REASONS[step.verdict]) {
       return null;
@@ -3462,8 +3479,13 @@ export function WorkflowPage({
       }
     };
     return (
-      <Button type="button" size="sm" variant="default" loading={resumingRunId === run.id}
-        onClick={() => approveConfirm.trigger(step.id, () => void approve())}>
+      <Button
+        type="button"
+        size="sm"
+        variant={emphasizePrimary ? 'primary' : 'default'}
+        loading={resumingRunId === run.id}
+        onClick={() => approveConfirm.trigger(step.id, () => void approve())}
+      >
         {approveConfirm.armedKey === step.id ? '确认放行并结束？' : '人工放行'}
       </Button>
     );
@@ -4005,19 +4027,155 @@ export function WorkflowPage({
   }
 
   const filteredRuns = useMemo(() => {
-    if (runFilter === 'active') {
-      return runs.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'paused');
-    }
-    if (runFilter === 'completed') return runs.filter((r) => r.status === 'completed');
-    if (runFilter === 'ended_error') return runs.filter((r) => r.status === 'failed' || r.status === 'cancelled');
-    return runs;
+    const base =
+      runFilter === 'active'
+        ? runs.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'paused')
+        : runFilter === 'completed'
+          ? runs.filter((r) => r.status === 'completed')
+          : runFilter === 'ended_error'
+            ? runs.filter((r) => r.status === 'failed' || r.status === 'cancelled')
+            : runs;
+    return sortWorkflowRunsForDisplay(base);
   }, [runs, runFilter]);
-  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.filter((run, index) =>
-    index < 20 || ['running', 'queued', 'paused'].includes(run.status),
+  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.slice(0, WORKFLOW_RUN_PAGE_SIZE);
+  const selectedRun = useMemo(
+    () => filteredRuns.find((r) => r.id === selectedRunId) ?? filteredRuns[0] ?? null,
+    [filteredRuns, selectedRunId],
+  );
+  const runningRunsCount = useMemo(
+    () => runs.filter((r) => r.status === 'running' || r.status === 'queued').length,
+    [runs],
+  );
+  const pausedRunsCount = useMemo(
+    () => runs.filter((r) => r.status === 'paused').length,
+    [runs],
+  );
+  const completedRunsCount = useMemo(
+    () => runs.filter((r) => r.status === 'completed').length,
+    [runs],
+  );
+  const endedErrorRunsCount = useMemo(
+    () => runs.filter((r) => r.status === 'failed' || r.status === 'cancelled').length,
+    [runs],
   );
 
+  const handleRunFilterKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const buttons = runFilterTabsRef.current
+      ? Array.from(runFilterTabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      : [];
+    if (buttons.length === 0) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? buttons.length - 1
+          : (idx + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+    buttons[nextIdx]?.click();
+  };
+
+  const handleLibrarySubtabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const buttons = librarySubtabsRef.current
+      ? Array.from(librarySubtabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      : [];
+    if (buttons.length === 0) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? buttons.length - 1
+          : (idx + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+    buttons[nextIdx]?.click();
+  };
+
+  const handleLibraryTeamTabKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    const buttons = libraryTeamTabsRef.current
+      ? Array.from(
+          libraryTeamTabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)'),
+        )
+      : [];
+    if (buttons.length === 0) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? buttons.length - 1
+          : (idx + delta + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+    buttons[nextIdx]?.click();
+  };
+
+  const handleWorkflowNavKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const buttons = workflowNavTabsRef.current
+      ? Array.from(workflowNavTabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      : [];
+    if (buttons.length === 0) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? buttons.length - 1
+          : (idx + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+    buttons[nextIdx]?.click();
+  };
+
+  const renderScenarioCard = (wf: WorkflowItem) => {
+    if (!activeWf) return null;
+    const selected = wf.id === activeWf.id;
+    const wfHasLoop = wf.steps.some((s) => typeof s.loopBackToStep === 'number');
+    const wfReadOnly = wf.steps.length > 0 && wf.steps.every((s) => s.permissionLevel === 'read_only');
+    const wfPinned = wf.steps.some((s) => s.pinnedExecutor);
+    return (
+      <button
+        key={wf.id}
+        type="button"
+        role="tab"
+        data-wf-id={wf.id}
+        aria-selected={selected}
+        className={`cc-wf-scenario-card${selected ? ' active' : ''}`}
+        onClick={() => selectWorkflowForLaunch(wf.id)}
+      >
+        <div className="cc-wf-scenario-head">
+          <span className="cc-wf-scenario-name" title={wf.name}>
+            {wf.name}
+          </span>
+          {wf.isBuiltin ? <Badge tone="purple">内置</Badge> : <Badge tone="default">自定义</Badge>}
+        </div>
+        <div className="cc-wf-scenario-meta">
+          <span>{wf.steps.length} 步</span>
+          {wfHasLoop && <span>· 审查修复循环</span>}
+          {wfReadOnly && <span>· 纯只读原地</span>}
+          {wfPinned && <span>· 已存编排</span>}
+        </div>
+      </button>
+    );
+  };
+
   return (
-    <div className="cc-wf-shell">
+    <div className="cc-wf-shell cc-wfs-root">
       <ConfirmModal
         open={pendingOpenTaskId !== null}
         title="离开工作流并打开任务？"
@@ -4036,15 +4194,19 @@ export function WorkflowPage({
       <div className="cc-wf-topbar">
         <div className="cc-wf-heading">
           <h1 className="cc-wf-title">多 Agent 工作流与总控编排</h1>
-          <p className="cc-wf-sub">
-            支持全自动按步流水线与 5 角色总控对话编排 · 步骤卡直选模型、推理阶梯与备选降级链 · 启动前额度预检
-          </p>
         </div>
         <div className="cc-wf-top-actions">
-          <div className="v3-segmented" role="tablist" aria-label="工作流分区导航">
+          <div
+            ref={workflowNavTabsRef}
+            className="v3-segmented"
+            role="tablist"
+            aria-label="工作流分区导航"
+            onKeyDown={handleWorkflowNavKeyDown}
+          >
             <button
               type="button"
               role="tab"
+              tabIndex={activeView === 'launch' ? 0 : -1}
               aria-selected={activeView === 'launch'}
               className={activeView === 'launch' ? 'active' : ''}
               onClick={() => setActiveView('launch')}
@@ -4055,6 +4217,7 @@ export function WorkflowPage({
             <button
               type="button"
               role="tab"
+              tabIndex={activeView === 'runs' ? 0 : -1}
               aria-selected={activeView === 'runs'}
               className={activeView === 'runs' ? 'active' : ''}
               onClick={() => setActiveView('runs')}
@@ -4068,6 +4231,7 @@ export function WorkflowPage({
             <button
               type="button"
               role="tab"
+              tabIndex={activeView === 'library' ? 0 : -1}
               aria-selected={activeView === 'library'}
               className={activeView === 'library' ? 'active' : ''}
               onClick={() => setActiveView('library')}
@@ -4212,7 +4376,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant="primary"
+                      variant="default"
                       loading={resumingRunId === r.id}
                       loadingLabel="恢复中…"
                       onClick={() => void handleResumeRun(r.id)}
@@ -4256,9 +4420,11 @@ export function WorkflowPage({
 
       {/* Initial Loading / Error / Empty States */}
       {initialLoading ? (
-        <Card title="正在加载工作流与团队预设…">
-          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>读取场景流水线、执行记录与 5 角色绑定…</div>
-        </Card>
+        <StatePanel
+          variant="loading"
+          title="正在加载工作流与团队预设…"
+          description="读取场景流水线、执行记录与 5 角色绑定…"
+        />
       ) : !activeWf && loadFailed ? (
         <StatePanel
           variant="error"
@@ -4333,47 +4499,355 @@ export function WorkflowPage({
             </div>
           )}
 
-          {/* Mode Switcher: Pipeline vs Interactive Orchestrator Chat */}
-          <div className="cc-wf-mode-switch" role="tablist" aria-label="选择多 Agent 协作模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={launchMode === 'pipeline'}
-              className={`cc-wf-mode-card${launchMode === 'pipeline' ? ' active' : ''}`}
-              onClick={() => {
-                setLaunchMode('pipeline');
-                setFormError(null);
-              }}
-            >
-              <div className="cc-wf-mode-head">
-                <span className="cc-wf-mode-title">全自动按步流水线</span>
-                <Badge tone="purple">无人值守</Badge>
+          {/* Plan B Split Launch Workbench: Left Sticky Launchpad + Right Wide Orchestration Stream */}
+          <div className="cc-wfs-b-shell">
+            <aside className="cc-wfs-b-launch" aria-label="任务起飞台">
+              <div className="cc-wfs-launch-head">
+                <h2 className="cc-wfs-launch-title">任务起飞台</h2>
+                <p className="cc-wfs-launch-sub">选定模式与目标即可立即起飞，右侧同步微调模型编排</p>
               </div>
-              <span className="cc-wf-mode-desc">
-                一次性下达任务目标，按「规划 → 实现 → 独立盲审 → 修复」固定工序自动接力跑完
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={launchMode === 'orchestrator'}
-              className={`cc-wf-mode-card${launchMode === 'orchestrator' ? ' active' : ''}`}
-              onClick={() => {
-                setLaunchMode('orchestrator');
-                setFormError(null);
-              }}
-            >
-              <div className="cc-wf-mode-head">
-                <span className="cc-wf-mode-title">总控沟通会话（5 角色先聊再派单）</span>
-                <Badge tone="blue">对话统筹</Badge>
-              </div>
-              <span className="cc-wf-mode-desc">
-                生成「编排者」总控主会话，可留空直接进入对话框多轮沟通对齐方案，审批计划后再按 5 角色派单协同
-              </span>
-            </button>
-          </div>
 
-          {launchMode === 'orchestrator' ? (
+              {/* Mode Switcher: Pipeline vs Interactive Orchestrator Chat */}
+              <div className="cc-wf-mode-switch" role="tablist" aria-label="选择多 Agent 协作模式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={launchMode === 'pipeline'}
+                  className={`cc-wf-mode-card${launchMode === 'pipeline' ? ' active' : ''}`}
+                  onClick={() => {
+                    setLaunchMode('pipeline');
+                    setFormError(null);
+                  }}
+                >
+                  <div className="cc-wf-mode-head">
+                    <span className="cc-wf-mode-title">全自动按步流水线</span>
+                    <Badge tone="purple">无人值守</Badge>
+                  </div>
+                  <span className="cc-wf-mode-desc">
+                    一次性下达任务目标，按「规划 → 实现 → 独立盲审 → 修复」固定工序自动接力跑完
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={launchMode === 'orchestrator'}
+                  className={`cc-wf-mode-card${launchMode === 'orchestrator' ? ' active' : ''}`}
+                  onClick={() => {
+                    setLaunchMode('orchestrator');
+                    setFormError(null);
+                  }}
+                >
+                  <div className="cc-wf-mode-head">
+                    <span className="cc-wf-mode-title">总控沟通会话（5 角色先聊再派单）</span>
+                    <Badge tone="blue">对话统筹</Badge>
+                  </div>
+                  <span className="cc-wf-mode-desc">
+                    生成「编排者」总控主会话，可留空直接进入对话框多轮沟通对齐方案，审批计划后再按 5 角色派单协同
+                  </span>
+                </button>
+              </div>
+
+              <div className="cc-wf-context-grid">
+                <div className="cc-field">
+                  <div className="cc-wf-label-row">
+                    <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <FolderIcon size={12} />
+                      <span>目标项目</span>
+                    </span>
+                    {onOpenAddProject && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        onClick={() => onOpenAddProject(targetHostId)}
+                      >
+                        <PlusIcon size={11} />
+                        <span>新建项目</span>
+                      </button>
+                    )}
+                  </div>
+                  <StudioSelect
+                    ariaLabel="选择目标项目"
+                    value={emptyLaunchHost ? '' : (selectedProject?.id ?? '')}
+                    onChange={(pid) => {
+                      setEmptyLaunchHostId(null);
+                      setProjectId(pid);
+                      setFormError(null);
+                    }}
+                    placeholder={
+                      emptyLaunchHost
+                        ? `宿主机「${emptyLaunchHost.name}」暂无已登记项目`
+                        : '暂无已登记项目（请先新建项目）'
+                    }
+                    options={sortedProjectOptions}
+                  />
+                </div>
+
+                <div className="cc-field">
+                  <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <GitForkIcon size={12} />
+                    <span>执行隔离模式</span>
+                  </span>
+                  <StudioSelect
+                    ariaLabel="选择执行隔离模式"
+                    value={isolationMode}
+                    onChange={(v) => {
+                      setIsolationTouched(true);
+                      setIsolationMode(v as 'worktree' | 'main_dir');
+                    }}
+                    options={[
+                      { value: 'worktree', label: 'Worktree 独立分支（推荐，不污染主目录）' },
+                      { value: 'main_dir', label: '当前目录原地执行（适合只读审查 / 非 Git 目录）' },
+                    ]}
+                  />
+                </div>
+
+                {launchMode === 'pipeline' &&
+                  launchSteps.map(
+                    (step, index) =>
+                      typeof step.loopBackToStep === 'number' && (
+                        <div key={index} className="cc-field" style={{ minWidth: 0 }}>
+                          <span className="cc-label">
+                            步骤 {index + 1} · {step.name} 循环上限
+                          </span>
+                          <StudioSelect
+                            ariaLabel={loopEdgesLabel(launchSteps, index)}
+                            value={step.maxLoops === null ? 'unlimited' : String(step.maxLoops ?? 3)}
+                            onChange={(value) =>
+                              updateLaunchStep(index, {
+                                maxLoops: value === 'unlimited' ? null : Number(value),
+                              })
+                            }
+                            options={loopOptions(step.maxLoops)}
+                          />
+                        </div>
+                      ),
+                  )}
+              </div>
+
+              {realProjects.length === 0 ? (
+                <Banner
+                  tone="amber"
+                  action={
+                    onOpenAddProject ? (
+                      <Button type="button" size="sm" variant="default" onClick={() => onOpenAddProject(targetHostId)}>
+                        + 新建项目
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  {launchMode === 'orchestrator'
+                    ? '当前尚无已登记的真实项目目录，请先登记至少一个项目后再创建总控编排会话。'
+                    : '当前尚无已登记的真实项目目录（已自动排除临时自由对话工作区），请先登记至少一个项目后再启动多步工作流。'}
+                </Banner>
+              ) : emptyLaunchHost ? (
+                <Banner
+                  tone="amber"
+                  action={
+                    onOpenAddProject ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        onClick={() => onOpenAddProject(emptyLaunchHost.id)}
+                      >
+                        + 在 {emptyLaunchHost.name} 新建项目
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  宿主机「{emptyLaunchHost.name}」尚未登记代码仓库，请先在该宿主机新建项目，或在上方切换其他已登记项目。
+                </Banner>
+              ) : null}
+
+              {hostOffline && targetHost && (
+                <Banner tone="error">
+                  {launchMode === 'orchestrator'
+                    ? `项目「${selectedProject?.name}」所属宿主机「${targetHost.name}」当前离线，请等待宿主机上线或切换在线宿主机上的项目。`
+                    : `项目「${selectedProject?.name}」所属宿主机「${targetHost.name}」当前离线。为防止产生无法推进的僵尸工作流，请等待宿主机重连或切换至在线宿主机上的项目。`}
+                </Banner>
+              )}
+
+              {launchMode === 'orchestrator' ? (
+                <>
+                  <label className="cc-field">
+                    <span className="cc-label cc-wf-label-row">
+                      <span>首条沟通指令（选填 · 留空则直接进入空白总控会话开聊）</span>
+                      <span className="v3-kbd-only" style={{ color: 'var(--text-3)' }}>
+                        {formatShortcutForOs('⌘⏎')} 快捷进入
+                      </span>
+                    </span>
+                    <textarea
+                      ref={goalTextareaRef}
+                      className="cc-input"
+                      aria-label="总控会话首条指令"
+                      readOnly={teamBusy}
+                      style={{ minHeight: 74, padding: 10, resize: 'vertical' }}
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
+                          e.preventDefault();
+                          void handleLaunchOrchestratorSession();
+                        }
+                      }}
+                      placeholder="可直接留空点击下方按钮进入总控对话窗口边聊边定；也可先写下初步需求，进入会话后总控将立即开始分析并提交拆解计划…"
+                    />
+                  </label>
+
+                  <label className="cc-field">
+                    <span className="cc-label">会话标题（选填 · 留空将在发送首条消息时自动命名）</span>
+                    <input
+                      className="cc-input"
+                      aria-label="总控会话标题"
+                      readOnly={teamBusy}
+                      value={title}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="例如：支付模块架构升级总控"
+                    />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="cc-field">
+                    <span className="cc-label cc-wf-label-row">
+                      <span>
+                        任务目标（必填 · 将注入 <code className="mono">{'{{task_goal}}'}</code>）
+                      </span>
+                      <span className="v3-kbd-only" style={{ color: 'var(--text-3)' }}>
+                        {formatShortcutForOs('⌘⏎')} 快捷启动
+                      </span>
+                    </span>
+                    <textarea
+                      ref={goalTextareaRef}
+                      className="cc-input"
+                      aria-label="工作流任务目标"
+                      readOnly={teamBusy}
+                      style={{ minHeight: 76, padding: 10, resize: 'vertical' }}
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
+                          e.preventDefault();
+                          void handleRunWorkflow();
+                        }
+                      }}
+                      placeholder="详细描述需求背景、验收标准、需要关注的边界或限制条件…"
+                    />
+                  </label>
+
+                  <label className="cc-field">
+                    <span className="cc-label">任务标题（选填 · 留空自动提取任务目标首行）</span>
+                    <input
+                      className="cc-input"
+                      aria-label="工作流任务标题"
+                      readOnly={teamBusy}
+                      value={title}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="例如：重构通知中心分页并补充边界单元测试"
+                    />
+                  </label>
+                </>
+              )}
+
+              {formError && <FieldHint tone="error">{formError}</FieldHint>}
+
+              <div className="cc-wf-launch-footer">
+                <div className="cc-wf-policy-checks">
+                  <label className="cc-wf-check-label">
+                    <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
+                    <span>限流/故障自动切换执行器</span>
+                  </label>
+                  <label className="cc-wf-check-label">
+                    <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
+                    <span>额度恢复后安全点切回</span>
+                  </label>
+                  {(launchMode === 'pipeline' || description.trim().length > 0) && (
+                    <label className="cc-wf-check-label">
+                      <input
+                        type="checkbox"
+                        checked={autoJumpOnStart}
+                        onChange={(e) => setAutoJumpOnStart(e.target.checked)}
+                      />
+                      <span>启动后立即进入会话</span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="cc-wf-launch-cta">
+                  {launchMode === 'orchestrator' ? (
+                    <>
+                      {orchestratorIssue?.severity === 'error' && (
+                        <span className="cc-wf-blocker-hint" role="alert">
+                          总控「编排者」当前不可用，请切换备选或开启自动切换
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        loading={pendingAction === 'launch'}
+                        loadingLabel="正在创建…"
+                        disabled={
+                          launchBlocked ||
+                          !activeTeam ||
+                          realProjects.length === 0 ||
+                          Boolean(emptyLaunchHost) ||
+                          hostOffline ||
+                          orchestratorIssue?.severity === 'error'
+                        }
+                        onClick={() => void handleLaunchOrchestratorSession()}
+                      >
+                        <PlayIcon size={12} />
+                        {description.trim().length > 0 ? '启动总控沟通会话 →' : '创建并进入总控会话 →'}
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      {blockingStepIssues.length > 0 && (
+                        <span className="cc-wf-blocker-hint" role="alert">
+                          有 {blockingStepIssues.length} 个步骤存在渠道不可用或额度耗尽，请切换备选或开启自动切换
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        loading={pendingAction === 'launch'}
+                        loadingLabel="正在启动…"
+                        disabled={
+                          launchBlocked ||
+                          realProjects.length === 0 ||
+                          Boolean(emptyLaunchHost) ||
+                          hostOffline ||
+                          blockingStepIssues.length > 0
+                        }
+                        onClick={() => void handleRunWorkflow()}
+                      >
+                        <PlayIcon size={12} />
+                        运行此工作流
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </aside>
+
+            <div className="cc-wfs-b-orch">
+              {launchMode === 'orchestrator' ? (
             <>
               {/* Orchestrator Layer 1: Team Preset & Optional Workflow Blueprint */}
               <Card
@@ -4387,7 +4861,7 @@ export function WorkflowPage({
                         <Button
                           type="button"
                           size="sm"
-                          variant="primary"
+                          variant="default"
                           disabled={teamBusy || refreshing}
                           loading={pendingAction === 'save'}
                           loadingLabel="保存中…"
@@ -4527,7 +5001,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant={isRolesDirty ? 'primary' : 'default'}
+                      variant="default"
                       loading={pendingAction === 'save'}
                       loadingLabel="保存中…"
                       disabled={!isRolesDirty || teamBusy || refreshing || Boolean(conflict)}
@@ -4574,7 +5048,7 @@ export function WorkflowPage({
                               >
                                 {meta.short}
                               </span>
-                              <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
+                              <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
                               {isOrch && <Badge tone="blue">总控主会话</Badge>}
                               <HarnessBadge kind={rb.harness} />
                               {roleCh && <Badge tone="purple">{roleCh.name}</Badge>}
@@ -4717,196 +5191,6 @@ export function WorkflowPage({
                     })}
                 </div>
               </Card>
-
-              {/* Orchestrator Layer 3: Target Project & Optional Initial Message */}
-              <Card title="3. 绑定项目与进入总控沟通会话">
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div className="cc-wf-context-grid">
-                    <div className="cc-field">
-                      <div className="cc-wf-label-row">
-                        <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                          <FolderIcon size={12} />
-                          <span>目标项目</span>
-                        </span>
-                        {onOpenAddProject && (
-                          <button
-                            type="button"
-                            className="cc-mini-btn"
-                            onClick={() => onOpenAddProject(targetHostId)}
-                          >
-                            <PlusIcon size={11} />
-                            <span>新建项目</span>
-                          </button>
-                        )}
-                      </div>
-                      <StudioSelect
-                        ariaLabel="选择目标项目"
-                        value={emptyLaunchHost ? '' : (selectedProject?.id ?? '')}
-                        onChange={(pid) => {
-                          setEmptyLaunchHostId(null);
-                          setProjectId(pid);
-                          setFormError(null);
-                        }}
-                        placeholder={
-                          emptyLaunchHost
-                            ? `宿主机「${emptyLaunchHost.name}」暂无已登记项目`
-                            : '暂无已登记项目（请先新建项目）'
-                        }
-                        options={sortedProjectOptions}
-                      />
-                    </div>
-
-                    <div className="cc-field">
-                      <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                        <GitForkIcon size={12} />
-                        <span>执行隔离模式</span>
-                      </span>
-                      <StudioSelect
-                        ariaLabel="选择执行隔离模式"
-                        value={isolationMode}
-                        onChange={(v) => {
-                          setIsolationTouched(true);
-                          setIsolationMode(v as 'worktree' | 'main_dir');
-                        }}
-                        options={[
-                          { value: 'worktree', label: 'Worktree 独立分支（推荐，不污染主目录）' },
-                          { value: 'main_dir', label: '当前目录原地执行（适合只读审查 / 非 Git 目录）' },
-                        ]}
-                      />
-                    </div>
-                  </div>
-
-                  {realProjects.length === 0 ? (
-                    <Banner
-                      tone="amber"
-                      action={
-                        onOpenAddProject ? (
-                          <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(targetHostId)}>
-                            + 新建项目
-                          </Button>
-                        ) : undefined
-                      }
-                    >
-                      当前尚无已登记的真实项目目录，请先登记至少一个项目后再创建总控编排会话。
-                    </Banner>
-                  ) : emptyLaunchHost ? (
-                    <Banner
-                      tone="amber"
-                      action={
-                        onOpenAddProject ? (
-                          <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(emptyLaunchHost.id)}>
-                            + 在 {emptyLaunchHost.name} 新建项目
-                          </Button>
-                        ) : undefined
-                      }
-                    >
-                      宿主机「{emptyLaunchHost.name}」尚未登记代码仓库，请先在该宿主机新建项目，或在上方切换其他已登记项目。
-                    </Banner>
-                  ) : null}
-
-                  {hostOffline && targetHost && (
-                    <Banner tone="error">
-                      项目「{selectedProject?.name}」所属宿主机「{targetHost.name}」当前离线，请等待宿主机上线或切换在线宿主机上的项目。
-                    </Banner>
-                  )}
-
-                  <label className="cc-field">
-                    <span className="cc-label cc-wf-label-row">
-                      <span>首条沟通指令（选填 · 留空则直接进入空白总控会话开聊）</span>
-                      <span className="v3-kbd-only" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        {formatShortcutForOs('⌘⏎')} 快捷进入
-                      </span>
-                    </span>
-                    <textarea
-                      ref={goalTextareaRef}
-                      className="cc-input"
-                      aria-label="总控会话首条指令"
-                      readOnly={teamBusy}
-                      style={{ minHeight: 84, padding: 10, resize: 'vertical' }}
-                      value={description}
-                      onChange={(e) => {
-                        setDescription(e.target.value);
-                        if (formError) setFormError(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
-                          e.preventDefault();
-                          void handleLaunchOrchestratorSession();
-                        }
-                      }}
-                      placeholder="可直接留空点击下方按钮进入总控对话窗口边聊边定；也可先写下初步需求，进入会话后总控将立即开始分析并提交拆解计划…"
-                    />
-                  </label>
-
-                  <label className="cc-field">
-                    <span className="cc-label">会话标题（选填 · 留空将在发送首条消息时自动命名）</span>
-                    <input
-                      className="cc-input"
-                      aria-label="总控会话标题"
-                      readOnly={teamBusy}
-                      value={title}
-                      onChange={(e) => {
-                        setTitle(e.target.value);
-                        if (formError) setFormError(null);
-                      }}
-                      placeholder="例如：支付模块架构升级总控"
-                    />
-                  </label>
-
-                  {formError && <FieldHint tone="error">{formError}</FieldHint>}
-
-                  <div className="cc-wf-launch-footer">
-                    <div className="cc-wf-policy-checks">
-                      <label className="cc-wf-check-label">
-                        <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
-                        <span>限流/故障自动切换执行器</span>
-                      </label>
-                      <label className="cc-wf-check-label">
-                        <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
-                        <span>额度恢复后安全点切回</span>
-                      </label>
-                      {description.trim().length > 0 && (
-                        <label className="cc-wf-check-label">
-                          <input
-                            type="checkbox"
-                            checked={autoJumpOnStart}
-                            onChange={(e) => setAutoJumpOnStart(e.target.checked)}
-                          />
-                          <span>启动后立即进入会话</span>
-                        </label>
-                      )}
-                    </div>
-
-                    <div className="cc-wf-launch-cta">
-                      {orchestratorIssue?.severity === 'error' && (
-                        <span className="cc-wf-blocker-hint" role="alert">
-                          总控「编排者」当前不可用，请切换备选或开启自动切换
-                        </span>
-                      )}
-                      <Button
-                        type="button"
-                        variant="primary"
-                        size="sm"
-                        loading={pendingAction === 'launch'}
-                        loadingLabel="正在创建…"
-                        disabled={
-                          launchBlocked ||
-                          !activeTeam ||
-                          realProjects.length === 0 ||
-                          Boolean(emptyLaunchHost) ||
-                          hostOffline ||
-                          orchestratorIssue?.severity === 'error'
-                        }
-                        onClick={() => void handleLaunchOrchestratorSession()}
-                      >
-                        <PlayIcon size={12} />
-                        {description.trim().length > 0 ? '启动总控沟通会话 →' : '创建并进入总控会话 →'}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </Card>
             </>
           ) : (
             <>
@@ -4937,35 +5221,23 @@ export function WorkflowPage({
               </div>
             }
           >
-            <div ref={scenarioGridRef} className="cc-wf-scenario-grid" role="tablist" aria-label="切换工作流场景模板">
-              {items.map((wf) => {
-                const selected = wf.id === activeWf.id;
-                const wfHasLoop = wf.steps.some((s) => typeof s.loopBackToStep === 'number');
-                const wfReadOnly = wf.steps.length > 0 && wf.steps.every((s) => s.permissionLevel === 'read_only');
-                const wfPinned = wf.steps.some((s) => s.pinnedExecutor);
-                return (
-                  <button
-                    key={wf.id}
-                    type="button"
-                    role="tab"
-                    data-wf-id={wf.id}
-                    aria-selected={selected}
-                    className={`cc-wf-scenario-card${selected ? ' active' : ''}`}
-                    onClick={() => selectWorkflowForLaunch(wf.id)}
-                  >
-                    <div className="cc-wf-scenario-head">
-                      <span className="cc-wf-scenario-name">{wf.name}</span>
-                      {wf.isBuiltin ? <Badge tone="purple">内置</Badge> : <Badge tone="default">自定义</Badge>}
-                    </div>
-                    <div className="cc-wf-scenario-meta">
-                      <span>{wf.steps.length} 步</span>
-                      {wfHasLoop && <span>· 审查修复循环</span>}
-                      {wfReadOnly && <span>· 纯只读原地</span>}
-                      {wfPinned && <span>· 已存编排</span>}
-                    </div>
-                  </button>
-                );
-              })}
+            <div ref={scenarioGridRef} role="tablist" aria-label="切换工作流场景模板">
+              <div className="cc-wf-scenario-grid">
+                {items.slice(0, 6).map((wf) => renderScenarioCard(wf))}
+              </div>
+              {items.length > 6 && (
+                <details
+                  className="cc-wfs-more-scenarios"
+                  open={items.findIndex((w) => w.id === activeWf.id) >= 6 || undefined}
+                >
+                  <summary className="cc-wfs-more-summary">
+                    <span>显示其余 {items.length - 6} 个场景模板</span>
+                  </summary>
+                  <div className="cc-wf-scenario-grid">
+                    {items.slice(6).map((wf) => renderScenarioCard(wf))}
+                  </div>
+                </details>
+              )}
             </div>
 
             {pendingScenarioWfId && (
@@ -5049,7 +5321,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant="primary"
+                      variant="default"
                       loading={savingStepOrch}
                       loadingLabel="保存中…"
                       disabled={savingStepOrch || syncingStepsToTeam || resettingStepOrch}
@@ -5206,7 +5478,7 @@ export function WorkflowPage({
                 <Button
                   type="button"
                   size="sm"
-                  variant={stepsCustomized ? 'primary' : 'default'}
+                  variant="default"
                   loading={savingStepOrch}
                   loadingLabel="保存中…"
                   disabled={!stepsCustomized || teamBusy || savingStepOrch || syncingStepsToTeam || resettingStepOrch}
@@ -5433,217 +5705,22 @@ export function WorkflowPage({
               </div>
             )}
           </Card>
-
-          {/* Layer 3: Target Context, Guardrails & Launchpad */}
-          <Card title="3. 绑定项目、护栏与任务目标">
-            <div style={{ display: 'grid', gap: 12 }}>
-              <div className="cc-wf-context-grid">
-                <div className="cc-field">
-                  <div className="cc-wf-label-row">
-                    <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <FolderIcon size={12} />
-                      <span>目标项目</span>
-                    </span>
-                    {onOpenAddProject && (
-                      <button
-                        type="button"
-                        className="cc-mini-btn"
-                        onClick={() => onOpenAddProject(targetHostId)}
-                      >
-                        <PlusIcon size={11} />
-                        <span>新建项目</span>
-                      </button>
-                    )}
-                  </div>
-                  <StudioSelect
-                    ariaLabel="选择目标项目"
-                    value={emptyLaunchHost ? '' : (selectedProject?.id ?? '')}
-                    onChange={(pid) => {
-                      setEmptyLaunchHostId(null);
-                      setProjectId(pid);
-                      setFormError(null);
-                    }}
-                    placeholder={
-                      emptyLaunchHost
-                        ? `宿主机「${emptyLaunchHost.name}」暂无已登记项目`
-                        : '暂无已登记项目（请先新建项目）'
-                    }
-                    options={sortedProjectOptions}
-                  />
-                </div>
-
-                <div className="cc-field">
-                  <span className="cc-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <GitForkIcon size={12} />
-                    <span>执行隔离模式</span>
-                  </span>
-                  <StudioSelect
-                    ariaLabel="选择执行隔离模式"
-                    value={isolationMode}
-                    onChange={(v) => {
-                      setIsolationTouched(true);
-                      setIsolationMode(v as 'worktree' | 'main_dir');
-                    }}
-                    options={[
-                      { value: 'worktree', label: 'Worktree 独立分支（推荐，不污染主目录）' },
-                      { value: 'main_dir', label: '当前目录原地执行（适合只读审查 / 非 Git 目录）' },
-                    ]}
-                  />
-                </div>
-
-                {launchSteps.map((step, index) => typeof step.loopBackToStep === 'number' && (
-                  <div key={index} className="cc-field" style={{ minWidth: 0 }}>
-                    <span className="cc-label">步骤 {index + 1} · {step.name} 循环上限</span>
-                    <StudioSelect
-                      ariaLabel={loopEdgesLabel(launchSteps, index)}
-                      value={step.maxLoops === null ? 'unlimited' : String(step.maxLoops ?? 3)}
-                      onChange={value => updateLaunchStep(index, {
-                        maxLoops: value === 'unlimited' ? null : Number(value),
-                      })}
-                      options={loopOptions(step.maxLoops)}
-                    />
-                  </div>
-                ))}
-              </div>
-
-              {realProjects.length === 0 ? (
-                <Banner
-                  tone="amber"
-                  action={
-                    onOpenAddProject ? (
-                      <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(targetHostId)}>
-                        + 新建项目
-                      </Button>
-                    ) : undefined
-                  }
-                >
-                  当前尚无已登记的真实项目目录（已自动排除临时自由对话工作区），请先登记至少一个项目后再启动多步工作流。
-                </Banner>
-              ) : emptyLaunchHost ? (
-                <Banner
-                  tone="amber"
-                  action={
-                    onOpenAddProject ? (
-                      <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(emptyLaunchHost.id)}>
-                        + 在 {emptyLaunchHost.name} 新建项目
-                      </Button>
-                    ) : undefined
-                  }
-                >
-                  宿主机「{emptyLaunchHost.name}」尚未登记代码仓库，请先在该宿主机新建项目，或在上方切换其他已登记项目。
-                </Banner>
-              ) : null}
-
-              {hostOffline && targetHost && (
-                <Banner tone="error">
-                  项目「{selectedProject?.name}」所属宿主机「{targetHost.name}」当前离线。为防止产生无法推进的僵尸工作流，请等待宿主机重连或切换至在线宿主机上的项目。
-                </Banner>
-              )}
-
-              <label className="cc-field">
-                <span className="cc-label cc-wf-label-row">
-                  <span>任务目标（必填 · 将注入 <code className="mono">{'{{task_goal}}'}</code>）</span>
-                  <span className="v3-kbd-only" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                    {formatShortcutForOs('⌘⏎')} 快捷启动
-                  </span>
-                </span>
-                <textarea
-                  ref={goalTextareaRef}
-                  className="cc-input"
-                  aria-label="工作流任务目标"
-                  readOnly={teamBusy}
-                  style={{ minHeight: 88, padding: 10, resize: 'vertical' }}
-                  value={description}
-                  onChange={(e) => {
-                    setDescription(e.target.value);
-                    if (formError) setFormError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
-                      e.preventDefault();
-                      void handleRunWorkflow();
-                    }
-                  }}
-                  placeholder="详细描述需求背景、验收标准、需要关注的边界或限制条件…"
-                />
-              </label>
-
-              <label className="cc-field">
-                <span className="cc-label">任务标题（选填 · 留空自动提取任务目标首行）</span>
-                <input
-                  className="cc-input"
-                  aria-label="工作流任务标题"
-                  readOnly={teamBusy}
-                  value={title}
-                  onChange={(e) => {
-                    setTitle(e.target.value);
-                    if (formError) setFormError(null);
-                  }}
-                  placeholder="例如：重构通知中心分页并补充边界单元测试"
-                />
-              </label>
-
-              {formError && <FieldHint tone="error">{formError}</FieldHint>}
-
-              <div className="cc-wf-launch-footer">
-                <div className="cc-wf-policy-checks">
-                  <label className="cc-wf-check-label">
-                    <input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />
-                    <span>限流/故障自动切换执行器</span>
-                  </label>
-                  <label className="cc-wf-check-label">
-                    <input type="checkbox" checked={safeReturn} onChange={(e) => setSafeReturn(e.target.checked)} />
-                    <span>额度恢复后安全点切回</span>
-                  </label>
-                  <label className="cc-wf-check-label">
-                    <input
-                      type="checkbox"
-                      checked={autoJumpOnStart}
-                      onChange={(e) => setAutoJumpOnStart(e.target.checked)}
-                    />
-                    <span>启动后立即进入会话</span>
-                  </label>
-                </div>
-
-                <div className="cc-wf-launch-cta">
-                  {blockingStepIssues.length > 0 && (
-                    <span className="cc-wf-blocker-hint" role="alert">
-                      有 {blockingStepIssues.length} 个步骤存在渠道不可用或额度耗尽，请切换备选或开启自动切换
-                    </span>
-                  )}
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    loading={pendingAction === 'launch'}
-                    loadingLabel="正在启动…"
-                    disabled={
-                      launchBlocked ||
-                      realProjects.length === 0 ||
-                      Boolean(emptyLaunchHost) ||
-                      hostOffline ||
-                      blockingStepIssues.length > 0
-                    }
-                    onClick={() => void handleRunWorkflow()}
-                  >
-                    <PlayIcon size={12} />
-                    运行此工作流
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </Card>
             </>
           )}
+            </div>
+          </div>
         </div>
       ) : activeView === 'runs' ? (
-        /* ==================== VIEW 2: EXECUTION HISTORY & LIVE MONITOR ==================== */
-        <Card
-          title={`工作流执行记录 (${filteredRuns.length})`}
-          subtitle="实时追踪步骤推进、审查结论与循环次数；运行中的工作流可随时安全终止。"
-          action={
-            <div className="v3-segmented" role="tablist" aria-label="筛选执行记录状态">
+        /* ==================== VIEW 2: EXECUTION HISTORY & LIVE MONITOR (PLAN B MASTER-DETAIL) ==================== */
+        <div className="cc-wfs-runs-shell">
+          <div className="cc-wfs-runs-toolbar">
+            <div
+              ref={runFilterTabsRef}
+              className="v3-segmented cc-wfs-runs-filter-tabs"
+              role="tablist"
+              aria-label="筛选执行记录状态"
+              onKeyDown={handleRunFilterKeyDown}
+            >
               {(
                 [
                   ['all', `全部 (${runs.length})`],
@@ -5656,16 +5733,34 @@ export function WorkflowPage({
                   key={k}
                   type="button"
                   role="tab"
+                  tabIndex={runFilter === k ? 0 : -1}
                   aria-selected={runFilter === k}
                   className={runFilter === k ? 'active' : ''}
-                  onClick={() => setRunFilter(k)}
+                  onClick={() => {
+                    setRunFilter(k);
+                    setShowAllRuns(false);
+                  }}
                 >
                   {lbl}
                 </button>
               ))}
             </div>
-          }
-        >
+            <div className="cc-wfs-runs-kpis" aria-label="执行记录统计摘要">
+              <span className="cc-wfs-runs-kpi">
+                运行中 <strong className="cc-wfs-runs-kpi-val is-live">{runningRunsCount}</strong>
+              </span>
+              <span className="cc-wfs-runs-kpi">
+                待处理 <strong className="cc-wfs-runs-kpi-val is-ask">{pausedRunsCount}</strong>
+              </span>
+              <span className="cc-wfs-runs-kpi">
+                已完成 <strong className="cc-wfs-runs-kpi-val">{completedRunsCount}</strong>
+              </span>
+              <span className="cc-wfs-runs-kpi">
+                异常 <strong className="cc-wfs-runs-kpi-val is-alert">{endedErrorRunsCount}</strong>
+              </span>
+            </div>
+          </div>
+
           {filteredRuns.length === 0 ? (
             <StatePanel
               compact
@@ -5676,157 +5771,298 @@ export function WorkflowPage({
                   ? '切回「启动流水线」选择场景模板与每步模型即可发起首次多 Agent 协作任务。'
                   : '可切换其他状态筛选查看历史记录。'
               }
-              actionLabel={runs.length === 0 ? '去启动工作流' : undefined}
-              onAction={runs.length === 0 ? () => setActiveView('launch') : undefined}
+              actionLabel={runs.length === 0 ? '去启动工作流' : '查看全部记录'}
+              onAction={runs.length === 0 ? () => setActiveView('launch') : () => setRunFilter('all')}
             />
-          ) : (
-            <div style={{ display: 'grid', gap: 10 }}>
-              {visibleRuns.map((r) => {
-                const wfName = r.workflowName || items.find((w) => w.id === r.workflowId)?.name || '工作流';
-                const projName = r.projectId ? projects.find((p) => p.id === r.projectId)?.name : null;
-                const totalSteps = r.totalSteps || items.find((w) => w.id === r.workflowId)?.steps.length || 0;
-                const isActiveRun = r.status === 'running' || r.status === 'queued' || r.status === 'paused';
-                const armed = cancelRunConfirm.armedKey === r.id;
-                const stepList = r.steps ?? [];
-                const statusTone =
-                  r.status === 'completed'
-                    ? 'green'
-                    : r.status === 'failed'
-                      ? 'red'
-                      : r.status === 'cancelled' || r.status === 'paused'
-                        ? 'amber'
-                        : 'blue';
-                return (
-                  <div key={r.id} className="cc-wf-run-card">
-                    <div className="cc-wf-run-head">
-                      <div className="cc-wf-run-title-wrap">
-                        <Badge tone={statusTone}>{formatWorkflowRunStatusLabel(r)}</Badge>
-                        <strong className="cc-wf-run-task-title">{r.taskTitle || wfName}</strong>
-                        {projName && <Badge tone="default">{projName}</Badge>}
-                      </div>
-                      <div className="cc-wf-run-actions">
-                        {reviewAction(r)}
-                        {r.status === 'paused' && canRetryRun(r) && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            loading={resumingRunId === r.id}
-                            loadingLabel="恢复中…"
-                            onClick={() => void handleResumeRun(r.id)}
-                          >
-                            <PlayIcon size={11} />
-                            继续运行
-                          </Button>
-                        )}
-                        {isActiveRun && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="danger"
-                            loading={cancellingRunId === r.id}
-                            loadingLabel="终止中…"
-                            onClick={() => cancelRunConfirm.trigger(r.id, () => void handleCancelRun(r.id))}
-                          >
-                            <StopSquareIcon size={11} />
-                            {armed ? '确认终止？' : '终止工作流'}
-                          </Button>
-                        )}
-                        <Button type="button" size="sm" variant="ghost" onClick={() => handleRerunFromHistory(r)}>
-                          套用重跑
-                        </Button>
-                        <Button type="button" size="sm" variant="default" disabled={teamBusy} onClick={() => requestOpenWorkflowTask(r.taskId)}>
-                          查看任务 →
-                        </Button>
-                      </div>
-                    </div>
+          ) : (() => {
+            const cur = selectedRun ?? filteredRuns[0]!;
+            const curWfName =
+              cur.workflowName || items.find((w) => w.id === cur.workflowId)?.name || '工作流';
+            const curProjName = cur.projectId
+              ? projects.find((p) => p.id === cur.projectId)?.name ?? null
+              : null;
+            const curTotalSteps =
+              cur.totalSteps || items.find((w) => w.id === cur.workflowId)?.steps.length || 0;
+            const curIsActive =
+              cur.status === 'running' || cur.status === 'queued' || cur.status === 'paused';
+            const curArmedCancel = cancelRunConfirm.armedKey === cur.id;
+            const curSteps = cur.steps ?? [];
+            const curStatusTone =
+              cur.status === 'completed'
+                ? 'green'
+                : cur.status === 'failed'
+                  ? 'red'
+                  : cur.status === 'cancelled' || cur.status === 'paused'
+                    ? 'amber'
+                    : 'blue';
+            const curBucket = workflowRunStatusBucket(cur.status);
+            const {
+              headline: curHeadline,
+              hasRawDiagnostic: curHasRawDiag,
+              diagnosticSummary: curDiagSummary,
+              rawText: curRawText,
+            } = sanitizeWorkflowRunHeadline(cur.taskTitle, curWfName);
+            const curReviewBtn = reviewAction(cur, true);
+            const curCanRetry = cur.status === 'paused' && canRetryRun(cur);
+            const isSettledCur = !curIsActive;
+            const shownSteps =
+              isSettledCur && curSteps.length > 4 ? curSteps.slice(-3) : curSteps;
+            const earlierSteps =
+              isSettledCur && curSteps.length > 4 ? curSteps.slice(0, -3) : [];
 
-                    <div className="cc-wf-run-meta">
-                      <span>{wfName}</span>
-                      <span>
-                        · 步骤 {r.currentStepIndex + 1}
-                        {totalSteps > 0 ? `/${totalSteps}` : ''}
+            const renderStepTimeline = (stepsToRender: typeof curSteps) => (
+              <div className="cc-wfs-runs-timeline">
+                {stepsToRender.map((sr, sIdx) => {
+                  const v = translateWorkflowStepVerdict(sr.verdict);
+                  const stepBucket = workflowRunStatusBucket(sr.status);
+                  return (
+                    <div key={sr.id} className="cc-wfs-runs-tl-step">
+                      <span className={`cc-wfs-runs-tl-marker is-${stepBucket}`} aria-hidden="true">
+                        {sr.status === 'completed' ? (
+                          <CheckIcon size={11} />
+                        ) : sr.status === 'failed' || sr.status === 'cancelled' ? (
+                          <CloseIcon size={11} />
+                        ) : (
+                          sIdx + 1
+                        )}
                       </span>
-                      <span>· 修复循环 {r.loopCount} 次</span>
-                      <span>· 开始 {formatDateTimeShort(r.startedAt)}</span>
-                      <span>· 耗时 {formatDurationShort(r.startedAt, r.endedAt)}</span>
-                      <span className="mono" style={{ color: 'var(--quiet)' }}>
-                        {r.id}
-                      </span>
-                    </div>
-
-                    {stepList.length > 0 && (
-                      <div className="cc-wf-run-trace">
-                        {stepList.map((sr, sIdx) => (
-                          <div key={sr.id} className="cc-wf-run-trace-item">
-                            {sIdx > 0 && <ArrowRightIcon size={10} style={{ color: 'var(--quiet)', flexShrink: 0 }} />}
+                      <div className="cc-wfs-runs-tl-body">
+                        <div className="cc-wfs-runs-tl-top">
+                          <span className="cc-wfs-runs-tl-name">
+                            {sr.stepName}
+                            {sr.iteration > 1 ? ` · 第 ${sr.iteration} 轮` : ''}
+                          </span>
+                          {v && (
+                            <span className={`cc-wfs-runs-verdict is-${v.tone}`}>{v.label}</span>
+                          )}
+                        </div>
+                        <div className="cc-wfs-runs-tl-meta">
+                          <span
+                            className="cc-wfs-runs-tl-model"
+                            title={`${sr.harness} / ${sr.model || sr.harness}`}
+                          >
+                            {sr.harness} · {shortenWorkflowModelLabel(sr.model || sr.harness)}
+                          </span>
+                          <span>耗时 {formatDurationShort(sr.startedAt, sr.endedAt)}</span>
+                          {sr.outputArtifactPath && (
                             <span
-                              className={`cc-wf-trace-pill is-${sr.status}`}
-                              title={`${sr.stepName} · ${sr.harness}/${sr.model}${sr.verdict ? ` · ${sr.verdict}` : ''}`}
+                              className="cc-wfs-runs-tl-artifact"
+                              title={sr.outputArtifactPath}
                             >
-                              {sr.status === 'completed' ? (
-                                <CheckIcon size={10} />
-                              ) : sr.status === 'failed' || sr.status === 'cancelled' ? (
-                                <CloseIcon size={10} />
-                              ) : (
-                                <span className="cc-wf-trace-dot" />
-                              )}
-                              <span>
-                                {sr.stepName}
-                                {sr.iteration > 1 ? ` #${sr.iteration}` : ''}
-                              </span>
-                              <span className="mono cc-wf-trace-model">{sr.model || sr.harness}</span>
-                              {sr.verdict && (
-                                <span
-                                  className={`cc-wf-verdict-tag ${
-                                    sr.verdict === 'PASS' ? 'is-pass' : 'is-warn'
-                                  }`}
-                                >
-                                  {sr.verdict === 'PASS'
-                                    ? 'PASS'
-                                    : sr.verdict === 'MANUAL_PASS'
-                                      ? '人工放行'
-                                      : sr.verdict === 'EMPTY_OUTPUT'
-                                        ? '无有效输出'
-                                        : sr.verdict === 'ARTIFACT_WRITE_FAILED'
-                                          ? '产物写入失败'
-                                          : sr.verdict === 'QUOTA_EXHAUSTED'
-                                            ? '额度耗尽已暂停'
-                                            : sr.verdict === 'INTERRUPTED'
-                                              ? '中断待恢复'
-                                              : REVIEW_REASONS[sr.verdict] ?? sr.verdict}
-                                </span>
-                              )}
+                              产物 {workflowArtifactBasename(sr.outputArtifactPath)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+
+            return (
+              <div className="cc-wfs-runs-split">
+                <aside className="cc-wfs-runs-rail" aria-label="执行记录列表">
+                  <div className="cc-wfs-runs-rail-head">
+                    <span>共 {filteredRuns.length} 条记录</span>
+                    <span>点选切换详情</span>
+                  </div>
+                  <div className="cc-wfs-runs-rail-list">
+                    {visibleRuns.map((r) => {
+                      const rWfName =
+                        r.workflowName || items.find((w) => w.id === r.workflowId)?.name || '工作流';
+                      const rTotal =
+                        r.totalSteps || items.find((w) => w.id === r.workflowId)?.steps.length || 0;
+                      const { headline: rTitle } = sanitizeWorkflowRunHeadline(r.taskTitle, rWfName);
+                      const bucket = workflowRunStatusBucket(r.status);
+                      const isSelected = r.id === cur.id;
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          className={`cc-wfs-runs-item${isSelected ? ' is-selected' : ''}`}
+                          aria-current={isSelected ? 'true' : undefined}
+                          aria-label={`${rTitle} · ${workflowRunShortStatusLabel(r.status)}`}
+                          onClick={() => setSelectedRunId(r.id)}
+                        >
+                          <div className="cc-wfs-runs-item-top">
+                            <span className={`cc-wfs-runs-dot is-${bucket}`} aria-hidden="true" />
+                            <span className="cc-wfs-runs-item-title">{rTitle}</span>
+                            <span className={`cc-wfs-runs-item-status is-${bucket}`}>
+                              {workflowRunShortStatusLabel(r.status)}
                             </span>
                           </div>
-                        ))}
+                          <div className="cc-wfs-runs-item-sub">
+                            <span className="cc-wfs-runs-item-wf">{rWfName}</span>
+                            <span className="cc-wfs-runs-item-step">
+                              {r.currentStepIndex + 1}
+                              {rTotal > 0 ? `/${rTotal}` : ''} · {formatDurationShort(r.startedAt, r.endedAt)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {filteredRuns.length > WORKFLOW_RUN_PAGE_SIZE && (
+                    <div className="cc-wfs-runs-pager">
+                      <span>
+                        {visibleRuns.length}/{filteredRuns.length}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setShowAllRuns((v) => !v)}
+                      >
+                        {showAllRuns
+                          ? `仅展示最近 ${WORKFLOW_RUN_PAGE_SIZE} 条`
+                          : `展开其余 ${filteredRuns.length - WORKFLOW_RUN_PAGE_SIZE} 条执行记录`}
+                      </Button>
+                    </div>
+                  )}
+                </aside>
+
+                <section
+                  className="cc-wfs-runs-inspector cc-wf-run-card"
+                  aria-label="执行记录步骤轨迹检视器"
+                >
+                  <div className="cc-wfs-runs-ins-head">
+                    <div className="cc-wfs-runs-ins-badges">
+                      <Badge tone={curStatusTone}>{formatWorkflowRunStatusLabel(cur)}</Badge>
+                      {curProjName && <Badge tone="default">{curProjName}</Badge>}
+                    </div>
+                    <h3 className="cc-wfs-runs-ins-title cc-wf-run-task-title">{curHeadline}</h3>
+                    <div className="cc-wfs-runs-meta">
+                      <span className="cc-wfs-runs-meta-wf">{curWfName}</span>
+                      <span>
+                        步骤 {cur.currentStepIndex + 1}
+                        {curTotalSteps > 0 ? `/${curTotalSteps}` : ''}
+                      </span>
+                      <span>修复循环 {cur.loopCount} 次</span>
+                      <span>开始 {formatDateTimeShort(cur.startedAt)}</span>
+                      <span>耗时 {formatDurationShort(cur.startedAt, cur.endedAt)}</span>
+                    </div>
+                    <div className="cc-wfs-runs-ins-actions cc-wf-run-actions">
+                      {curReviewBtn}
+                      {curCanRetry && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={curReviewBtn ? 'default' : 'primary'}
+                          loading={resumingRunId === cur.id}
+                          loadingLabel="恢复中…"
+                          onClick={() => void handleResumeRun(cur.id)}
+                        >
+                          <PlayIcon size={11} />
+                          继续运行
+                        </Button>
+                      )}
+                      {curIsActive && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="danger"
+                          loading={cancellingRunId === cur.id}
+                          loadingLabel="终止中…"
+                          onClick={() =>
+                            cancelRunConfirm.trigger(cur.id, () => void handleCancelRun(cur.id))
+                          }
+                        >
+                          <StopSquareIcon size={11} />
+                          {curArmedCancel ? '确认终止？' : '终止工作流'}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => handleRerunFromHistory(cur)}
+                      >
+                        套用重跑
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={teamBusy}
+                        onClick={() => requestOpenWorkflowTask(cur.taskId)}
+                      >
+                        查看任务 →
+                      </Button>
+                    </div>
+                  </div>
+
+                  {(curHasRawDiag || cur.status === 'paused' || cur.status === 'failed') && (
+                    <div className={`cc-wfs-runs-notice is-${curBucket}`}>
+                      <div>
+                        {curDiagSummary
+                          ? curDiagSummary
+                          : cur.status === 'paused'
+                            ? '当前步骤已暂停，可直接点击上方恢复或人工放行，或前往任务会话检查完整上下文。'
+                            : '执行未能通过全部门禁，可核对下方失败步骤后点击「套用重跑」复用配置。'}
                       </div>
+                      <details className="cc-wfs-runs-details">
+                        <summary className="cc-wfs-runs-details-summary">
+                          查看运行 ID 与原始诊断
+                        </summary>
+                        <div className="cc-wfs-runs-details-body" data-visual-diagnostic="true">
+                          <pre className="cc-wfs-runs-raw-diag">
+                            运行 ID: {cur.id}
+                            {curHasRawDiag ? `\n原始标题/诊断: ${curRawText}` : ''}
+                          </pre>
+                        </div>
+                      </details>
+                    </div>
+                  )}
+
+                  <div className="cc-wfs-runs-tl-head">
+                    <h4 className="cc-wfs-runs-tl-title">步骤执行轨迹 ({curSteps.length} 步)</h4>
+                    {!curHasRawDiag && cur.status !== 'paused' && cur.status !== 'failed' && (
+                      <details className="cc-wfs-runs-details">
+                        <summary className="cc-wfs-runs-details-summary">运行 ID</summary>
+                        <div className="cc-wfs-runs-details-body" data-visual-diagnostic="true">
+                          <pre className="cc-wfs-runs-raw-diag">运行 ID: {cur.id}</pre>
+                        </div>
+                      </details>
                     )}
                   </div>
-                );
-              })}
 
-              {filteredRuns.length > 20 && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  style={{ justifySelf: 'center', marginTop: 4 }}
-                  onClick={() => setShowAllRuns((v) => !v)}
-                >
-                  {showAllRuns ? '仅展示最近 20 条' : `展开其余 ${filteredRuns.length - 20} 条执行记录`}
-                </button>
-              )}
-            </div>
-          )}
-        </Card>
+                  {earlierSteps.length > 0 && (
+                    <details className="cc-wfs-runs-details">
+                      <summary className="cc-wfs-runs-details-summary">
+                        展开更早的 {earlierSteps.length} 步历史轨迹
+                      </summary>
+                      <div className="cc-wfs-runs-details-body">
+                        {renderStepTimeline(earlierSteps)}
+                      </div>
+                    </details>
+                  )}
+
+                  {shownSteps.length > 0 ? (
+                    renderStepTimeline(shownSteps)
+                  ) : (
+                    <div className="cc-wfs-runs-meta">当前暂无步骤明细记录。</div>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
+        </div>
       ) : (
-        /* ==================== VIEW 3: TEAM PRESETS & CUSTOM WORKFLOW LIBRARY ==================== */
-        <div style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div className="v3-segmented" role="tablist" aria-label="预设库子分区">
+        /* ==================== VIEW 3: TEAM PRESETS & CUSTOM WORKFLOW LIBRARY (PLAN B MASTER-DETAIL) ==================== */
+        <div className="cc-wfs-lib-shell">
+          <div className="cc-wfs-lib-subbar">
+            <div
+              ref={librarySubtabsRef}
+              className="v3-segmented cc-wfs-lib-subtabs"
+              role="tablist"
+              aria-label="预设库子分区"
+              onKeyDown={handleLibrarySubtabKeyDown}
+            >
               <button
                 type="button"
                 role="tab"
+                tabIndex={librarySubtab === 'teams' ? 0 : -1}
                 aria-selected={librarySubtab === 'teams'}
                 className={librarySubtab === 'teams' ? 'active' : ''}
                 onClick={() => setLibrarySubtab('teams')}
@@ -5836,6 +6072,7 @@ export function WorkflowPage({
               <button
                 type="button"
                 role="tab"
+                tabIndex={librarySubtab === 'workflows' ? 0 : -1}
                 aria-selected={librarySubtab === 'workflows'}
                 className={librarySubtab === 'workflows' ? 'active' : ''}
                 onClick={() => setLibrarySubtab('workflows')}
@@ -5843,776 +6080,937 @@ export function WorkflowPage({
                 流水线模板库 ({items.length})
               </button>
             </div>
+            <span className="cc-wfs-lib-subbar-meta">
+              {librarySubtab === 'teams'
+                ? '修改角色配置后跨主机与项目全局复用'
+                : '内置模板不可删可复制改编，自定义步骤最多 12 步'}
+            </span>
           </div>
 
-          {librarySubtab === 'teams' && teamName ? (
-            <Card
-              title={`5 角色团队预设 · ${teamName}`}
-              subtitle="为编排 / 设计 / 实施 / 审查 / 监督角色配置默认执行器、模型、推理强度、权限及可视化备选降级链。"
-              action={
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  {isRolesDirty && <Badge tone="amber">未保存修改</Badge>}
-                  {teamSavedMsg && !isRolesDirty && (
-                    <span style={{ fontSize: 12, color: 'var(--green)' }}>{teamSavedMsg}</span>
-                  )}
-                  <span ref={newTeamTriggerWrapRef} style={{ display: 'contents' }}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={teamBusy}
-                      onClick={() => {
-                        setNewTeamName(`${teamName.slice(0, 115)} · 副本`);
-                        setNewTeamOpen((v) => !v);
-                      }}
-                    >
-                      <PlusIcon size={12} />
-                      新建团队
-                    </Button>
+          {librarySubtab === 'teams' && teamName ? (() => {
+            const LIB_RAIL_LIMIT = 12;
+            const visibleTeams = teamTemplates.slice(0, LIB_RAIL_LIMIT);
+            const foldedTeams = teamTemplates.slice(LIB_RAIL_LIMIT);
+            const selectedTeamIdx = teamTemplates.findIndex((t) => t.id === selectedTeamId);
+            const hasInlinePrimaryForm = newTeamOpen || Boolean(addingFallbackRole);
+
+            const renderTeamRailItem = (tpl: TeamTemplateItem) => {
+              const armed = teamSwitchConfirm.armedKey === tpl.id;
+              const isSelected = tpl.id === selectedTeamId;
+              const label = armed ? `确认放弃修改并切至 ${tpl.name}？` : tpl.name;
+              const uniqHarnesses = Array.from(new Set(tpl.roles.map((r) => r.harness)));
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  role="tab"
+                  tabIndex={isSelected ? 0 : -1}
+                  aria-selected={isSelected}
+                  aria-label={label}
+                  className={`cc-wfs-lib-item${isSelected ? ' is-selected' : ''}`}
+                  disabled={teamBusy}
+                  onClick={() => handleSelectTeam(tpl.id)}
+                >
+                  <div className="cc-wfs-lib-item-top">
+                    <span className="cc-wfs-lib-item-title">{label}</span>
+                    <span className="cc-wfs-lib-item-tag">{tpl.isDefault ? '默认' : '自定义'}</span>
+                  </div>
+                  <span className="cc-wfs-lib-item-sub">
+                    {tpl.roles.length} 角色 · {uniqHarnesses.join(' / ')}
                   </span>
-                  {activeTeam && !activeTeam.isDefault && !conflict && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger"
-                      disabled={teamBusy || refreshing || syncingStepsToTeam}
-                      loading={deletingTeamId === activeTeam.id && pendingAction === 'delete'}
-                      loadingLabel="删除中…"
-                      onClick={() =>
-                        deleteTeamConfirm.trigger(activeTeam.id, () => void handleDeleteTeamTemplate(activeTeam))
-                      }
-                    >
-                      {deleteTeamConfirm.armedKey === activeTeam.id ? '确认删除？' : '删除团队'}
-                    </Button>
-                  )}
-                  {isRolesDirty && !conflict && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={teamBusy}
-                      onClick={() => applyTeamSelection(selectedTeamId)}
-                    >
-                      重置
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={isRolesDirty ? 'primary' : 'default'}
-                    loading={pendingAction === 'save'}
-                    loadingLabel="保存中…"
-                    disabled={teamBusy || refreshing || !!conflict}
-                    onClick={() => void handleSaveTeamTemplate()}
-                  >
-                    保存角色绑定
-                  </Button>
-                </div>
-              }
-            >
-              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12 }}>
-                {(teamTemplates.length > 1 || (roleDraft && teamTemplates.length > 0)) && (
-                  <div className="v3-segmented" role="tablist" aria-label="选择团队模板" style={{ justifySelf: 'start' }}>
-                    {teamTemplates.map((tpl) => {
-                      const armed = teamSwitchConfirm.armedKey === tpl.id;
-                      return (
-                        <button
-                          key={tpl.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={tpl.id === selectedTeamId}
-                          className={tpl.id === selectedTeamId ? 'active' : ''}
-                          disabled={teamBusy}
-                          onClick={() => handleSelectTeam(tpl.id)}
-                        >
-                          {armed ? `确认放弃修改并切至 ${tpl.name}？` : tpl.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                </button>
+              );
+            };
 
-                {newTeamOpen && (
-                  <div
-                    ref={newTeamCreatorRef}
-                    className="cc-wf-inline-creator"
-                    data-escape-trap="true"
-                  >
-                    <input
-                      className="cc-input"
-                      aria-label="新建团队模板名称"
-                      autoFocus
-                      readOnly={teamBusy}
-                      value={newTeamName}
-                      onKeyDownCapture={(e) =>
-                        onTeamNameKeyDown(
-                          e,
-                          () => void handleCreateTeamTemplate(),
-                          () => {
-                            setNewTeamOpen(false);
-                            newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
-                          },
-                          newTeamCreatorRef.current,
-                        )
-                      }
-                      placeholder="例如：夜间 BYOK 省钱团队"
-                      onChange={(e) => setNewTeamName(e.target.value)}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      disabled={teamBusy || refreshing}
-                      loading={pendingAction === 'create'}
-                      loadingLabel="创建中…"
-                      onClick={() => void handleCreateTeamTemplate()}
-                    >
-                      创建并切换
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={teamBusy}
-                      onClick={() => {
-                        setNewTeamOpen(false);
-                        newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
-                      }}
-                    >
-                      取消
-                    </Button>
-                  </div>
-                )}
-
-                <div className="cc-wf-team-grid" inert={teamBusy}>
-                  {rolesDraft.map((rb, idx) => {
-                    const meta = ROLE_META[rb.role];
-                    const fallbackDraft = addingFallbackRole === rb.role ? activeFallbackDraft : null;
-                    const roleIssue = roleIssues[idx];
-                    const rQuota = roleQuotaStates[idx];
-                    const fallbacks = rb.fallbacks ?? [];
-                    const roleCh = rb.channelId ? channelById.get(rb.channelId) ?? null : null;
-                    const roleHost = !roleCh
-                      ? (rb.hostId ? hostById.get(rb.hostId) ?? null : targetHost)
-                      : null;
-                    return (
-                      <div
-                        key={`${selectedTeamId}:${rb.role}`}
-                        data-testid={`team-role-card-${rb.role}`}
-                        className={`cc-wf-role-card${
-                          roleIssue?.severity === 'error'
-                            ? ' is-error'
-                            : roleIssue?.severity === 'warn'
-                              ? ' is-warn'
-                              : ''
-                        }`}
+            return (
+              <div className="cc-wfs-lib-split">
+                <aside className="cc-wfs-lib-rail" aria-label="团队预设目录">
+                  <div className="cc-wfs-lib-rail-head">
+                    <span>共 {teamTemplates.length} 个团队预设</span>
+                    <span ref={newTeamTriggerWrapRef} style={{ display: 'contents' }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={teamBusy}
+                        onClick={() => {
+                          setNewTeamName(`${teamName.slice(0, 115)} · 副本`);
+                          setNewTeamOpen((v) => !v);
+                        }}
                       >
-                        <div className="cc-wf-role-card-head">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                            <span
-                              className={`cc-role-avatar ${meta.className}`}
-                              aria-label={meta.label}
-                              title={meta.label}
-                            >
-                              {meta.short}
-                            </span>
-                            <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
-                            <HarnessBadge kind={rb.harness} />
-                            {roleCh && <Badge tone="purple">{roleCh.name}</Badge>}
-                            {!roleCh && rb.hostId && roleHost ? (
-                              <Badge tone="blue">{roleHost.name}</Badge>
-                            ) : !roleCh && activeHosts.length > 1 ? (
-                              <Badge tone="default">自动跟随宿主机</Badge>
-                            ) : null}
-                            {rQuota?.exhausted ? (
-                              <Badge tone="red">{rQuota.badgeText || '已耗尽'}</Badge>
-                            ) : rQuota?.warning ? (
-                              <Badge tone="amber">{rQuota.badgeText || '余量偏紧'}</Badge>
-                            ) : rQuota?.badgeText ? (
-                              <Badge tone="default">{rQuota.badgeText}</Badge>
-                            ) : null}
-                          </div>
-                          <div style={{ minWidth: 122 }}>
-                            <StudioSelect
-                              ariaLabel={`${rb.label || meta.label} 权限级别`}
-                              variant="inline"
-                              value={rb.permissionLevel}
-                              onChange={(v) => updateRoleField(idx, { permissionLevel: v as PermissionLevel })}
-                              options={WORKFLOW_PERMISSION_OPTIONS}
-                            />
-                          </div>
+                        <PlusIcon size={12} />
+                        新建团队
+                      </Button>
+                    </span>
+                  </div>
+                  <div
+                    ref={libraryTeamTabsRef}
+                    className="cc-wfs-lib-rail-list"
+                    role="tablist"
+                    aria-label="选择团队模板"
+                    onKeyDown={handleLibraryTeamTabKeyDown}
+                  >
+                    {visibleTeams.map(renderTeamRailItem)}
+                    {foldedTeams.length > 0 && (
+                      <details className="cc-wfs-lib-more" open={selectedTeamIdx >= LIB_RAIL_LIMIT}>
+                        <summary className="cc-wfs-lib-more-summary">
+                          展开其余 {foldedTeams.length} 个团队预设
+                        </summary>
+                        <div className="cc-wfs-lib-more-body">
+                          {foldedTeams.map(renderTeamRailItem)}
                         </div>
+                      </details>
+                    )}
+                  </div>
+                </aside>
 
-                        <ExecutorModelEffortPicker
-                          hostId={rb.hostId ?? null}
-                          harness={rb.harness}
-                          channelId={rb.channelId ?? null}
-                          model={rb.model}
-                          effort={rb.effort}
-                          targetHost={targetHost}
-                          hosts={activeHosts}
-                          subscriptionCards={subscriptionCards}
-                          projectHostIdsForRepo={projectHostIdsForRepo}
-                          quotas={quotas}
-                          modelCatalogs={modelCatalogs}
-                          enabledChannels={enabledChannels}
-                          channelById={channelById}
-                          ariaPrefix={`${rb.label || meta.label} `}
-                          compact
-                          templateOnly
-                          onChange={(patch) => updateRoleField(idx, patch)}
-                        />
+                <section className="cc-wfs-lib-panel cc-wfs-lib-canvas" aria-label="5 角色团队配置画布">
+                  <div className="cc-wfs-lib-panel-head">
+                    <div className="cc-wfs-lib-panel-title-wrap">
+                      <h3 className="cc-wfs-lib-panel-title">5 角色团队预设 · {teamName}</h3>
+                      <p className="cc-wfs-lib-panel-sub">
+                        为编排 / 设计 / 实施 / 审查 / 监督角色配置默认执行器、模型、推理强度、权限及可视化备选降级链。
+                      </p>
+                    </div>
+                    <div className="cc-wfs-lib-panel-actions">
+                      {isRolesDirty && <Badge tone="amber">未保存修改</Badge>}
+                      {teamSavedMsg && !isRolesDirty && (
+                        <span className="cc-wfs-lib-saved-msg">{teamSavedMsg}</span>
+                      )}
+                      {activeTeam && !activeTeam.isDefault && !conflict && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="danger"
+                          disabled={teamBusy || refreshing || syncingStepsToTeam}
+                          loading={deletingTeamId === activeTeam.id && pendingAction === 'delete'}
+                          loadingLabel="删除中…"
+                          onClick={() =>
+                            deleteTeamConfirm.trigger(activeTeam.id, () => void handleDeleteTeamTemplate(activeTeam))
+                          }
+                        >
+                          {deleteTeamConfirm.armedKey === activeTeam.id ? '确认删除？' : '删除团队'}
+                        </Button>
+                      )}
+                      {isRolesDirty && !conflict && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={teamBusy}
+                          onClick={() => applyTeamSelection(selectedTeamId)}
+                        >
+                          重置
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={isRolesDirty && !hasInlinePrimaryForm ? 'primary' : 'default'}
+                        loading={pendingAction === 'save'}
+                        loadingLabel="保存中…"
+                        disabled={teamBusy || refreshing || !!conflict}
+                        onClick={() => void handleSaveTeamTemplate()}
+                      >
+                        保存角色绑定
+                      </Button>
+                    </div>
+                  </div>
 
-                        {roleIssue && (
-                          <div
-                            className={`cc-wf-step-alert${
-                              roleIssue.severity === 'error'
-                                ? ' is-error'
-                                : roleIssue.severity === 'info'
-                                  ? ' is-info'
-                                  : ''
-                            }`}
-                            role={roleIssue.severity === 'error' ? 'alert' : 'status'}
-                          >
-                            <div className="cc-wf-step-alert-msg">
-                              <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
-                              <span>{roleIssue.message}</span>
+                  {newTeamOpen && (
+                    <div
+                      ref={newTeamCreatorRef}
+                      className="cc-wf-inline-creator"
+                      data-escape-trap="true"
+                    >
+                      <input
+                        className="cc-input"
+                        aria-label="新建团队模板名称"
+                        autoFocus
+                        readOnly={teamBusy}
+                        value={newTeamName}
+                        onKeyDownCapture={(e) =>
+                          onTeamNameKeyDown(
+                            e,
+                            () => void handleCreateTeamTemplate(),
+                            () => {
+                              setNewTeamOpen(false);
+                              newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+                            },
+                            newTeamCreatorRef.current,
+                          )
+                        }
+                        placeholder="例如：夜间 BYOK 省钱团队"
+                        onChange={(e) => setNewTeamName(e.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        disabled={teamBusy || refreshing}
+                        loading={pendingAction === 'create'}
+                        loadingLabel="创建中…"
+                        onClick={() => void handleCreateTeamTemplate()}
+                      >
+                        创建并切换
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={teamBusy}
+                        onClick={() => {
+                          setNewTeamOpen(false);
+                          newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+                        }}
+                      >
+                        取消
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="cc-wf-team-grid cc-wfs-lib-role-list" inert={teamBusy}>
+                    {rolesDraft.map((rb, idx) => {
+                      const meta = ROLE_META[rb.role];
+                      const fallbackDraft = addingFallbackRole === rb.role ? activeFallbackDraft : null;
+                      const roleIssue = roleIssues[idx];
+                      const rQuota = roleQuotaStates[idx];
+                      const fallbacks = rb.fallbacks ?? [];
+                      const roleCh = rb.channelId ? channelById.get(rb.channelId) ?? null : null;
+                      const roleHost = !roleCh
+                        ? (rb.hostId ? hostById.get(rb.hostId) ?? null : targetHost)
+                        : null;
+                      return (
+                        <div
+                          key={`${selectedTeamId}:${rb.role}`}
+                          data-testid={`team-role-card-${rb.role}`}
+                          className={`cc-wf-role-card${
+                            roleIssue?.severity === 'error'
+                              ? ' is-error'
+                              : roleIssue?.severity === 'warn'
+                                ? ' is-warn'
+                                : ''
+                          }`}
+                        >
+                          <div className="cc-wf-role-card-head">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                              <span
+                                className={`cc-role-avatar ${meta.className}`}
+                                aria-label={meta.label}
+                                title={meta.label}
+                              >
+                                {meta.short}
+                              </span>
+                              <strong className="cc-wfs-lib-role-name">{rb.label || meta.label}</strong>
+                              <HarnessBadge kind={rb.harness} />
+                              {roleCh && <Badge tone="purple">{roleCh.name}</Badge>}
+                              {!roleCh && rb.hostId && roleHost ? (
+                                <Badge tone="blue">{roleHost.name}</Badge>
+                              ) : !roleCh && activeHosts.length > 1 ? (
+                                <Badge tone="default">自动跟随宿主机</Badge>
+                              ) : null}
+                              {rQuota?.exhausted ? (
+                                <Badge tone="red">{rQuota.badgeText || '已耗尽'}</Badge>
+                              ) : rQuota?.warning ? (
+                                <Badge tone="amber">{rQuota.badgeText || '余量偏紧'}</Badge>
+                              ) : rQuota?.badgeText ? (
+                                <Badge tone="default">{rQuota.badgeText}</Badge>
+                              ) : null}
                             </div>
-                            {(roleIssue.fixable || roleIssue.canFollowHost || roleIssue.canEnableAutoSwitch) && (
-                              <div className="cc-wf-step-alert-actions">
-                                {roleIssue.canFollowHost && (
-                                  <button
+                            <div style={{ minWidth: 122 }}>
+                              <StudioSelect
+                                ariaLabel={`${rb.label || meta.label} 权限级别`}
+                                variant="inline"
+                                value={rb.permissionLevel}
+                                onChange={(v) => updateRoleField(idx, { permissionLevel: v as PermissionLevel })}
+                                options={WORKFLOW_PERMISSION_OPTIONS}
+                              />
+                            </div>
+                          </div>
+
+                          <ExecutorModelEffortPicker
+                            hostId={rb.hostId ?? null}
+                            harness={rb.harness}
+                            channelId={rb.channelId ?? null}
+                            model={rb.model}
+                            effort={rb.effort}
+                            targetHost={targetHost}
+                            hosts={activeHosts}
+                            subscriptionCards={subscriptionCards}
+                            projectHostIdsForRepo={projectHostIdsForRepo}
+                            quotas={quotas}
+                            modelCatalogs={modelCatalogs}
+                            enabledChannels={enabledChannels}
+                            channelById={channelById}
+                            ariaPrefix={`${rb.label || meta.label} `}
+                            compact
+                            templateOnly
+                            onChange={(patch) => updateRoleField(idx, patch)}
+                          />
+
+                          {roleIssue && (
+                            <div
+                              className={`cc-wf-step-alert${
+                                roleIssue.severity === 'error'
+                                  ? ' is-error'
+                                  : roleIssue.severity === 'info'
+                                    ? ' is-info'
+                                    : ''
+                              }`}
+                              role={roleIssue.severity === 'error' ? 'alert' : 'status'}
+                            >
+                              <div className="cc-wf-step-alert-msg">
+                                <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
+                                <span>{roleIssue.message}</span>
+                              </div>
+                              {(roleIssue.fixable || roleIssue.canFollowHost || roleIssue.canEnableAutoSwitch) && (
+                                <div className="cc-wf-step-alert-actions">
+                                  {roleIssue.canFollowHost && (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => updateRoleField(idx, { hostId: null })}
+                                    >
+                                      改为自动跟随宿主机
+                                    </button>
+                                  )}
+                                  {roleIssue.kind === 'quota' && roleIssue.recommendedFallback ? (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => handleAutoFixRole(idx)}
+                                    >
+                                      {roleIssue.severity === 'warn'
+                                        ? '直接改为该备选'
+                                        : `切换至备选 (${roleIssue.recommendedFallback.label})`}
+                                    </button>
+                                  ) : roleIssue.fixable ? (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => handleAutoFixRole(idx)}
+                                    >
+                                      一键替换为可用 CLI
+                                    </button>
+                                  ) : null}
+                                  {roleIssue.canEnableAutoSwitch && (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => setAutoSwitch(true)}
+                                    >
+                                      开启自动切换
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="cc-wf-fallback-box">
+                            <div className="cc-wf-fallback-head">
+                              <span>备选降级链 ({fallbacks.length})</span>
+                              <button
+                                ref={(el) => {
+                                  roleFallbackTriggerRefs.current[rb.role] = el;
+                                }}
+                                type="button"
+                                className="cc-mini-btn"
+                                disabled={!activeTeam?.roles.some((r) => r.role === rb.role)}
+                                onClick={() =>
+                                  fallbackDraft ? setFallbackDraft(null) : openAddRoleFallback(rb)
+                                }
+                              >
+                                {fallbackDraft ? '取消' : '+ 添加备选'}
+                              </button>
+                            </div>
+
+                            {fallbacks.length === 0 ? (
+                              <div className="cc-wfs-lib-fb-empty">
+                                未单独指定，限流时沿用全局等效/兜底模型组
+                              </div>
+                            ) : (
+                              <div className="cc-wf-fallback-chips">
+                                {fallbacks.map((fb, fbIdx) => {
+                                  const fbCh = fb.channelId ? channelById.get(fb.channelId) : null;
+                                  const fbHost = !fbCh && fb.hostId ? hostById.get(fb.hostId) ?? null : null;
+                                  const fbLabel = fbCh
+                                    ? fbCh.name
+                                    : fbHost
+                                      ? `${fb.harness}@${fbHost.name}`
+                                      : fb.harness;
+                                  return (
+                                    <span key={`${fb.hostId ?? ''}-${fb.harness}-${fb.channelId ?? ''}-${fb.model}-${fbIdx}`} className="cc-wf-fallback-chip">
+                                      <span className="mono">
+                                        #{fbIdx + 1} {fbLabel} / {fb.model}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="cc-wf-fallback-del"
+                                        aria-label={`移除备选 ${fb.model}`}
+                                        onClick={() => removeRoleFallback(idx, fbIdx)}
+                                      >
+                                        <CloseIcon size={10} />
+                                      </button>
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {fallbackDraft && (
+                              <div
+                                ref={roleFallbackAdderRef}
+                                className="cc-wf-fallback-adder"
+                                data-escape-trap="true"
+                              >
+                                <ExecutorModelEffortPicker
+                                  hostId={fallbackDraft.hostId}
+                                  harness={fallbackDraft.harness}
+                                  channelId={fallbackDraft.channelId}
+                                  model={fallbackDraft.model}
+                                  effort={fallbackDraft.effort}
+                                  targetHost={targetHost}
+                                  hosts={activeHosts}
+                                  subscriptionCards={subscriptionCards}
+                                  quotas={quotas}
+                                  modelCatalogs={modelCatalogs}
+                                  enabledChannels={enabledChannels}
+                                  channelById={channelById}
+                                  ariaPrefix={`${rb.label || meta.label} 新增备选 `}
+                                  compact
+                                  templateOnly
+                                  onChange={(patch) =>
+                                    setFallbackDraft((prev) =>
+                                      prev?.templateId === fallbackDraft.templateId && prev.role === rb.role
+                                        ? { ...prev, ...patch, ...(patch.channelId ? { hostId: null } : {}) }
+                                        : prev,
+                                    )
+                                  }
+                                />
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                  <Button
                                     type="button"
-                                    className="cc-mini-btn"
-                                    onClick={() => updateRoleField(idx, { hostId: null })}
+                                    size="sm"
+                                    variant={newTeamOpen ? 'default' : 'primary'}
+                                    onClick={() => commitAddRoleFallback(rb.role)}
                                   >
-                                    改为自动跟随宿主机
-                                  </button>
-                                )}
-                                {roleIssue.kind === 'quota' && roleIssue.recommendedFallback ? (
-                                  <button
-                                    type="button"
-                                    className="cc-mini-btn"
-                                    onClick={() => handleAutoFixRole(idx)}
-                                  >
-                                    {roleIssue.severity === 'warn'
-                                      ? '直接改为该备选'
-                                      : `切换至备选 (${roleIssue.recommendedFallback.label})`}
-                                  </button>
-                                ) : roleIssue.fixable ? (
-                                  <button
-                                    type="button"
-                                    className="cc-mini-btn"
-                                    onClick={() => handleAutoFixRole(idx)}
-                                  >
-                                    一键替换为可用 CLI
-                                  </button>
-                                ) : null}
-                                {roleIssue.canEnableAutoSwitch && (
-                                  <button
-                                    type="button"
-                                    className="cc-mini-btn"
-                                    onClick={() => setAutoSwitch(true)}
-                                  >
-                                    开启自动切换
-                                  </button>
-                                )}
+                                    添加到降级链
+                                  </Button>
+                                </div>
                               </div>
                             )}
                           </div>
-                        )}
-
-                        <div className="cc-wf-fallback-box">
-                          <div className="cc-wf-fallback-head">
-                            <span>备选降级链 ({fallbacks.length})</span>
-                            <button
-                              ref={(el) => {
-                                roleFallbackTriggerRefs.current[rb.role] = el;
-                              }}
-                              type="button"
-                              className="cc-mini-btn"
-                              disabled={!activeTeam?.roles.some((r) => r.role === rb.role)}
-                              onClick={() =>
-                                fallbackDraft ? setFallbackDraft(null) : openAddRoleFallback(rb)
-                              }
-                            >
-                              {fallbackDraft ? '取消' : '+ 添加备选'}
-                            </button>
-                          </div>
-
-                          {fallbacks.length === 0 ? (
-                            <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              未单独指定，限流时沿用全局等效/兜底模型组
-                            </div>
-                          ) : (
-                            <div className="cc-wf-fallback-chips">
-                              {fallbacks.map((fb, fbIdx) => {
-                                const fbCh = fb.channelId ? channelById.get(fb.channelId) : null;
-                                const fbHost = !fbCh && fb.hostId ? hostById.get(fb.hostId) ?? null : null;
-                                const fbLabel = fbCh
-                                  ? fbCh.name
-                                  : fbHost
-                                    ? `${fb.harness}@${fbHost.name}`
-                                    : fb.harness;
-                                return (
-                                  <span key={`${fb.hostId ?? ''}-${fb.harness}-${fb.channelId ?? ''}-${fb.model}-${fbIdx}`} className="cc-wf-fallback-chip">
-                                    <span className="mono">
-                                      #{fbIdx + 1} {fbLabel} / {fb.model}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      className="cc-wf-fallback-del"
-                                      aria-label={`移除备选 ${fb.model}`}
-                                      onClick={() => removeRoleFallback(idx, fbIdx)}
-                                    >
-                                      <CloseIcon size={10} />
-                                    </button>
-                                  </span>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          {fallbackDraft && (
-                            <div
-                              ref={roleFallbackAdderRef}
-                              className="cc-wf-fallback-adder"
-                              data-escape-trap="true"
-                            >
-                              <ExecutorModelEffortPicker
-                                hostId={fallbackDraft.hostId}
-                                harness={fallbackDraft.harness}
-                                channelId={fallbackDraft.channelId}
-                                model={fallbackDraft.model}
-                                effort={fallbackDraft.effort}
-                                targetHost={targetHost}
-                                hosts={activeHosts}
-                                subscriptionCards={subscriptionCards}
-                                quotas={quotas}
-                                modelCatalogs={modelCatalogs}
-                                enabledChannels={enabledChannels}
-                                channelById={channelById}
-                                ariaPrefix={`${rb.label || meta.label} 新增备选 `}
-                                compact
-                                templateOnly
-                                onChange={(patch) =>
-                                  setFallbackDraft((prev) =>
-                                    prev?.templateId === fallbackDraft.templateId && prev.role === rb.role
-                                      ? { ...prev, ...patch, ...(patch.channelId ? { hostId: null } : {}) }
-                                      : prev,
-                                  )
-                                }
-                              />
-                              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="primary"
-                                  onClick={() => commitAddRoleFallback(rb.role)}
-                                >
-                                  添加到降级链
-                                </Button>
-                              </div>
-                            </div>
-                          )}
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                </section>
               </div>
-            </Card>
-          ) : librarySubtab === 'teams' ? (
+            );
+          })() : librarySubtab === 'teams' ? (
             <StatePanel variant="empty" title="暂无团队预设" actionLabel="刷新列表" onAction={() => void refresh()} />
-          ) : (
-            /* Custom Workflow Library + Step Builder */
-            <div style={{ display: 'grid', gap: 12 }}>
-              <Card
-                title="工作流模板管理"
-                subtitle="内置模板不可删除但可一键复制改编；自定义流水线支持自由编排步骤、角色、模型、审查门禁与循环上限。"
-                action={
+          ) : (() => {
+            /* Custom Workflow Library + Step Builder (Plan B Master-Detail) */
+            const WF_RAIL_LIMIT = 12;
+            const selectedLibWf = items.find((w) => w.id === selectedLibWfId) ?? items[0] ?? null;
+            const selectedWfIdx = selectedLibWf ? items.findIndex((w) => w.id === selectedLibWf.id) : -1;
+            const visibleLibWfs = items.slice(0, WF_RAIL_LIMIT);
+            const foldedLibWfs = items.slice(WF_RAIL_LIMIT);
+            const customWfs = items.filter((w) => !w.isBuiltin);
+            const permLabelMap = new Map(WORKFLOW_PERMISSION_OPTIONS.map((o) => [o.value, o.label]));
+
+            const renderWfRailItem = (wf: WorkflowItem) => {
+              const isSelected = !wfEditorOpen && selectedLibWf?.id === wf.id;
+              const hasLoop = wf.steps.some((s) => typeof s.loopBackToStep === 'number');
+              return (
+                <button
+                  key={wf.id}
+                  type="button"
+                  className={`cc-wfs-lib-item${isSelected ? ' is-selected' : ''}`}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onClick={() => {
+                    setSelectedLibWfId(wf.id);
+                    if (wfEditorOpen && !isWfDraftDirty) {
+                      setWfEditorOpen(false);
+                      setEditingWfId(null);
+                    }
+                  }}
+                >
+                  <div className="cc-wfs-lib-item-top">
+                    <span className="cc-wfs-lib-item-title">{wf.name}</span>
+                    <span className="cc-wfs-lib-item-tag">{wf.isBuiltin ? '内置' : '自定义'}</span>
+                  </div>
+                  <span className="cc-wfs-lib-item-sub">
+                    {wf.steps.length} 步{hasLoop ? ' · 审查修复循环' : ' · 顺序推进'}
+                  </span>
+                </button>
+              );
+            };
+
+            const renderWfActionButtons = (wf: WorkflowItem, primaryLaunch: boolean) => {
+              const armed = deleteWfConfirm.armedKey === wf.id;
+              const hasRunsFlag = Boolean(('hasRuns' in wf && wf.hasRuns) || runs.some((r) => r.workflowId === wf.id));
+              return (
+                <>
                   <Button
                     type="button"
                     size="sm"
-                    variant="primary"
-                    onClick={() => openWorkflowEditorFromTemplate(null, false)}
+                    variant={primaryLaunch ? 'primary' : 'default'}
+                    onClick={() => {
+                      selectWorkflowForLaunch(wf.id);
+                      setActiveView('launch');
+                    }}
                   >
-                    <PlusIcon size={12} />
-                    新建自定义流水线
+                    去启动
                   </Button>
-                }
-              >
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {items.map((wf) => {
-                    const armed = deleteWfConfirm.armedKey === wf.id;
-                    return (
-                      <div key={wf.id} className="cc-wf-lib-row">
-                        <div style={{ minWidth: 0, flex: '1 1 260px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <WorkflowIcon size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                            <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{wf.name}</strong>
-                            {wf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
-                            <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>{wf.steps.length} 步</span>
-                          </div>
-                          {wf.description && (
-                            <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--dim)' }}>{wf.description}</p>
-                          )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => openWorkflowEditorFromTemplate(wf, true)}
+                  >
+                    <CopyIcon size={12} />
+                    复制改编
+                  </Button>
+                  {!wf.isBuiltin && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => openWorkflowEditorFromTemplate(wf, false)}
+                      >
+                        <EditPenIcon size={12} />
+                        编辑
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        loading={deletingWfId === wf.id}
+                        loadingLabel="删除中…"
+                        disabled={Boolean(deletingWfId) || hasRunsFlag}
+                        onClick={() =>
+                          deleteWfConfirm.trigger(wf.id, () => void handleDeleteCustomWorkflow(wf))
+                        }
+                      >
+                        {hasRunsFlag ? '已有运行记录' : armed ? '确认删除？' : '删除'}
+                      </Button>
+                    </>
+                  )}
+                </>
+              );
+            };
+
+            if (items.length === 0 && !wfEditorOpen) {
+              return (
+                <StatePanel
+                  variant="empty"
+                  title="暂无工作流模板"
+                  description="创建首条自定义多步流水线，自由编排步骤、角色、模型与审查循环上限。"
+                  actionLabel="新建自定义流水线"
+                  onAction={() => openWorkflowEditorFromTemplate(null, false)}
+                />
+              );
+            }
+
+            return (
+              <div className="cc-wfs-lib-split">
+                <aside className="cc-wfs-lib-rail" aria-label="流水线模板目录">
+                  <div className="cc-wfs-lib-rail-head">
+                    <span>共 {items.length} 条模板</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={wfEditorOpen ? 'default' : 'ghost'}
+                      onClick={() => openWorkflowEditorFromTemplate(null, false)}
+                    >
+                      <PlusIcon size={12} />
+                      新建自定义流水线
+                    </Button>
+                  </div>
+                  <div className="cc-wfs-lib-rail-list">
+                    {visibleLibWfs.map(renderWfRailItem)}
+                    {foldedLibWfs.length > 0 && (
+                      <details className="cc-wfs-lib-more" open={selectedWfIdx >= WF_RAIL_LIMIT}>
+                        <summary className="cc-wfs-lib-more-summary">
+                          展开其余 {foldedLibWfs.length} 条模板
+                        </summary>
+                        <div className="cc-wfs-lib-more-body">
+                          {foldedLibWfs.map(renderWfRailItem)}
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      </details>
+                    )}
+                    {(wfEditorOpen || (selectedLibWf?.isBuiltin && customWfs.length > 0)) && (
+                      <details className="cc-wfs-lib-more">
+                        <summary className="cc-wfs-lib-more-summary">
+                          快捷管理模板 ({customWfs.length > 0 ? `${customWfs.length} 条自定义` : `${items.length} 条`})
+                        </summary>
+                        <div className="cc-wfs-lib-more-body">
+                          {(customWfs.length > 0 ? customWfs.slice(0, 6) : items.slice(0, 2)).map((wf) => (
+                            <div key={`quick-${wf.id}`} className="cc-wfs-lib-quick-row">
+                              <span className="cc-wfs-lib-quick-name" title={wf.name}>
+                                {wf.name}
+                              </span>
+                              <div className="cc-wfs-lib-panel-actions">
+                                {renderWfActionButtons(wf, false)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </aside>
+
+                <div className="cc-wfs-lib-canvas">
+                  {wfEditorOpen ? (
+                    <section className="cc-wfs-lib-panel" aria-label={editingWfId ? '编辑自定义流水线' : '新建自定义流水线'}>
+                      <div className="cc-wfs-lib-panel-head">
+                        <div className="cc-wfs-lib-panel-title-wrap">
+                          <h3 className="cc-wfs-lib-panel-title">
+                            {editingWfId ? '编辑自定义流水线' : '新建自定义流水线'}
+                          </h3>
+                          <p className="cc-wfs-lib-panel-sub">
+                            支持顺序步骤、审查门禁（VERDICT: PASS）与回跳修复循环；循环目标只能指向更早步骤以防止拓扑死环。
+                          </p>
+                        </div>
+                        <div className="cc-wfs-lib-panel-actions">
                           <Button
                             type="button"
                             size="sm"
-                            variant="default"
+                            variant={wfCancelConfirm.armed ? 'danger' : 'ghost'}
+                            disabled={savingWf}
                             onClick={() => {
-                              selectWorkflowForLaunch(wf.id);
-                              setActiveView('launch');
+                              const closeBuilder = () => {
+                                setWfEditorOpen(false);
+                                setEditingWfId(null);
+                                deleteStepConfirm.disarm();
+                                wfCancelConfirm.disarm();
+                              };
+                              if (isWfDraftDirty) {
+                                wfCancelConfirm.trigger(closeBuilder);
+                              } else {
+                                closeBuilder();
+                              }
                             }}
                           >
-                            去启动
+                            {wfCancelConfirm.armed ? '确认放弃修改？' : '取消'}
                           </Button>
                           <Button
                             type="button"
                             size="sm"
-                            variant="ghost"
-                            onClick={() => openWorkflowEditorFromTemplate(wf, true)}
+                            variant="primary"
+                            loading={savingWf}
+                            loadingLabel="保存中…"
+                            onClick={() => void handleSaveCustomWorkflow()}
                           >
-                            <CopyIcon size={12} />
-                            复制改编
+                            {editingWfId ? '保存修改' : '创建流水线'}
                           </Button>
-                          {!wf.isBuiltin && (
-                            <>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => openWorkflowEditorFromTemplate(wf, false)}
-                              >
-                                <EditPenIcon size={12} />
-                                编辑
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="danger"
-                                loading={deletingWfId === wf.id}
-                                loadingLabel="删除中…"
-                                disabled={Boolean(deletingWfId) || Boolean(('hasRuns' in wf && wf.hasRuns) || runs.some((r) => r.workflowId === wf.id))}
-                                onClick={() =>
-                                  deleteWfConfirm.trigger(wf.id, () => void handleDeleteCustomWorkflow(wf))
-                                }
-                              >
-                                {('hasRuns' in wf && wf.hasRuns) || runs.some((r) => r.workflowId === wf.id)
-                                  ? '已有运行记录' : armed ? '确认删除？' : '删除'}
-                              </Button>
-                            </>
-                          )}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </Card>
 
-              {wfEditorOpen && (
-                <Card
-                  title={editingWfId ? '编辑自定义流水线' : '新建自定义流水线'}
-                  subtitle="支持顺序步骤、审查门禁（VERDICT: PASS）与回跳修复循环；循环目标只能指向更早步骤以防止拓扑死环。"
-                  action={
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={wfCancelConfirm.armed ? 'danger' : 'ghost'}
-                        disabled={savingWf}
-                        onClick={() => {
-                          const closeBuilder = () => {
-                            setWfEditorOpen(false);
-                            setEditingWfId(null);
-                            deleteStepConfirm.disarm();
-                            wfCancelConfirm.disarm();
-                          };
-                          if (isWfDraftDirty) {
-                            wfCancelConfirm.trigger(closeBuilder);
-                          } else {
-                            closeBuilder();
-                          }
-                        }}
-                      >
-                        {wfCancelConfirm.armed ? '确认放弃修改？' : '取消'}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        loading={savingWf}
-                        loadingLabel="保存中…"
-                        onClick={() => void handleSaveCustomWorkflow()}
-                      >
-                        {editingWfId ? '保存修改' : '创建流水线'}
-                      </Button>
-                    </div>
-                  }
-                >
-                  <div style={{ display: 'grid', gap: 12 }}>
-                    <div className="cc-wf-launch-grid">
-                      <label className="cc-field">
-                        <span className="cc-label">流水线名称（必填）</span>
-                        <input
-                          className="cc-input"
-                          aria-label="自定义流水线名称"
-                          value={wfDraftName}
-                          onChange={(e) => setWfDraftName(e.target.value)}
-                          placeholder="例如：API 设计 → 实现 → 安全审查"
-                        />
-                      </label>
-                      <label className="cc-field">
-                        <span className="cc-label">场景说明</span>
-                        <input
-                          className="cc-input"
-                          aria-label="自定义流水线说明"
-                          value={wfDraftDesc}
-                          onChange={(e) => setWfDraftDesc(e.target.value)}
-                          placeholder="简述该流水线适用场景与产出…"
-                        />
-                      </label>
-                    </div>
+                      <div className="cc-wf-launch-grid">
+                        <label className="cc-field">
+                          <span className="cc-label">流水线名称（必填）</span>
+                          <input
+                            className="cc-input"
+                            aria-label="自定义流水线名称"
+                            value={wfDraftName}
+                            onChange={(e) => setWfDraftName(e.target.value)}
+                            placeholder="例如：API 设计 → 实现 → 安全审查"
+                          />
+                        </label>
+                        <label className="cc-field">
+                          <span className="cc-label">场景说明</span>
+                          <input
+                            className="cc-input"
+                            aria-label="自定义流水线说明"
+                            value={wfDraftDesc}
+                            onChange={(e) => setWfDraftDesc(e.target.value)}
+                            placeholder="简述该流水线适用场景与产出…"
+                          />
+                        </label>
+                      </div>
 
-                    <div style={{ display: 'grid', gap: 10 }}>
-                      {wfDraftSteps.map((s, idx) => {
-                        const earlierLoopOptions: StudioSelectOption[] = [
-                          { value: 'none', label: '不回跳（顺序推进）' },
-                          ...wfDraftSteps.slice(0, idx).map((prevStep, pIdx) => ({
-                            value: String(pIdx),
-                            label: `回跳至步骤 ${String(pIdx + 1).padStart(2, '0')} (${prevStep.name || '未命名'})`,
-                          })),
-                        ];
-                        return (
-                          <div key={`draft-step-${idx}`} className="cc-wf-builder-step">
-                            <div className="cc-wf-builder-step-head">
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 180px' }}>
-                                <span className="cc-wf-step-num mono">{String(idx + 1).padStart(2, '0')}</span>
-                                <input
-                                  className="cc-input"
-                                  aria-label={`步骤 ${idx + 1} 名称`}
-                                  value={s.name}
-                                  placeholder="步骤名称，如 规划 / 实现 / 审查"
-                                  onChange={(e) => updateDraftStep(idx, { name: e.target.value })}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <button
-                                  type="button"
-                                  className="cc-mini-btn"
-                                  disabled={idx === 0}
-                                  aria-label={`上移步骤 ${idx + 1}`}
-                                  onClick={() => moveDraftStep(idx, -1)}
-                                >
-                                  <ChevronUpIcon size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="cc-mini-btn"
-                                  disabled={idx === wfDraftSteps.length - 1}
-                                  aria-label={`下移步骤 ${idx + 1}`}
-                                  onClick={() => moveDraftStep(idx, 1)}
-                                >
-                                  <ChevronDownIcon size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`cc-mini-btn${deleteStepConfirm.armedKey === String(idx) ? ' v3-inline-confirm-danger' : ''}`}
-                                  disabled={wfDraftSteps.length <= 1}
-                                  aria-label={
-                                    deleteStepConfirm.armedKey === String(idx)
-                                      ? `确认删除步骤 ${idx + 1}`
-                                      : `删除步骤 ${idx + 1}`
-                                  }
-                                  onClick={() =>
-                                    deleteStepConfirm.trigger(String(idx), () => removeDraftStep(idx))
-                                  }
-                                >
-                                  {deleteStepConfirm.armedKey === String(idx) ? (
-                                    '确认删除？'
-                                  ) : (
-                                    <CloseIcon size={12} />
-                                  )}
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="cc-wf-builder-row">
-                              <div className="cc-field">
-                                <span className="cc-label">默认执行器 / 模型 / 推理强度</span>
-                                <ExecutorModelEffortPicker
-                                  hostId={s.hostId ?? null}
-                                  harness={s.harness}
-                                  channelId={s.channelId ?? null}
-                                  model={s.model}
-                                  effort={s.effort}
-                                  targetHost={targetHost}
-                                  hosts={activeHosts}
-                                  subscriptionCards={subscriptionCards}
-                                  quotas={quotas}
-                                  modelCatalogs={modelCatalogs}
-                                  enabledChannels={enabledChannels}
-                                  channelById={channelById}
-                                  ariaPrefix={`模板步骤 ${idx + 1} `}
-                                  compact
-                                  templateOnly
-                                  onChange={(patch) => updateDraftStep(idx, patch)}
-                                />
-                                <StepFallbackChainEditor
-                                  primaryHostId={s.hostId ?? null}
-                                  primaryHarness={s.harness}
-                                  primaryChannelId={s.channelId ?? null}
-                                  primaryModel={s.model}
-                                  fallbacks={s.fallbacks ?? []}
-                                  targetHost={targetHost}
-                                  hosts={activeHosts}
-                                  subscriptionCards={subscriptionCards}
-                                  quotas={quotas}
-                                  modelCatalogs={modelCatalogs}
-                                  enabledChannels={enabledChannels}
-                                  channelById={channelById}
-                                  ariaPrefix={`模板步骤 ${idx + 1} `}
-                                  templateOnly
-                                  onChange={(nextFallbacks) => updateDraftStep(idx, { fallbacks: nextFallbacks })}
-                                  onError={(msg) => setError(msg)}
-                                />
-                              </div>
-                              <div className="cc-wf-builder-meta-grid">
-                                <div className="cc-field">
-                                  <span className="cc-label">绑定团队角色</span>
-                                  <StudioSelect
-                                    ariaLabel={`模板步骤 ${idx + 1} 绑定角色`}
-                                    value={s.role ?? ''}
-                                    onChange={(v) => updateDraftStep(idx, { role: v || undefined })}
-                                    options={ROLE_OPTIONS}
-                                  />
-                                </div>
-                                <div className="cc-field">
-                                  <span className="cc-label">权限级别</span>
-                                  <StudioSelect
-                                    ariaLabel={`模板步骤 ${idx + 1} 权限级别`}
-                                    value={s.permissionLevel}
-                                    onChange={(v) => updateDraftStep(idx, { permissionLevel: v as PermissionLevel })}
-                                    options={WORKFLOW_PERMISSION_OPTIONS}
-                                  />
-                                </div>
-                                <label className="cc-field">
-                                  <span className="cc-label">输出产物（选填）</span>
+                      <div style={{ display: 'grid', gap: 10 }}>
+                        {wfDraftSteps.map((s, idx) => {
+                          const earlierLoopOptions: StudioSelectOption[] = [
+                            { value: 'none', label: '不回跳（顺序推进）' },
+                            ...wfDraftSteps.slice(0, idx).map((prevStep, pIdx) => ({
+                              value: String(pIdx),
+                              label: `回跳至步骤 ${String(pIdx + 1).padStart(2, '0')} (${prevStep.name || '未命名'})`,
+                            })),
+                          ];
+                          return (
+                            <div key={`draft-step-${idx}`} className="cc-wf-builder-step">
+                              <div className="cc-wf-builder-step-head">
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 180px' }}>
+                                  <span className="cc-wfs-lib-step-num">{String(idx + 1).padStart(2, '0')}</span>
                                   <input
-                                    className="cc-input mono"
-                                    value={s.outputArtifact ?? ''}
-                                    placeholder="如 plan.md / review.md"
-                                    onChange={(e) =>
-                                      updateDraftStep(idx, { outputArtifact: e.target.value || undefined })
-                                    }
-                                  />
-                                </label>
-                                <div className="cc-field">
-                                  <span className="cc-label">循环回跳目标</span>
-                                  <StudioSelect
-                                    ariaLabel={`模板步骤 ${idx + 1} 回跳目标`}
-                                    value={typeof s.loopBackToStep === 'number' ? String(s.loopBackToStep) : 'none'}
-                                    onChange={(v) =>
-                                      updateDraftStep(
-                                        idx,
-                                        v === 'none'
-                                          ? { loopBackToStep: undefined, maxLoops: undefined }
-                                          : { loopBackToStep: Number(v), maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops },
-                                      )
-                                    }
-                                    options={earlierLoopOptions}
+                                    className="cc-input"
+                                    aria-label={`步骤 ${idx + 1} 名称`}
+                                    value={s.name}
+                                    placeholder="步骤名称，如 规划 / 实现 / 审查"
+                                    onChange={(e) => updateDraftStep(idx, { name: e.target.value })}
                                   />
                                 </div>
-                                {typeof s.loopBackToStep === 'number' && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="cc-mini-btn"
+                                    disabled={idx === 0}
+                                    aria-label={`上移步骤 ${idx + 1}`}
+                                    onClick={() => moveDraftStep(idx, -1)}
+                                  >
+                                    <ChevronUpIcon size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cc-mini-btn"
+                                    disabled={idx === wfDraftSteps.length - 1}
+                                    aria-label={`下移步骤 ${idx + 1}`}
+                                    onClick={() => moveDraftStep(idx, 1)}
+                                  >
+                                    <ChevronDownIcon size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`cc-mini-btn${deleteStepConfirm.armedKey === String(idx) ? ' v3-inline-confirm-danger' : ''}`}
+                                    disabled={wfDraftSteps.length <= 1}
+                                    aria-label={
+                                      deleteStepConfirm.armedKey === String(idx)
+                                        ? `确认删除步骤 ${idx + 1}`
+                                        : `删除步骤 ${idx + 1}`
+                                    }
+                                    onClick={() =>
+                                      deleteStepConfirm.trigger(String(idx), () => removeDraftStep(idx))
+                                    }
+                                  >
+                                    {deleteStepConfirm.armedKey === String(idx) ? (
+                                      '确认删除？'
+                                    ) : (
+                                      <CloseIcon size={12} />
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="cc-wf-builder-row">
+                                <div className="cc-field">
+                                  <span className="cc-label">默认执行器 / 模型 / 推理强度</span>
+                                  <ExecutorModelEffortPicker
+                                    hostId={s.hostId ?? null}
+                                    harness={s.harness}
+                                    channelId={s.channelId ?? null}
+                                    model={s.model}
+                                    effort={s.effort}
+                                    targetHost={targetHost}
+                                    hosts={activeHosts}
+                                    subscriptionCards={subscriptionCards}
+                                    quotas={quotas}
+                                    modelCatalogs={modelCatalogs}
+                                    enabledChannels={enabledChannels}
+                                    channelById={channelById}
+                                    ariaPrefix={`模板步骤 ${idx + 1} `}
+                                    compact
+                                    templateOnly
+                                    onChange={(patch) => updateDraftStep(idx, patch)}
+                                  />
+                                  <StepFallbackChainEditor
+                                    primaryHostId={s.hostId ?? null}
+                                    primaryHarness={s.harness}
+                                    primaryChannelId={s.channelId ?? null}
+                                    primaryModel={s.model}
+                                    fallbacks={s.fallbacks ?? []}
+                                    targetHost={targetHost}
+                                    hosts={activeHosts}
+                                    subscriptionCards={subscriptionCards}
+                                    quotas={quotas}
+                                    modelCatalogs={modelCatalogs}
+                                    enabledChannels={enabledChannels}
+                                    channelById={channelById}
+                                    ariaPrefix={`模板步骤 ${idx + 1} `}
+                                    templateOnly
+                                    onChange={(nextFallbacks) => updateDraftStep(idx, { fallbacks: nextFallbacks })}
+                                    onError={(msg) => setError(msg)}
+                                  />
+                                </div>
+                                <div className="cc-wf-builder-meta-grid">
                                   <div className="cc-field">
-                                    <span className="cc-label">默认循环上限</span>
+                                    <span className="cc-label">绑定团队角色</span>
                                     <StudioSelect
-                                      ariaLabel={`模板步骤 ${idx + 1} 循环上限`}
-                                      value={s.maxLoops === null ? 'unlimited' : String(s.maxLoops ?? 3)}
-                                      onChange={(v) =>
-                                        updateDraftStep(idx, {
-                                          maxLoops: v === 'unlimited' ? null : Number(v),
-                                        })
-                                      }
-                                      options={loopOptions(s.maxLoops)}
+                                      ariaLabel={`模板步骤 ${idx + 1} 绑定角色`}
+                                      value={s.role ?? ''}
+                                      onChange={(v) => updateDraftStep(idx, { role: v || undefined })}
+                                      options={ROLE_OPTIONS}
                                     />
                                   </div>
-                                )}
-                                <label className="cc-wf-check-label" style={{ alignSelf: 'end', paddingBottom: 6 }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(s.reviewGate)}
-                                    onChange={(e) => updateDraftStep(idx, { reviewGate: e.target.checked })}
-                                  />
-                                  <span>设为审查门禁（VERDICT: PASS）</span>
-                                </label>
-                              </div>
-                            </div>
-
-                            <div className="cc-field">
-                              <div className="cc-wf-label-row">
-                                <span className="cc-label">Prompt 模板（必填）</span>
-                                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                                  {PROMPT_VARIABLES.map((v) => (
-                                    <button
-                                      key={v.token}
-                                      type="button"
-                                      className="cc-mini-btn mono"
-                                      title={`插入 ${v.label}`}
-                                      onClick={() =>
-                                        updateDraftStep(idx, {
-                                          promptTemplate: `${s.promptTemplate}${s.promptTemplate ? '\n' : ''}${v.token}`,
-                                        })
+                                  <div className="cc-field">
+                                    <span className="cc-label">权限级别</span>
+                                    <StudioSelect
+                                      ariaLabel={`模板步骤 ${idx + 1} 权限级别`}
+                                      value={s.permissionLevel}
+                                      onChange={(v) => updateDraftStep(idx, { permissionLevel: v as PermissionLevel })}
+                                      options={WORKFLOW_PERMISSION_OPTIONS}
+                                    />
+                                  </div>
+                                  <label className="cc-field">
+                                    <span className="cc-label">输出产物（选填）</span>
+                                    <input
+                                      className="cc-input mono"
+                                      value={s.outputArtifact ?? ''}
+                                      placeholder="如 plan.md / review.md"
+                                      onChange={(e) =>
+                                        updateDraftStep(idx, { outputArtifact: e.target.value || undefined })
                                       }
-                                    >
-                                      + {v.token}
-                                    </button>
-                                  ))}
+                                    />
+                                  </label>
+                                  <div className="cc-field">
+                                    <span className="cc-label">循环回跳目标</span>
+                                    <StudioSelect
+                                      ariaLabel={`模板步骤 ${idx + 1} 回跳目标`}
+                                      value={typeof s.loopBackToStep === 'number' ? String(s.loopBackToStep) : 'none'}
+                                      onChange={(v) =>
+                                        updateDraftStep(
+                                          idx,
+                                          v === 'none'
+                                            ? { loopBackToStep: undefined, maxLoops: undefined }
+                                            : { loopBackToStep: Number(v), maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops },
+                                        )
+                                      }
+                                      options={earlierLoopOptions}
+                                    />
+                                  </div>
+                                  {typeof s.loopBackToStep === 'number' && (
+                                    <div className="cc-field">
+                                      <span className="cc-label">默认循环上限</span>
+                                      <StudioSelect
+                                        ariaLabel={`模板步骤 ${idx + 1} 循环上限`}
+                                        value={s.maxLoops === null ? 'unlimited' : String(s.maxLoops ?? 3)}
+                                        onChange={(v) =>
+                                          updateDraftStep(idx, {
+                                            maxLoops: v === 'unlimited' ? null : Number(v),
+                                          })
+                                        }
+                                        options={loopOptions(s.maxLoops)}
+                                      />
+                                    </div>
+                                  )}
+                                  <label className="cc-wf-check-label" style={{ alignSelf: 'end', paddingBottom: 6 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(s.reviewGate)}
+                                      onChange={(e) => updateDraftStep(idx, { reviewGate: e.target.checked })}
+                                    />
+                                    <span>设为审查门禁（VERDICT: PASS）</span>
+                                  </label>
                                 </div>
                               </div>
-                              <textarea
-                                className="cc-input mono"
-                                aria-label={`模板步骤 ${idx + 1} Prompt 模板`}
-                                style={{ minHeight: 74, padding: 8, fontSize: 12, resize: 'vertical' }}
-                                value={s.promptTemplate}
-                                onChange={(e) => updateDraftStep(idx, { promptTemplate: e.target.value })}
-                              />
+
+                              <div className="cc-field">
+                                <div className="cc-wf-label-row">
+                                  <span className="cc-label">Prompt 模板（必填）</span>
+                                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                    {PROMPT_VARIABLES.map((v) => (
+                                      <button
+                                        key={v.token}
+                                        type="button"
+                                        className="cc-mini-btn mono"
+                                        title={`插入 ${v.label}`}
+                                        onClick={() =>
+                                          updateDraftStep(idx, {
+                                            promptTemplate: `${s.promptTemplate}${s.promptTemplate ? '\n' : ''}${v.token}`,
+                                          })
+                                        }
+                                      >
+                                        + {v.token}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <textarea
+                                  className="cc-input mono"
+                                  aria-label={`模板步骤 ${idx + 1} Prompt 模板`}
+                                  style={{ minHeight: 74, padding: 8, fontSize: 12, resize: 'vertical' }}
+                                  value={s.promptTemplate}
+                                  onChange={(e) => updateDraftStep(idx, { promptTemplate: e.target.value })}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="cc-wfs-lib-builder-foot">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          disabled={wfDraftSteps.length >= 12}
+                          onClick={addDraftStep}
+                        >
+                          <PlusIcon size={12} />
+                          添加步骤 ({wfDraftSteps.length}/12)
+                        </Button>
+                        <span className="cc-wfs-lib-subbar-meta">
+                          编辑完成后点击右上角主按钮保存
+                        </span>
+                      </div>
+                    </section>
+                  ) : selectedLibWf ? (
+                    <section className="cc-wfs-lib-panel" aria-label="流水线模板详情检视">
+                      <div className="cc-wfs-lib-panel-head">
+                        <div className="cc-wfs-lib-panel-title-wrap">
+                          <div className="cc-wfs-lib-panel-title-row">
+                            <WorkflowIcon size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                            <h3 className="cc-wfs-lib-panel-title">{selectedLibWf.name}</h3>
+                            {selectedLibWf.isBuiltin ? (
+                              <Badge tone="purple">内置模板</Badge>
+                            ) : (
+                              <Badge>自定义</Badge>
+                            )}
+                          </div>
+                          {selectedLibWf.description && (
+                            <p className="cc-wfs-lib-panel-sub">{selectedLibWf.description}</p>
+                          )}
+                        </div>
+                        <div className="cc-wfs-lib-panel-actions">
+                          {renderWfActionButtons(selectedLibWf, true)}
+                        </div>
+                      </div>
+
+                      <div className="cc-wfs-lib-step-list">
+                        {selectedLibWf.steps.map((s, idx) => (
+                          <div key={`lib-pv-${selectedLibWf.id}-${idx}`} className="cc-wfs-lib-step-row">
+                            <span className="cc-wfs-lib-step-num">{String(idx + 1).padStart(2, '0')}</span>
+                            <div className="cc-wfs-lib-step-body">
+                              <div className="cc-wfs-lib-step-top">
+                                <span className="cc-wfs-lib-step-name">{s.name}</span>
+                                {s.reviewGate && <Badge tone="amber">审查门禁</Badge>}
+                              </div>
+                              <div className="cc-wfs-lib-step-meta">
+                                <span className="mono" title={`${s.harness} / ${s.model}`}>
+                                  {s.harness} · {shortenWorkflowModelLabel(s.model)}
+                                </span>
+                                <span>{permLabelMap.get(s.permissionLevel) ?? s.permissionLevel}</span>
+                                {typeof s.loopBackToStep === 'number' && (
+                                  <span>
+                                    回跳步骤 {String(s.loopBackToStep + 1).padStart(2, '0')}（上限 {s.maxLoops ?? 3} 轮）
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="default"
-                        disabled={wfDraftSteps.length >= 12}
-                        onClick={addDraftStep}
-                      >
-                        <PlusIcon size={12} />
-                        添加步骤 ({wfDraftSteps.length}/12)
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        loading={savingWf}
-                        loadingLabel="保存中…"
-                        onClick={() => void handleSaveCustomWorkflow()}
-                      >
-                        {editingWfId ? '保存修改' : '创建流水线'}
-                      </Button>
-                    </div>
-                  </div>
-                </Card>
-              )}
-            </div>
-          )}
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

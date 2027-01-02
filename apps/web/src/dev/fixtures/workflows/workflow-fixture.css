@@ -1,0 +1,55 @@
+/* Fixture-only framing for Batch 3.1 (Workflow Studio) inside the Secondary Views Modal.
+ * No important overrides, zero raw hex literals; keeps full-height capture and 744px constrained
+ * container deterministic without viewport clip artifacts. */
+
+.workflow-fixture-stage {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.workflow-fixture-stage > .v3-modal-backdrop {
+  position: static;
+  inset: auto;
+  min-height: 100vh;
+  width: 100%;
+  box-sizing: border-box;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.workflow-fixture-stage > .v3-modal-backdrop > .v3-modal-card.xl {
+  max-height: none;
+  min-height: 640px;
+  overflow: visible;
+  width: 100%;
+}
+
+.workflow-fixture-stage .v3-secondary-modal-body {
+  overflow-y: visible;
+}
+
+.workflow-fixture-stage.is-constrained {
+  max-width: 744px;
+  margin-inline: auto;
+}
+
+.workflow-fixture-stage.is-constrained > .v3-modal-backdrop {
+  padding: 12px;
+}
+
+.workflow-fixture-stage.is-constrained > .v3-modal-backdrop > .v3-modal-card.xl {
+  max-width: 100%;
+}
+
+.workflow-fixture-placeholder {
+  padding: 16px;
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+}
+
+@media (max-width: 860px) {
+  .workflow-fixture-stage > .v3-modal-backdrop > .v3-modal-card.xl {
+    min-height: calc(100vh - 16px);
+  }
+}

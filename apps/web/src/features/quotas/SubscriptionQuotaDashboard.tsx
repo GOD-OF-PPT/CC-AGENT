@@ -1,4 +1,3 @@
-import type { HarnessKind } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   quotasApi,
@@ -27,14 +26,13 @@ import {
   ZapIcon,
 } from '../../components/ui/icons';
 import {
-  Badge,
   Banner,
   Button,
-  Card,
-  HarnessBadge,
   StatePanel,
   StudioSelect,
 } from '../../components/ui/primitives';
+import { summarizeQuotaProviderNote } from './quotaDiagnostics';
+import './quotas-dashboard.css';
 
 export interface SubscriptionQuotaDashboardProps {
   hosts?: HostItem[];
@@ -47,6 +45,14 @@ export interface SubscriptionQuotaDashboardProps {
   onOpenQuotaSettings?: () => void;
   onToast?: (msg: string) => void;
 }
+
+const HARNESS_LABELS: Record<string, string> = {
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+  claude: 'Claude Code',
+  droid: 'Factory Droid',
+  dsh: 'DeepSeek',
+};
 
 const HARNESS_COLORS: Record<string, string> = {
   claude: 'var(--purple)',
@@ -149,38 +155,118 @@ function fmtMinutes(mins: number | null | undefined): string {
   return `${mins}m`;
 }
 
+function resolvePoolsForItem(item: SubscriptionQuotaCardItem): SubscriptionQuotaPoolItem[] {
+  if (Array.isArray(item.pools) && item.pools.length > 0) return item.pools;
+  return [
+    {
+      key: 'default',
+      label: '主账号共享额度池',
+      modelsHint: null,
+      status:
+        item.window5h.status === 'exhausted' || item.windowWeekly.status === 'exhausted'
+          ? 'exhausted'
+          : item.window5h.status === 'warning' || item.windowWeekly.status === 'warning'
+            ? 'warning'
+            : 'normal',
+      bindingWindow: null,
+      bindingNote: null,
+      window5h: item.window5h,
+      windowWeekly: item.windowWeekly,
+      windowMonthly: null,
+      models: item.tpsAndLatency.byModel,
+    },
+  ];
+}
+
+function computeTightestSignal(item: SubscriptionQuotaCardItem): {
+  tone: 'ok' | 'warn' | 'alert';
+  glyph: string;
+  pct: number | null;
+  label: string;
+} {
+  const pools = resolvePoolsForItem(item);
+  let worstPct: number | null = null;
+  let worstWindow = '周';
+  let hasExhausted = false;
+  let hasWarning = false;
+
+  for (const p of pools) {
+    if (p.status === 'exhausted') hasExhausted = true;
+    if (p.status === 'warning') hasWarning = true;
+    const checks: Array<[SubscriptionWindowGauge | null, string]> = [
+      [p.window5h, '5h'],
+      [p.windowWeekly, '周'],
+      [p.windowMonthly, '月'],
+    ];
+    for (const [g, w] of checks) {
+      if (!g || !g.supported) continue;
+      if (g.status === 'exhausted') {
+        hasExhausted = true;
+        worstPct = 0;
+        worstWindow = w;
+      } else if (g.remainingPercent !== null) {
+        if (g.status === 'warning') hasWarning = true;
+        if (worstPct === null || g.remainingPercent < worstPct) {
+          worstPct = g.remainingPercent;
+          worstWindow = w;
+        }
+      }
+    }
+  }
+
+  if (hasExhausted || worstPct === 0) {
+    return { tone: 'alert', glyph: '!', pct: 0, label: `${worstWindow}已耗尽` };
+  }
+  if (hasWarning || (worstPct !== null && worstPct <= 20)) {
+    return {
+      tone: 'warn',
+      glyph: '▲',
+      pct: worstPct,
+      label: worstPct !== null ? `${worstWindow}余 ${worstPct}%` : '余量偏紧',
+    };
+  }
+  return {
+    tone: 'ok',
+    glyph: '●',
+    pct: worstPct,
+    label: worstPct !== null ? `${worstWindow}余 ${worstPct}%` : '充裕',
+  };
+}
+
 function resolvePacingBadge(
   gauge: SubscriptionWindowGauge,
   nowMs: number,
-): { label: string; tone: 'green' | 'amber' | 'red' | 'default' } | null {
+): { label: string; tone: 'ok' | 'warn' | 'alert' } | null {
   if (!gauge.supported) return null;
-  if (gauge.status === 'exhausted') return { label: '已触顶', tone: 'red' };
+  if (gauge.status === 'exhausted') return { label: '已触顶', tone: 'alert' };
   if (gauge.willLastUntilReset === false && gauge.projectedExhaustionAt) {
     const cd = formatQuotaCountdown(gauge.projectedExhaustionAt, nowMs);
     if (cd && cd !== '即将重置') {
-      return { label: `预计 ${cd} 后耗尽`, tone: 'red' };
+      return { label: `预计 ${cd} 后耗尽`, tone: 'alert' };
     }
   }
   if (gauge.paceStage && gauge.paceDeltaPercent !== null) {
     const absDelta = Math.round(Math.abs(gauge.paceDeltaPercent) * 10) / 10;
     if (gauge.paceStage === 'critical_deficit') {
-      return { label: `透支 ${absDelta}%`, tone: 'red' };
+      return { label: `透支 ${absDelta}%`, tone: 'alert' };
     }
     if (gauge.paceStage === 'deficit') {
-      return { label: `超前 ${absDelta}%`, tone: 'amber' };
+      return { label: `超前 ${absDelta}%`, tone: 'warn' };
     }
     if (gauge.paceStage === 'reserve') {
-      return { label: `储备 +${absDelta}%`, tone: 'green' };
+      return { label: `储备 +${absDelta}%`, tone: 'ok' };
     }
-    return { label: '配速均衡', tone: 'green' };
+    return { label: '配速均衡', tone: 'ok' };
   }
   if (gauge.pacingRatio !== null) {
-    if (gauge.pacingRatio >= 1.5) return { label: `消耗偏快 ${gauge.pacingRatio}×`, tone: 'amber' };
-    if (gauge.pacingRatio >= 1.25) return { label: `略快 ${gauge.pacingRatio}×`, tone: 'amber' };
-    return { label: '配速均衡', tone: 'green' };
+    if (gauge.pacingRatio >= 1.5) return { label: `消耗偏快 ${gauge.pacingRatio}×`, tone: 'warn' };
+    if (gauge.pacingRatio >= 1.25) return { label: `略快 ${gauge.pacingRatio}×`, tone: 'warn' };
+    return { label: '配速均衡', tone: 'ok' };
   }
   return null;
 }
+
+const DEFAULT_PAGE_SIZE = 10;
 
 export function SubscriptionQuotaDashboard({
   hosts = [],
@@ -193,6 +279,11 @@ export function SubscriptionQuotaDashboard({
   onToast,
 }: SubscriptionQuotaDashboardProps) {
   const [hostFilter, setHostFilter] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'warn' | 'unconfigured'>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [visibleCount, setVisibleCount] = useState<number>(DEFAULT_PAGE_SIZE);
+  const [chartsOpenOverride, setChartsOpenOverride] = useState<boolean | null>(null);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [data, setData] = useState<SubscriptionQuotaDashboardResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -374,6 +465,7 @@ export function SubscriptionQuotaDashboard({
   async function handleSelectPlan(item: SubscriptionQuotaCardItem, nextPlanId: string) {
     if (savingScopeKey !== null || savingScopeRef.current !== null) return;
     if (nextPlanId === 'custom') {
+      setExpandedKeys((prev) => ({ ...prev, [item.key]: true }));
       setCustomInlineError(null);
       setCustomEditingKey(item.key);
       setCustom5hUsdInput(
@@ -498,6 +590,44 @@ export function SubscriptionQuotaDashboard({
     return data.daily7dTimeline[data.daily7dTimeline.length - 1] ?? null;
   }, [data, hovered7dBucket]);
 
+  const warnCount = useMemo(
+    () => (data ? data.items.filter((it) => computeTightestSignal(it).tone !== 'ok').length : 0),
+    [data],
+  );
+  const unconfiguredCount = useMemo(
+    () => (data ? data.items.filter((it) => it.planSource === 'unconfigured').length : 0),
+    [data],
+  );
+
+  const filteredItems = useMemo(() => {
+    if (!data) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return data.items.filter((it) => {
+      if (statusFilter === 'unconfigured' && it.planSource !== 'unconfigured') return false;
+      if (statusFilter === 'warn' && computeTightestSignal(it).tone === 'ok') return false;
+      if (q) {
+        const hay = `${it.title} ${it.hostName ?? ''} ${it.harness} ${it.accountEmail ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data, statusFilter, searchQuery]);
+
+  const visibleItems = useMemo(() => {
+    const slice = filteredItems.slice(0, visibleCount);
+    if (customEditingKey && !slice.some((it) => it.key === customEditingKey)) {
+      const target = filteredItems.find((it) => it.key === customEditingKey);
+      if (target) return [...slice, target];
+    }
+    return slice;
+  }, [filteredItems, visibleCount, customEditingKey]);
+
+  const remainingItemsCount = Math.max(0, filteredItems.length - visibleItems.length);
+  const chartsOpen = chartsOpenOverride ?? ((data?.items.length ?? 0) <= 6);
+  const hasTimelineData = Boolean(
+    data && (data.hourly5hTimeline.length > 0 || data.daily7dTimeline.length > 0),
+  );
+
   const renderModelChips = (models: SubscriptionModelTpsItem[]) => {
     if (models.length === 0) return null;
     return (
@@ -505,9 +635,15 @@ export function SubscriptionQuotaDashboard({
         {models.slice(0, 6).map((m) => (
           <div key={m.model} className="cc-sub-model-chip mono">
             <span className="cc-sub-model-id">{m.model}</span>
-            {m.avgDecodeTps !== null && <span>{formatTpsNumber(m.avgDecodeTps)} t/s</span>}
-            {m.outputTokens7d > 0 && <span>出 {fmtCompactTokens(m.outputTokens7d)}</span>}
-            {m.equivalentCostUsd7d > 0 && <span>{fmtUsd(m.equivalentCostUsd7d)}</span>}
+            <span>
+              {[
+                m.avgDecodeTps !== null ? `${formatTpsNumber(m.avgDecodeTps)} t/s` : '',
+                m.outputTokens7d > 0 ? `出 ${fmtCompactTokens(m.outputTokens7d)}` : '',
+                m.equivalentCostUsd7d > 0 ? fmtUsd(m.equivalentCostUsd7d) : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
           </div>
         ))}
       </div>
@@ -531,9 +667,9 @@ export function SubscriptionQuotaDashboard({
               <ClockIcon size={12} />
               <span>{label}</span>
             </span>
-            <Badge tone="default">
+            <span className="cc-sub-status-word is-soft">
               {kind === '5h' ? '无 5h 窗口限制' : '不适用此周期'}
-            </Badge>
+            </span>
           </div>
           <p className="cc-sub-unsupported-note">
             {gauge.unsupportedReason ?? '当前订阅档位不适用该时间窗口限制'}
@@ -550,20 +686,12 @@ export function SubscriptionQuotaDashboard({
 
     const remPct = gauge.remainingPercent;
     const usedPct = gauge.usedPercent;
-    const fillPct =
-      gauge.status === 'exhausted'
-        ? 0
-        : Math.min(100, Math.max(remPct ?? 0, remPct && remPct > 0 ? 2 : 0));
-    const barColor =
-      gauge.status === 'exhausted'
-        ? 'var(--red)'
-        : gauge.status === 'warning'
-          ? 'var(--amber)'
-          : kind === '5h'
-            ? 'var(--green)'
-            : kind === 'monthly'
-              ? 'var(--purple)'
-              : 'var(--blue)';
+    const isExhausted = gauge.status === 'exhausted' || remPct === 0;
+    const isWarning = !isExhausted && (gauge.status === 'warning' || (remPct !== null && remPct <= 20));
+    const toneCls = isExhausted ? 'is-alert' : isWarning ? 'is-warn' : 'is-ok';
+    const fillPct = isExhausted
+      ? 0
+      : Math.min(100, Math.max(remPct ?? 0, remPct && remPct > 0 ? 2 : 0));
 
     const isUntouchedOfficial =
       gauge.officialUsedPercent !== null &&
@@ -581,7 +709,7 @@ export function SubscriptionQuotaDashboard({
 
     return (
       <div
-        className={`cc-sub-gauge-box ${gauge.status === 'exhausted' ? 'is-danger' : gauge.status === 'warning' ? 'is-warn' : ''}`}
+        className={`cc-sub-gauge-box ${isExhausted ? 'is-danger' : isWarning ? 'is-warn' : ''}`}
         data-window={kind}
       >
         <div className="cc-sub-gauge-head">
@@ -589,27 +717,17 @@ export function SubscriptionQuotaDashboard({
             <ClockIcon size={12} />
             <span>{label}</span>
           </span>
-          <div className="cc-sub-gauge-badges">
-            {pacing && <Badge tone={pacing.tone}>{pacing.label}</Badge>}
-            <Badge
-              tone={
-                gauge.status === 'exhausted'
-                  ? 'red'
-                  : gauge.status === 'warning'
-                    ? 'amber'
-                    : kind === '5h'
-                      ? 'green'
-                      : kind === 'monthly'
-                        ? 'purple'
-                        : 'blue'
-              }
-            >
-              {gauge.status === 'exhausted'
+          <div className="cc-sub-gauge-badges mono">
+            {pacing && (
+              <span className={`cc-sub-status-word is-${pacing.tone}`}>{pacing.label}</span>
+            )}
+            <span className={`cc-sub-status-word ${toneCls}`}>
+              {isExhausted
                 ? '已耗尽'
                 : remPct !== null
                   ? `余 ${remPct}% · 用 ${usedPct}%`
                   : '待统计'}
-            </Badge>
+            </span>
           </div>
         </div>
 
@@ -619,11 +737,11 @@ export function SubscriptionQuotaDashboard({
           aria-label={`${label}剩余额度`}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuenow={gauge.status === 'exhausted' ? 0 : (remPct ?? undefined)}
+          aria-valuenow={isExhausted ? 0 : (remPct ?? undefined)}
         >
           <div
-            className="cc-sub-progress-fill"
-            style={{ width: `${fillPct}%`, background: barColor }}
+            className={`cc-sub-progress-fill ${isExhausted ? 'is-alert' : isWarning ? 'is-warn' : ''}`}
+            style={{ width: `${fillPct}%` }}
           />
           {showPaceTick && (
             <span
@@ -654,10 +772,10 @@ export function SubscriptionQuotaDashboard({
             <span>
               实测容量下限 ≥<strong>~{fmtUsd(gauge.empiricalLowerBoundUsd)}</strong>
             </span>
-          ) : gauge.status === 'exhausted' ? (
-            <span className="cc-sub-ext-note">已达窗口配额上限</span>
+          ) : isExhausted ? (
+            <span>已达窗口配额上限</span>
           ) : isUntouchedOfficial ? (
-            <span className="cc-sub-ext-note">官方额度 100% 满载</span>
+            <span>官方额度 100% 满载</span>
           ) : projCd && projCd !== '即将重置' ? (
             <span>按当前均速约 {projCd} 后提前耗尽</span>
           ) : gauge.willLastUntilReset === true && gauge.elapsedPercent !== null ? (
@@ -665,7 +783,7 @@ export function SubscriptionQuotaDashboard({
           ) : gauge.elapsedPercent !== null ? (
             <span>窗口时间已过 {gauge.elapsedPercent}%</span>
           ) : (
-            <span className="cc-sub-ext-note">{SOURCE_LABELS[gauge.source]}</span>
+            <span>{SOURCE_LABELS[gauge.source]}</span>
           )}
           <span>
             {resetCd
@@ -745,10 +863,7 @@ export function SubscriptionQuotaDashboard({
     );
   };
 
-  const renderPoolValueStrip = (
-    w5: SubscriptionWindowGauge,
-    wk: SubscriptionWindowGauge,
-  ) => {
+  const renderPoolValueStrip = (w5: SubscriptionWindowGauge, wk: SubscriptionWindowGauge) => {
     const show5h = w5.metrics.totalTokens > 0 || w5.metrics.equivalentCostUsd > 0;
     let provenanceText = '本周期暂无 Token 消耗';
     if (wk.localExternalEquivalentCostUsd > 0 && wk.managedEquivalentCostUsd > 0) {
@@ -869,11 +984,11 @@ export function SubscriptionQuotaDashboard({
   };
 
   const renderPoolSection = (pool: SubscriptionQuotaPoolItem) => {
-    // For Factory Droid pools with no 5h cap (`fiveHourResetAt: null`) and an active 30d monthly limit,
-    // render the real Weekly + Monthly dual gauges cleanly instead of an empty 5h box!
     const showMonthly = Boolean(pool.windowMonthly?.supported);
     const hideUnused5hForMonthly = !pool.window5h.supported && showMonthly;
     const isTriple = pool.window5h.supported && showMonthly;
+    const poolTone =
+      pool.status === 'exhausted' ? 'is-alert' : pool.status === 'warning' ? 'is-warn' : 'is-ok';
 
     return (
       <div
@@ -884,26 +999,17 @@ export function SubscriptionQuotaDashboard({
         <div className="cc-sub-pool-head">
           <div className="cc-sub-pool-title-group">
             <div className="cc-sub-pool-title-row">
+              <span className={`cc-sub-sig ${poolTone}`} aria-hidden="true">
+                {pool.status === 'exhausted' ? '!' : pool.status === 'warning' ? '▲' : '●'}
+              </span>
               <strong className="cc-sub-pool-name-lg">{pool.label}</strong>
-              <Badge
-                tone={
-                  pool.status === 'exhausted'
-                    ? 'red'
-                    : pool.status === 'warning'
-                      ? 'amber'
-                      : 'green'
-                }
-              >
-                {pool.status === 'exhausted'
-                  ? '池已耗尽'
-                  : pool.status === 'warning'
-                    ? '池余量偏紧'
-                    : '池充裕'}
-              </Badge>
+              {pool.status !== 'normal' && (
+                <span className={`cc-sub-status-word ${poolTone}`}>
+                  {pool.status === 'exhausted' ? '池已耗尽' : '池余量偏紧'}
+                </span>
+              )}
               {pool.bindingNote && (
-                <Badge tone={pool.status === 'exhausted' ? 'red' : 'amber'}>
-                  {pool.bindingNote}
-                </Badge>
+                <span className={`cc-sub-status-word ${poolTone}`}>{pool.bindingNote}</span>
               )}
             </div>
             {pool.modelsHint && <span className="cc-sub-pool-hint mono">{pool.modelsHint}</span>}
@@ -933,54 +1039,71 @@ export function SubscriptionQuotaDashboard({
     hoveredKey: string | null,
     onHover: (k: string | null) => void,
     ariaLabel: string,
-  ) => (
-    <div
-      className={`cc-sub-chart-bars${buckets.length > 10 ? ' is-dense' : ''}`}
-      role="group"
-      aria-label={ariaLabel}
-    >
-      {buckets.map((b) => {
-        const hPct = b.totalTokens > 0 ? Math.max(5, Math.round((b.totalTokens / maxVal) * 100)) : 0;
-        const segments = Object.entries(b.byHarness)
-          .filter(([, v]) => v > 0)
-          .sort((a, b2) => b2[1] - a[1]);
-        const isActive = hoveredKey === b.bucket;
-        return (
-          <button
-            key={b.bucket}
-            type="button"
-            className={`cc-sub-bar-col ${isActive ? 'is-active' : ''}`}
-            aria-pressed={isActive}
-            onClick={() => onHover(b.bucket)}
-            onMouseEnter={() => onHover(b.bucket)}
-            onFocus={() => onHover(b.bucket)}
-            aria-label={`${b.label}: ${fmtCompactTokens(b.totalTokens)} tokens, ${fmtUsd(b.equivalentCostUsd)}`}
-          >
-            <div className="cc-sub-bar-well">
-              {hPct > 0 && (
-                <div className="cc-sub-bar-stack" style={{ height: `${hPct}%` }}>
-                  {segments.map(([h, v]) => (
-                    <span
-                      key={h}
-                      className="cc-sub-bar-seg"
-                      style={{
-                        flexGrow: v,
-                        background: HARNESS_COLORS[h] ?? 'var(--dim)',
-                      }}
-                    />
-                  ))}
+  ) => {
+    const isDense = buckets.length > 10;
+    const step = isDense ? Math.max(4, Math.ceil(buckets.length / 4)) : 1;
+    return (
+      <div className="cc-sub-chart-scroll">
+        <div
+          className={`cc-sub-chart-bars${isDense ? ' is-dense' : ''}`}
+          role="group"
+          aria-label={ariaLabel}
+        >
+          {buckets.map((b, idx) => {
+            const hPct =
+              b.totalTokens > 0 ? Math.max(5, Math.round((b.totalTokens / maxVal) * 100)) : 0;
+            const segments = Object.entries(b.byHarness)
+              .filter(([, v]) => v > 0)
+              .sort((a, b2) => b2[1] - a[1]);
+            const isActive = hoveredKey === b.bucket;
+            const showTick =
+              !isDense || idx === 0 || idx === buckets.length - 1 || idx % step === 0;
+            return (
+              <button
+                key={b.bucket}
+                type="button"
+                className={`cc-sub-bar-col ${isActive ? 'is-active' : ''}`}
+                aria-pressed={isActive}
+                onClick={() => onHover(b.bucket)}
+                onMouseEnter={() => onHover(b.bucket)}
+                onFocus={() => onHover(b.bucket)}
+                aria-label={`${b.label}: ${fmtCompactTokens(b.totalTokens)} tokens, ${fmtUsd(b.equivalentCostUsd)}`}
+              >
+                <div className="cc-sub-bar-well">
+                  {hPct > 0 && (
+                    <div className="cc-sub-bar-stack" style={{ height: `${hPct}%` }}>
+                      {segments.map(([h, v]) => (
+                        <span
+                          key={h}
+                          className="cc-sub-bar-seg"
+                          style={{
+                            flexGrow: v,
+                            background: HARNESS_COLORS[h] ?? 'var(--dim)',
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            <span className="cc-sub-bar-lbl mono">{b.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
+                <span
+                  className={`cc-sub-bar-lbl mono${showTick ? '' : ' is-tick-hidden'}${idx === 0 ? ' is-tick-first' : idx === buckets.length - 1 ? ' is-tick-last' : ''}`}
+                >
+                  {b.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const defaultExpandAll = (data?.items.length ?? 0) <= 3;
+  const defaultFirstKey =
+    data && data.items.length >= 4 && data.items.length <= 6 ? (data.items[0]?.key ?? null) : null;
 
   return (
-    <div className="cc-sub-shell">
+    <div className="cc-sub-shell cc-sub-v5">
       {/* Header & Controls */}
       <div className="cc-sub-topbar">
         {!embedded && (
@@ -991,13 +1114,17 @@ export function SubscriptionQuotaDashboard({
             </p>
           </div>
         )}
-        <div className="cc-sub-toolbar">
+
+        <div className="cc-sub-topbar-left">
           {activeHosts.length > 0 && (
             <StudioSelect
               ariaLabel="按宿主机筛选订阅额度"
               className="cc-sub-host-select"
               value={hostFilter}
-              onChange={setHostFilter}
+              onChange={(next) => {
+                setHostFilter(next);
+                setVisibleCount(DEFAULT_PAGE_SIZE);
+              }}
               options={[
                 { value: '', label: '全部宿主机' },
                 ...activeHosts.map((h) => ({
@@ -1013,14 +1140,69 @@ export function SubscriptionQuotaDashboard({
               切换主机中…
             </span>
           )}
+          {data && data.items.length > 0 && (
+            <div className="cc-sub-filter-pills" role="group" aria-label="按健康状态筛选">
+              <button
+                type="button"
+                className={`cc-sub-pill-btn${statusFilter === 'all' ? ' is-active' : ''}`}
+                aria-pressed={statusFilter === 'all'}
+                onClick={() => {
+                  setStatusFilter('all');
+                  setVisibleCount(DEFAULT_PAGE_SIZE);
+                }}
+              >
+                全部 ({data.items.length})
+              </button>
+              <button
+                type="button"
+                className={`cc-sub-pill-btn${statusFilter === 'warn' ? ' is-active' : ''}`}
+                aria-pressed={statusFilter === 'warn'}
+                onClick={() => {
+                  setStatusFilter('warn');
+                  setVisibleCount(DEFAULT_PAGE_SIZE);
+                }}
+              >
+                预警 ({warnCount})
+              </button>
+              {unconfiguredCount > 0 && (
+                <button
+                  type="button"
+                  className={`cc-sub-pill-btn${statusFilter === 'unconfigured' ? ' is-active' : ''}`}
+                  aria-pressed={statusFilter === 'unconfigured'}
+                  onClick={() => {
+                    setStatusFilter('unconfigured');
+                    setVisibleCount(DEFAULT_PAGE_SIZE);
+                  }}
+                >
+                  待配 ({unconfiguredCount})
+                </button>
+              )}
+            </div>
+          )}
+          {data && data.items.length >= 6 && (
+            <input
+              type="search"
+              className="cc-sub-search-input"
+              aria-label="搜索订阅、主机或邮箱"
+              placeholder="搜索订阅、主机或邮箱…"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setVisibleCount(DEFAULT_PAGE_SIZE);
+              }}
+            />
+          )}
+        </div>
+
+        <div className="cc-sub-toolbar">
           {onOpenUsageAnalytics && (
-            <Button type="button" size="sm" onClick={onOpenUsageAnalytics}>
+            <Button type="button" size="sm" variant="ghost" onClick={onOpenUsageAnalytics}>
               <ActivityIcon size={13} />
               <span>Token 明细</span>
             </Button>
           )}
           {onOpenQuotaSettings && (
-            <Button type="button" size="sm" onClick={onOpenQuotaSettings}>
+            <Button type="button" size="sm" variant="ghost" onClick={onOpenQuotaSettings}>
               <SettingsIcon size={13} />
               <span>备选链设置</span>
             </Button>
@@ -1059,7 +1241,7 @@ export function SubscriptionQuotaDashboard({
       )}
 
       {initialLoading && !data ? (
-        <StatePanel variant="loading" title="正在聚合多机分池 5h / 周订阅额度与 TPS 数据…" />
+        <StatePanel variant="loading" compact title="正在聚合多机分池 5h / 周订阅额度与 TPS 数据…" />
       ) : !data ? (
         <StatePanel
           variant="error"
@@ -1073,7 +1255,7 @@ export function SubscriptionQuotaDashboard({
           className={`cc-sub-content${filtering ? ' is-filtering' : ''}`}
           aria-busy={filtering || undefined}
         >
-          {/* 4-Card Executive Summary KPI Strip */}
+          {/* 4-Cell Unified Hairline KPI Ribbon */}
           <div className="cc-sub-kpi-grid" aria-label="订阅额度核心概览">
             <div className="cc-sub-kpi-card">
               <div className="cc-sub-kpi-top">
@@ -1111,7 +1293,7 @@ export function SubscriptionQuotaDashboard({
                 </span>
                 <span className="mono cc-sub-kpi-meta">
                   {data.summary.estimatedMonthlySubscriptionFeeUsd > 0
-                    ? `月费合计 ${fmtUsd(data.summary.estimatedMonthlySubscriptionFeeUsd)}`
+                    ? `月费 ${fmtUsd(data.summary.estimatedMonthlySubscriptionFeeUsd)}`
                     : `${fmtCompactTokens(data.summary.weeklyTotalTokens)} tok`}
                 </span>
               </div>
@@ -1153,15 +1335,17 @@ export function SubscriptionQuotaDashboard({
                 <span className="cc-sub-kpi-eyebrow">
                   {liveTpsSummary.activeStreamCount > 0 ? '实时流式解码 TPS' : '7天托管流式纯解码均速'}
                 </span>
-                {liveTpsSummary.activeStreamCount > 0 ? (
-                  <Badge tone="green">
-                    <ZapIcon size={10} /> {liveTpsSummary.activeStreamCount} 会话输出中
-                  </Badge>
-                ) : (
-                  <span className="mono cc-sub-kpi-meta">
-                    TTFT {fmtTtft(data.summary.overallAvgTtftMs)}
-                  </span>
-                )}
+                <span
+                  className={`mono cc-sub-kpi-meta${liveTpsSummary.activeStreamCount > 0 ? ' cc-sub-status-word is-ok' : ''}`}
+                >
+                  {liveTpsSummary.activeStreamCount > 0 ? (
+                    <>
+                      <ZapIcon size={10} /> {liveTpsSummary.activeStreamCount} 会话输出中
+                    </>
+                  ) : (
+                    `TTFT ${fmtTtft(data.summary.overallAvgTtftMs)}`
+                  )}
+                </span>
               </div>
               <strong className="cc-sub-kpi-val mono">
                 {liveTpsSummary.totalLiveTps !== null
@@ -1184,7 +1368,15 @@ export function SubscriptionQuotaDashboard({
                   {data.summary.activeSubscriptions} 个活跃订阅
                 </span>
               </div>
-              <strong className="cc-sub-kpi-val mono">
+              <strong
+                className={`cc-sub-kpi-val mono${
+                  data.summary.constrainedCount > 0
+                    ? ' is-alert'
+                    : data.summary.fastBurnCount > 0
+                      ? ' is-warn'
+                      : ''
+                }`}
+              >
                 {data.summary.constrainedCount > 0
                   ? `${data.summary.constrainedCount} 项预警`
                   : data.summary.fastBurnCount > 0
@@ -1192,69 +1384,87 @@ export function SubscriptionQuotaDashboard({
                     : '全部充裕'}
               </strong>
               <div className="cc-sub-kpi-sub mono">
-                {data.summary.earliestProjectedExhaustion ? (() => {
-                  const cd = formatQuotaCountdown(data.summary.earliestProjectedExhaustion.at, nowMs);
-                  const suffix = !cd || cd === '即将重置' ? '即将触顶' : `约 ${cd} 后触顶`;
-                  return (
-                    <>
-                      预警：{data.summary.earliestProjectedExhaustion.title}{' '}
-                      {data.summary.earliestProjectedExhaustion.window === '5h' ? '5h' : '周'}额度
-                      {suffix}
-                    </>
-                  );
-                })() : (
-                  '按当前燃尽速度均可在重置前平稳运行'
-                )}
+                {data.summary.earliestProjectedExhaustion
+                  ? (() => {
+                      const cd = formatQuotaCountdown(data.summary.earliestProjectedExhaustion.at, nowMs);
+                      const suffix = !cd || cd === '即将重置' ? '即将触顶' : `约 ${cd} 后触顶`;
+                      return (
+                        <>
+                          预警：{data.summary.earliestProjectedExhaustion.title}{' '}
+                          {data.summary.earliestProjectedExhaustion.window === '5h' ? '5h' : '周'}额度
+                          {suffix}
+                        </>
+                      );
+                    })()
+                  : '按当前燃尽速度均可在重置前平稳运行'}
               </div>
             </div>
           </div>
 
-          {/* Dual Burn Timeline Charts (5h Rolling + 7d Weekly) */}
-          <div className="cc-sub-charts-grid">
-            <Card
-              title="近 5 小时托管消耗轨迹"
-              subtitle="按 15 分钟分桶 · 展示 CC-AGENT 托管任务消耗"
-              action={
-                active5hPoint && (
-                  <span className="mono cc-sub-chart-readout">
-                    {active5hPoint.label} · {fmtCompactTokens(active5hPoint.totalTokens)} tok ·{' '}
-                    {fmtUsd(active5hPoint.equivalentCostUsd)}
-                  </span>
-                )
-              }
+          {/* Collapsible Dual Burn Timeline Charts (native <details> preserves progressive disclosure & action inventory) */}
+          {hasTimelineData && (
+            <details
+              className="cc-sub-charts-disclosure"
+              open={chartsOpen}
+              onToggle={(e) => setChartsOpenOverride(e.currentTarget.open)}
             >
-              {renderTimelineBars(
-                data.hourly5hTimeline,
-                max5hTokens,
-                hovered5hBucket,
-                setHovered5hBucket,
-                '近 5 小时滚动消耗柱状图',
-              )}
-            </Card>
-
-            <Card
-              title="近 7 天托管日消耗趋势"
-              subtitle="按日聚合 · 评估 7 天周配额燃尽配速"
-              action={
-                active7dPoint && (
-                  <span className="mono cc-sub-chart-readout">
-                    {active7dPoint.label} · {fmtCompactTokens(active7dPoint.totalTokens)} tok ·{' '}
-                    {fmtUsd(active7dPoint.equivalentCostUsd)}
+              <summary className="cc-sub-charts-summary-bar">
+                <div className="cc-sub-charts-summary-copy">
+                  <span className="cc-sub-charts-summary-title">消耗趋势曲线</span>
+                  <span className="mono">
+                    近 5h {fmtUsd(data.summary.window5hTotalEquivalentUsd)} (
+                    {fmtCompactTokens(data.summary.window5hTotalTokens)}) · 近 7天{' '}
+                    {fmtUsd(data.summary.weeklyTotalEquivalentUsd)} (
+                    {fmtCompactTokens(data.summary.weeklyTotalTokens)})
                   </span>
-                )
-              }
-            >
-              {renderTimelineBars(
-                data.daily7dTimeline,
-                max7dTokens,
-                hovered7dBucket,
-                setHovered7dBucket,
-                '近 7 天周额度日消耗趋势图',
-              )}
-            </Card>
-          </div>
+                </div>
+                <span className="cc-sub-act-btn" aria-hidden="true">
+                  {chartsOpen ? '收起趋势图' : '展开趋势图'}
+                </span>
+              </summary>
+              <div className="cc-sub-charts-grid">
+                <div className="cc-sub-chart-panel">
+                  <div className="cc-sub-chart-head">
+                    <span className="cc-sub-chart-title">近 5 小时托管消耗轨迹（15 分钟桶）</span>
+                    {active5hPoint && (
+                      <span className="mono cc-sub-chart-readout">
+                        {active5hPoint.label} · {fmtCompactTokens(active5hPoint.totalTokens)} tok ·{' '}
+                        {fmtUsd(active5hPoint.equivalentCostUsd)}
+                      </span>
+                    )}
+                  </div>
+                  {renderTimelineBars(
+                    data.hourly5hTimeline,
+                    max5hTokens,
+                    hovered5hBucket,
+                    setHovered5hBucket,
+                    '近 5 小时滚动消耗柱状图',
+                  )}
+                </div>
 
-          {/* Per-Host / Per-Account Subscription Cards with First-Class Independent Model Pools */}
+                <div className="cc-sub-chart-panel">
+                  <div className="cc-sub-chart-head">
+                    <span className="cc-sub-chart-title">近 7 天托管日消耗趋势</span>
+                    {active7dPoint && (
+                      <span className="mono cc-sub-chart-readout">
+                        {active7dPoint.label} · {fmtCompactTokens(active7dPoint.totalTokens)} tok ·{' '}
+                        {fmtUsd(active7dPoint.equivalentCostUsd)}
+                      </span>
+                    )}
+                  </div>
+                  {renderTimelineBars(
+                    data.daily7dTimeline,
+                    max7dTokens,
+                    hovered7dBucket,
+                    setHovered7dBucket,
+                    '近 7 天周额度日消耗趋势图',
+                  )}
+                </div>
+              </div>
+            </details>
+          )}
+
+          {/* Plan A Full-Width Progressive Subscription Directory */}
           {data.items.length === 0 ? (
             <StatePanel
               variant="empty"
@@ -1263,111 +1473,123 @@ export function SubscriptionQuotaDashboard({
               actionLabel="立即同步宿主机额度"
               onAction={() => void handleSyncLiveQuotas()}
             />
+          ) : filteredItems.length === 0 ? (
+            <StatePanel
+              variant="empty"
+              compact
+              title="当前筛选无匹配订阅"
+              description="可重置健康状态或关键词筛选以查看全部宿主机与订阅池。"
+              actionLabel="重置筛选"
+              onAction={() => {
+                setStatusFilter('all');
+                setSearchQuery('');
+                setVisibleCount(DEFAULT_PAGE_SIZE);
+              }}
+            />
           ) : (
             <div className="cc-sub-cards-list">
-              {data.items.map((item) => {
+              {visibleItems.map((item) => {
                 const liveHarness = liveTpsSummary.byHarness.get(item.harness);
                 const isSaving = savingScopeKey === item.scopeKey;
                 const isEditingCustom = customEditingKey === item.key;
-                const pools =
-                  Array.isArray(item.pools) && item.pools.length > 0
-                    ? item.pools
-                    : [
-                        {
-                          key: 'default',
-                          label: '主账号共享额度池',
-                          modelsHint: null,
-                          status:
-                            item.window5h.status === 'exhausted' ||
-                            item.windowWeekly.status === 'exhausted'
-                              ? ('exhausted' as const)
-                              : item.window5h.status === 'warning' ||
-                                  item.windowWeekly.status === 'warning'
-                                ? ('warning' as const)
-                                : ('normal' as const),
-                          bindingWindow: null,
-                          bindingNote: null,
-                          window5h: item.window5h,
-                          windowWeekly: item.windowWeekly,
-                          windowMonthly: null,
-                          models: item.tpsAndLatency.byModel,
-                        },
-                      ];
+                const pools = resolvePoolsForItem(item);
                 const hasMultiPools = pools.length > 1;
                 const singlePool = pools[0]!;
+                const sig = computeTightestSignal(item);
+                const noteSummary = summarizeQuotaProviderNote(item.providerNote);
+                const isExpanded =
+                  isEditingCustom ||
+                  (expandedKeys[item.key] ?? (defaultExpandAll || item.key === defaultFirstKey));
+
+                const rowMeterA = singlePool.window5h.supported
+                  ? { label: '5h', gauge: singlePool.window5h }
+                  : singlePool.windowMonthly?.supported
+                    ? { label: '30天月', gauge: singlePool.windowMonthly }
+                    : null;
+                const rowMeterB = singlePool.windowWeekly.supported
+                  ? { label: '7天周', gauge: singlePool.windowWeekly }
+                  : null;
 
                 return (
                   <section
                     key={item.key}
-                    className="cc-card cc-sub-card"
+                    className="cc-sub-card"
                     aria-label={`${item.hostName ? `${item.title} (${item.hostName})` : item.title}订阅额度卡片`}
                   >
                     <div className="cc-sub-card-head">
                       <div className="cc-sub-card-identity">
-                        <HarnessBadge kind={item.harness as HarnessKind} />
+                        <span className={`cc-sub-sig is-${sig.tone}`} aria-hidden="true">
+                          {sig.glyph}
+                        </span>
                         <div className="cc-sub-card-titles">
                           <div className="cc-sub-card-title-row">
+                            <span className="cc-sub-harness-tag">
+                              {HARNESS_LABELS[item.harness] ?? item.harness}
+                            </span>
                             <strong className="cc-sub-card-name">{item.title}</strong>
-                            {item.hostName ? (
-                              <Badge tone="blue">主机 {item.hostName}</Badge>
-                            ) : (
-                              <Badge tone="default">跨主机共享订阅渠道</Badge>
-                            )}
-                            <Badge
-                              tone={
-                                item.planSource === 'user_configured'
-                                  ? 'blue'
-                                  : item.planSource === 'unconfigured'
-                                    ? 'amber'
-                                    : 'default'
-                              }
-                            >
-                              {PLAN_SOURCE_LABELS[item.planSource]}
-                            </Badge>
-                            {item.providerNote && <Badge tone="default">{item.providerNote}</Badge>}
-                            {item.resetCreditsAvailable !== null &&
-                              item.resetCreditsAvailable > 0 && (
-                                <Badge tone="purple">重置卡 {item.resetCreditsAvailable} 张</Badge>
-                              )}
-                            {item.valueTrack && item.valueTrack.roiMultiplier !== null && (
-                              <Badge tone="green">月费回本 {item.valueTrack.roiMultiplier}×</Badge>
+                            {sig.tone !== 'ok' && (
+                              <span className={`cc-sub-status-word is-${sig.tone}`}>{sig.label}</span>
                             )}
                             {!hasMultiPools && singlePool.bindingNote && (
-                              <Badge tone={singlePool.status === 'exhausted' ? 'red' : 'amber'}>
+                              <span
+                                className={`cc-sub-status-word ${singlePool.status === 'exhausted' ? 'is-alert' : 'is-warn'}`}
+                              >
                                 {singlePool.bindingNote}
-                              </Badge>
+                              </span>
                             )}
                             {liveHarness && (
-                              <Badge tone="green">
+                              <span className="cc-sub-status-word is-ok mono">
                                 <ZapIcon size={10} /> 实时 {formatTpsNumber(liveHarness.tps)} tok/s
-                              </Badge>
+                              </span>
                             )}
                           </div>
                           <div className="cc-sub-card-meta mono">
-                            {item.accountEmail && <span>{item.accountEmail}</span>}
-                            {item.valueTrack &&
-                              item.valueTrack.monthlyPlanFeeUsd !== null &&
-                              item.valueTrack.weeklyEquivalentUsd > 0 && (
-                                <span>
-                                  按周折算月产出 {fmtUsd(item.valueTrack.projectedMonthlyEquivalentUsd)}
-                                </span>
-                              )}
+                            <span>{item.hostName ? `主机 ${item.hostName}` : '跨主机共享订阅渠道'}</span>
+                            <span>· {PLAN_SOURCE_LABELS[item.planSource]}</span>
+                            {item.accountEmail && <span>· {item.accountEmail}</span>}
                             {hasMultiPools ? (
-                              <span>含 {pools.length} 个独立计费模型池</span>
+                              <span>· 含 {pools.length} 个独立计费模型池</span>
                             ) : (
                               <>
                                 {singlePool.window5h.supported && (
-                                  <span>5h 口径：{SOURCE_LABELS[singlePool.window5h.source]}</span>
+                                  <span>· 5h 口径：{SOURCE_LABELS[singlePool.window5h.source]}</span>
                                 )}
                                 {!singlePool.window5h.supported &&
                                   singlePool.windowWeekly.supported && (
                                     <span>
-                                      周口径：{SOURCE_LABELS[singlePool.windowWeekly.source]}
+                                      · 周口径：{SOURCE_LABELS[singlePool.windowWeekly.source]}
                                     </span>
                                   )}
                               </>
                             )}
+                            {item.resetCreditsAvailable !== null &&
+                              item.resetCreditsAvailable > 0 && (
+                                <span>· 重置卡 {item.resetCreditsAvailable} 张</span>
+                              )}
+                            {item.valueTrack && item.valueTrack.roiMultiplier !== null && (
+                              <span>· 月费回本 {item.valueTrack.roiMultiplier}×</span>
+                            )}
+                            {item.valueTrack &&
+                              item.valueTrack.monthlyPlanFeeUsd !== null &&
+                              item.valueTrack.weeklyEquivalentUsd > 0 && (
+                                <span>
+                                  · 按周折算月产出 {fmtUsd(item.valueTrack.projectedMonthlyEquivalentUsd)}
+                                </span>
+                              )}
                           </div>
+                          {noteSummary && (
+                            <div className="cc-sub-diag-row">
+                              <span>{noteSummary.headline}</span>
+                              {noteSummary.rawDiagnostic && (
+                                <details className="cc-sub-diag-details" data-visual-diagnostic="1">
+                                  <summary>诊断详情</summary>
+                                  <pre className="cc-sub-diag-raw mono">
+                                    {noteSummary.rawDiagnostic}
+                                  </pre>
+                                </details>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1384,185 +1606,236 @@ export function SubscriptionQuotaDashboard({
                           }))}
                         />
                         {item.planId === 'custom' && !isEditingCustom && (
-                          <Button
+                          <button
                             type="button"
-                            size="sm"
+                            className="cc-sub-act-btn"
                             disabled={savingScopeKey !== null}
                             onClick={() => void handleSelectPlan(item, 'custom')}
                           >
                             <SlidersIcon size={12} />
                             <span>调预算</span>
-                          </Button>
+                          </button>
                         )}
-                      </div>
-                    </div>
-
-                    {/* Plan-Level USD Valuation Strip (shows per-pool 5h/weekly/monthly plan USD value & remaining USD) */}
-                    {renderPlanValuationBanner(item, pools, hasMultiPools)}
-
-                    {/* Inline Custom 5h / Weekly Budget Editor */}
-                    {isEditingCustom && (
-                      <div
-                        ref={customEditorRef}
-                        data-escape-trap="true"
-                        className="cc-sub-custom-editor"
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          if (e.key === 'Enter') {
-                            if (e.target instanceof HTMLButtonElement) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handleSaveCustomBudget(item);
+                        <button
+                          type="button"
+                          className="cc-sub-act-btn"
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedKeys((prev) => ({ ...prev, [item.key]: !isExpanded }))
                           }
-                        }}
-                      >
-                        <label className="cc-sub-custom-field">
-                          <span>5h 窗口预算 ($ USD 等价，留空表示无 5h 限制)</span>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            className="cc-input mono"
-                            placeholder="如 90"
-                            disabled={isSaving}
-                            aria-invalid={Boolean(customInlineError) || undefined}
-                            value={custom5hUsdInput}
-                            onChange={(e) => {
-                              setCustom5hUsdInput(e.target.value);
-                              if (customInlineError) setCustomInlineError(null);
-                            }}
-                          />
-                        </label>
-                        <label className="cc-sub-custom-field">
-                          <span>7天周额度预算 ($ USD 等价)</span>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            className="cc-input mono"
-                            placeholder="如 625"
-                            disabled={isSaving}
-                            aria-invalid={Boolean(customInlineError) || undefined}
-                            value={customWeeklyUsdInput}
-                            onChange={(e) => {
-                              setCustomWeeklyUsdInput(e.target.value);
-                              if (customInlineError) setCustomInlineError(null);
-                            }}
-                          />
-                        </label>
-                        <div className="cc-sub-custom-actions">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={isSaving}
-                            onClick={closeCustomEditorAndRestoreFocus}
-                          >
-                            取消
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            disabled={savingScopeKey !== null && !isSaving}
-                            loading={isSaving}
-                            onClick={() => void handleSaveCustomBudget(item)}
-                          >
-                            保存自定义额度
-                          </Button>
-                        </div>
-                        {customInlineError && (
-                          <div className="cc-sub-custom-error" role="alert">
-                            {customInlineError}
-                          </div>
-                        )}
+                        >
+                          {isExpanded ? '收起明细' : '分池明细'}
+                        </button>
                       </div>
-                    )}
-
-                    {/* Independent Multi-Pool Layout OR Single-Pool Dual Gauges */}
-                    {hasMultiPools ? (
-                      <div className="cc-sub-pools-stack">
-                        {pools.map((pool) => renderPoolSection(pool))}
-                      </div>
-                    ) : (
-                      <>
-                        <div className="cc-sub-gauges-grid">
-                          {renderWindowGaugePanel('5h 窗口额度', singlePool.window5h, '5h')}
-                          {renderWindowGaugePanel('7天周额度', singlePool.windowWeekly, 'weekly')}
-                        </div>
-                        {renderPoolValueStrip(singlePool.window5h, singlePool.windowWeekly)}
-                        {item.subPools.length > 0 && (
-                          <div className="cc-sub-pools-strip">
-                            {item.subPools.map((pool) => (
-                              <div key={pool.key} className="cc-sub-pool-chip mono">
-                                <span className="cc-sub-pool-name">{pool.label}</span>
-                                {pool.fiveHourUsedPct !== null && (
-                                  <span className="cc-sub-pool-val">
-                                    5h 余 {calcRemainingPctSafe(pool.fiveHourUsedPct)}%
-                                  </span>
-                                )}
-                                {pool.weeklyUsedPct !== null && (
-                                  <span className="cc-sub-pool-val">
-                                    周余 {calcRemainingPctSafe(pool.weeklyUsedPct)}%
-                                  </span>
-                                )}
-                                {typeof pool.equivalentCostUsd7d === 'number' &&
-                                  pool.equivalentCostUsd7d > 0 && (
-                                    <span className="cc-sub-pool-val">
-                                      {fmtUsd(pool.equivalentCostUsd7d)} ({pool.sharePct7d ?? 0}%)
-                                    </span>
-                                  )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    )}
-
-                    {/* Card-Level TPS & Latency Summary (single-pool cards also render model chips here) */}
-                    <div className="cc-sub-tps-strip">
-                      <div className="cc-sub-tps-summary mono">
-                        <span className="cc-sub-tps-label">
-                          <ZapIcon size={12} /> 托管流式吞吐与延迟
-                        </span>
-                        <span>
-                          解码均速{' '}
-                          <strong>
-                            {item.tpsAndLatency.avgDecodeTps !== null
-                              ? `${formatTpsNumber(item.tpsAndLatency.avgDecodeTps)} tok/s`
-                              : '—'}
-                          </strong>
-                        </span>
-                        <span>
-                          峰值{' '}
-                          <strong>
-                            {item.tpsAndLatency.peakDecodeTps !== null
-                              ? `${formatTpsNumber(item.tpsAndLatency.peakDecodeTps)} tok/s`
-                              : '—'}
-                          </strong>
-                        </span>
-                        <span>
-                          均 TTFT <strong>{fmtTtft(item.tpsAndLatency.avgTtftMs)}</strong>
-                        </span>
-                        {item.tpsAndLatency.sampledTurns > 0 && (
-                          <span>样本 {item.tpsAndLatency.sampledTurns} 轮</span>
-                        )}
-                      </div>
-                      {!hasMultiPools && renderModelChips(item.tpsAndLatency.byModel)}
                     </div>
+
+                    {/* Compact Inline Mini-Meters when Collapsed */}
+                    {!isExpanded && (
+                      <div className="cc-sub-row-meters">
+                        {[rowMeterA, rowMeterB].filter(Boolean).map((m) => {
+                          const g = m!.gauge;
+                          const rem = g.remainingPercent;
+                          const isA = g.status === 'exhausted' || rem === 0;
+                          const isW = !isA && (g.status === 'warning' || (rem !== null && rem <= 20));
+                          const cd = formatQuotaCountdown(g.resetAt, nowMs);
+                          return (
+                            <div key={m!.label} className="cc-sub-mini-gauge">
+                              <div className="cc-sub-mini-head mono">
+                                <span>
+                                  {m!.label}{' '}
+                                  {isA ? '已耗尽' : rem !== null ? `余 ${rem}%` : '待统计'}
+                                </span>
+                                <span>
+                                  {cd ? (cd === '即将重置' ? '即将重置' : `${cd} 后重置`) : '等待激活'}
+                                </span>
+                              </div>
+                              <div className="cc-sub-progress-track">
+                                <div
+                                  className={`cc-sub-progress-fill ${isA ? 'is-alert' : isW ? 'is-warn' : ''}`}
+                                  style={{
+                                    width: `${isA ? 0 : Math.min(100, Math.max(rem ?? 0, rem && rem > 0 ? 2 : 0))}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Expanded Multi-Pool Breakdown, Valuation & Custom Budget Editor */}
+                    {isExpanded && (
+                      <div className="cc-sub-expanded-body">
+                        {renderPlanValuationBanner(item, pools, hasMultiPools)}
+
+                        {isEditingCustom && (
+                          <div
+                            ref={customEditorRef}
+                            data-escape-trap="true"
+                            className="cc-sub-custom-editor"
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                              if (e.key === 'Enter') {
+                                if (e.target instanceof HTMLButtonElement) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void handleSaveCustomBudget(item);
+                              }
+                            }}
+                          >
+                            <label className="cc-sub-custom-field">
+                              <span>5h 窗口预算 ($ USD 等价，留空表示无 5h 限制)</span>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                className="cc-input mono"
+                                placeholder="如 90"
+                                disabled={isSaving}
+                                aria-invalid={Boolean(customInlineError) || undefined}
+                                value={custom5hUsdInput}
+                                onChange={(e) => {
+                                  setCustom5hUsdInput(e.target.value);
+                                  if (customInlineError) setCustomInlineError(null);
+                                }}
+                              />
+                            </label>
+                            <label className="cc-sub-custom-field">
+                              <span>7天周额度预算 ($ USD 等价)</span>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                className="cc-input mono"
+                                placeholder="如 625"
+                                disabled={isSaving}
+                                aria-invalid={Boolean(customInlineError) || undefined}
+                                value={customWeeklyUsdInput}
+                                onChange={(e) => {
+                                  setCustomWeeklyUsdInput(e.target.value);
+                                  if (customInlineError) setCustomInlineError(null);
+                                }}
+                              />
+                            </label>
+                            <div className="cc-sub-custom-actions">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={isSaving}
+                                onClick={closeCustomEditorAndRestoreFocus}
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                disabled={savingScopeKey !== null && !isSaving}
+                                loading={isSaving}
+                                onClick={() => void handleSaveCustomBudget(item)}
+                              >
+                                保存自定义额度
+                              </Button>
+                            </div>
+                            {customInlineError && (
+                              <div className="cc-sub-custom-error" role="alert">
+                                {customInlineError}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {hasMultiPools ? (
+                          <div className="cc-sub-pools-stack">
+                            {pools.map((pool) => renderPoolSection(pool))}
+                          </div>
+                        ) : (
+                          <>
+                            <div className="cc-sub-gauges-grid">
+                              {renderWindowGaugePanel('5h 窗口额度', singlePool.window5h, '5h')}
+                              {renderWindowGaugePanel('7天周额度', singlePool.windowWeekly, 'weekly')}
+                            </div>
+                            {renderPoolValueStrip(singlePool.window5h, singlePool.windowWeekly)}
+                            {item.subPools.length > 0 && (
+                              <div className="cc-sub-pools-strip">
+                                {item.subPools.map((pool) => (
+                                  <div key={pool.key} className="cc-sub-pool-chip mono">
+                                    <span className="cc-sub-pool-name">{pool.label}</span>
+                                    {pool.fiveHourUsedPct !== null && (
+                                      <span>5h 余 {calcRemainingPctSafe(pool.fiveHourUsedPct)}%</span>
+                                    )}
+                                    {pool.weeklyUsedPct !== null && (
+                                      <span>周余 {calcRemainingPctSafe(pool.weeklyUsedPct)}%</span>
+                                    )}
+                                    {typeof pool.equivalentCostUsd7d === 'number' &&
+                                      pool.equivalentCostUsd7d > 0 && (
+                                        <span>
+                                          {fmtUsd(pool.equivalentCostUsd7d)} ({pool.sharePct7d ?? 0}%)
+                                        </span>
+                                      )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        <div className="cc-sub-tps-strip">
+                          <div className="cc-sub-tps-summary mono">
+                            <span className="cc-sub-tps-label">
+                              <ZapIcon size={12} /> 托管流式吞吐与延迟
+                            </span>
+                            <span>
+                              解码均速{' '}
+                              <strong>
+                                {item.tpsAndLatency.avgDecodeTps !== null
+                                  ? `${formatTpsNumber(item.tpsAndLatency.avgDecodeTps)} tok/s`
+                                  : '—'}
+                              </strong>
+                            </span>
+                            <span>
+                              峰值{' '}
+                              <strong>
+                                {item.tpsAndLatency.peakDecodeTps !== null
+                                  ? `${formatTpsNumber(item.tpsAndLatency.peakDecodeTps)} tok/s`
+                                  : '—'}
+                              </strong>
+                            </span>
+                            <span>
+                              均 TTFT <strong>{fmtTtft(item.tpsAndLatency.avgTtftMs)}</strong>
+                            </span>
+                            {item.tpsAndLatency.sampledTurns > 0 && (
+                              <span>样本 {item.tpsAndLatency.sampledTurns} 轮</span>
+                            )}
+                          </div>
+                          {!hasMultiPools && renderModelChips(item.tpsAndLatency.byModel)}
+                        </div>
+                      </div>
+                    )}
                   </section>
                 );
               })}
+
+              {remainingItemsCount > 0 && (
+                <div className="cc-sub-pager">
+                  <button
+                    type="button"
+                    className="cc-sub-act-btn"
+                    onClick={() => setVisibleCount((c) => c + DEFAULT_PAGE_SIZE)}
+                  >
+                    显示更多（剩余 {remainingItemsCount} 项）
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
           {/* Collapsible Researched Platform Quota Rules Reference */}
-          <details className="cc-card cc-sub-rules-details">
+          <details className="cc-sub-rules-details">
             <summary className="cc-sub-rules-summary">
               <span>订阅额度分池口径与多机核算说明（Antigravity · Factory Droid · Codex · Claude）</span>
-              <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                展开 / 收起
-              </span>
+              <span className="cc-sub-rules-toggle-lbl mono">展开 / 收起</span>
             </summary>
             <div className="cc-sub-rules-grid">
               <div className="cc-sub-rule-item">

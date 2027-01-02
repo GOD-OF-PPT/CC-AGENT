@@ -1,0 +1,806 @@
+/* Design Language v0.5 A/B Candidate Stylesheet for Workflow Library (`团队与流水线库` · Batch 3.3).
+ * No important overrides, zero raw hex literals, strict 11.5/12/14/16/20px font scale,
+ * border nesting depth <= 2, max 1 Primary CTA, H9/H16/H17/H18/H19/H21/H22 compliant,
+ * and >= 44px mobile touch targets. */
+
+.cc-wfl-root {
+  container-type: inline-size;
+  container-name: wfl-canvas;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-1);
+}
+
+/* ── Shared Slice 0 Header & Controls ── */
+.cc-wfl-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.cc-wfl-heading {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.cc-wfl-title {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-1);
+}
+
+.cc-wfl-top-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-wfl-root .v3-segmented {
+  border: 0;
+  border-radius: var(--radius-strip);
+  background: var(--well);
+  padding: 3px;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-width: 100%;
+}
+
+.cc-wfl-root .v3-segmented button {
+  border: 0;
+  border-radius: var(--radius-control);
+  font-size: var(--fs-meta);
+  min-height: var(--hit-sm);
+  padding: 0 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-wfl-root .v3-segmented button.active {
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: none;
+  font-weight: 600;
+}
+
+.cc-wfl-root .cc-badge,
+.cc-wfl-root .cc-harness-badge {
+  border: 0;
+  font-size: var(--fs-num);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-wfl-root .cc-state-panel {
+  border: 0;
+  border-radius: var(--radius-row);
+  background: var(--well);
+}
+
+/* ── Subtab Bar ── */
+.cc-wfl-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: 10px 14px;
+  border-radius: var(--radius-row);
+  background: var(--well);
+  min-width: 0;
+}
+
+.cc-wfl-subtabs {
+  background: var(--surface);
+}
+
+.cc-wfl-subbar-meta {
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Quiet Surface Panel (Depth <= 2) ── */
+.cc-wfl-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: 14px 16px;
+  border-radius: var(--radius-row);
+  background: var(--well);
+  min-width: 0;
+}
+
+.cc-wfl-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-wfl-panel-title-wrap {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cc-wfl-panel-title {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.cc-wfl-panel-sub {
+  margin: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+.cc-wfl-panel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ── Borderless Disclosure (H9 / H18) ── */
+.cc-wfl-details {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.cc-wfl-details-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 0;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.cc-wfl-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.cc-wfl-details-summary:hover {
+  color: var(--text-1);
+}
+
+/* ── Plan A: Paginated Top Team Pills & 2-Col Role Grid ── */
+.cc-wfl-a-team-tabs {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-a-team-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-wfl-team-pill {
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  min-height: var(--hit-sm);
+  padding: 4px 10px;
+  cursor: pointer;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  transition: background-color 110ms ease;
+}
+
+.cc-wfl-team-pill:hover {
+  color: var(--text-1);
+}
+
+.cc-wfl-team-pill.active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.cc-wfl-a-role-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+/* ── Shared Role Card (Flat Surface, Zero Nested Borders) ── */
+.cc-wfl-role-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-strip);
+  background: var(--surface);
+  border-left: 3px solid transparent;
+  min-width: 0;
+}
+
+.cc-wfl-role-card.is-warn {
+  border-left-color: var(--signal-ask);
+}
+
+.cc-wfl-role-card.is-error {
+  border-left-color: var(--signal-alert);
+}
+
+.cc-wfl-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-role-id {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.cc-wfl-role-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+.cc-wfl-role-perm {
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  padding: 4px 10px;
+  border-radius: var(--radius-control);
+  background: var(--well);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-wfl-role-picker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-fake-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 34px;
+  border-radius: var(--radius-control);
+  background: var(--well);
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+  min-width: 0;
+}
+
+.cc-wfl-fake-select-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cc-wfl-fake-select-kicker {
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-wfl-role-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--signal-ask) 12%, var(--well));
+  font-size: var(--fs-meta);
+  color: var(--text-1);
+  min-width: 0;
+}
+
+.cc-wfl-fb-strip {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-wfl-fb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-num);
+  color: var(--text-3);
+}
+
+.cc-wfl-fb-empty {
+  font-size: var(--fs-num);
+  color: var(--text-3);
+}
+
+.cc-wfl-fb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-wfl-fb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--well);
+  font-size: var(--fs-num);
+  color: var(--text-2);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cc-wfl-fb-text {
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+/* ── Plan A: Paginated Flat Workflow Catalog ── */
+.cc-wfl-a-catalog {
+  display: grid;
+  min-width: 0;
+}
+
+.cc-wfl-a-cat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-wfl-a-cat-row:first-child {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.cc-wfl-a-cat-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.cc-wfl-a-cat-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-wfl-a-cat-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.cc-wfl-a-cat-desc {
+  margin: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-wfl-a-cat-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ── Plan B: Master-Detail Library Studio ── */
+.cc-wfl-b-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.cc-wfl-b-rail {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-row);
+  background: var(--well);
+  min-width: 0;
+}
+
+.cc-wfl-b-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 4px;
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-wfl-b-rail-list {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cc-wfl-b-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-left: 3px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  padding: 8px 10px;
+  display: grid;
+  gap: 3px;
+  cursor: pointer;
+  color: var(--text-1);
+  transition: background-color 110ms ease;
+  min-width: 0;
+}
+
+.cc-wfl-b-item:hover {
+  background: var(--surface);
+}
+
+.cc-wfl-b-item.is-selected {
+  background: var(--surface);
+  border-left-color: var(--accent);
+}
+
+.cc-wfl-b-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-b-item-title {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cc-wfl-b-item-tag {
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cc-wfl-b-item-sub {
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Plan B Right Canvas: Role Stream / Workflow Inspector / Step Builder */
+.cc-wfl-b-role-list {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cc-wfl-step-preview-list {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-step-preview-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px 12px;
+  border-radius: var(--radius-strip);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.cc-wfl-step-num {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-control);
+  background: var(--well);
+  font-family: var(--mono);
+  font-size: var(--fs-num);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.cc-wfl-step-preview-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cc-wfl-step-preview-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-wfl-step-preview-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.cc-wfl-step-preview-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: var(--fs-num);
+  color: var(--text-3);
+}
+
+/* Builder Step Editor Strip */
+.cc-wfl-builder-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+.cc-wfl-builder-step {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-strip);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.cc-wfl-builder-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-builder-step-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.cc-wfl-builder-step-title .cc-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cc-wfl-builder-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-wfl-prompt-vars {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cc-wfl-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: var(--fs-num);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Container-Aware Breakpoints ── */
+@container wfl-canvas (min-width: 760px) {
+  .cc-wfl-role-picker-row {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) minmax(0, 0.7fr);
+  }
+
+  .cc-wfl-builder-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  }
+}
+
+@container wfl-canvas (min-width: 860px) {
+  .cc-wfl-a-role-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container wfl-canvas (max-width: 899px) {
+  .cc-wfl-b-canvas {
+    order: -1;
+  }
+}
+
+@container wfl-canvas (min-width: 900px) {
+  .cc-wfl-b-split {
+    grid-template-columns: 316px minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .cc-wfl-b-rail {
+    position: sticky;
+    top: 4px;
+    max-height: min(640px, calc(100dvh - 180px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+/* ── Mobile Touch & Narrow Viewport Adaptation (<= 640px) ── */
+@media (max-width: 640px) {
+  .cc-wfl-subbar,
+  .cc-wfl-panel {
+    padding: 12px;
+  }
+
+  .cc-wfl-root .v3-segmented {
+    width: 100%;
+  }
+
+  .cc-wfl-root .v3-segmented button {
+    height: auto;
+    min-height: var(--hit-touch);
+  }
+
+  .cc-wfl-root .v3-segmented button::before {
+    content: '';
+    display: inline-block;
+    width: 0;
+    height: var(--hit-touch);
+    flex-shrink: 0;
+  }
+
+  .cc-wfl-root .cc-btn,
+  .cc-wfl-team-pill,
+  .cc-wfl-b-item,
+  .cc-wfl-details-summary {
+    min-height: var(--hit-touch);
+  }
+
+  .cc-wfl-root .cc-mini-btn {
+    min-width: var(--hit-touch);
+    min-height: var(--hit-touch);
+    height: auto;
+    padding-inline: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cc-wfl-root .cc-mini-btn::before {
+    content: '';
+    display: inline-block;
+    width: 0;
+    height: var(--hit-touch);
+    flex-shrink: 0;
+  }
+
+  .cc-wfl-root .cc-input {
+    min-height: var(--hit-touch);
+    height: var(--hit-touch);
+    font-size: var(--fs-title);
+  }
+
+  .cc-wfl-root .cc-studio-select.is-input,
+  .cc-wfl-root .cc-studio-select.is-inline {
+    height: var(--hit-touch);
+    min-height: var(--hit-touch);
+    min-width: var(--hit-touch);
+    padding: 10px 12px;
+    line-height: 22px;
+  }
+
+  .cc-wfl-team-pill {
+    max-width: 100%;
+  }
+
+  .cc-wfl-panel-actions,
+  .cc-wfl-a-cat-actions {
+    width: 100%;
+  }
+
+  .cc-wfl-panel-actions .cc-btn,
+  .cc-wfl-a-cat-actions .cc-btn {
+    flex: 1 1 auto;
+  }
+
+  .cc-wfl-fb-text {
+    max-width: 180px;
+  }
+}

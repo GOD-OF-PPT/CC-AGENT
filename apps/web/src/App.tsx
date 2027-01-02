@@ -27,6 +27,7 @@ import { AutomationsUsagePage } from './features/automations/AutomationsUsagePag
 import { FeedbackFloatingButton } from './features/feedback/FeedbackFloatingButton';
 import { FeedbackModal } from './features/feedback/FeedbackModal';
 import { SubscriptionQuotaDashboard } from './features/quotas/SubscriptionQuotaDashboard';
+import './features/quotas/quotas-dashboard.css';
 import { UsageAnalyticsPage } from './features/usage/UsageAnalyticsPage';
 import { LoginPage } from './features/auth/LoginPage';
 import { JumpPaletteModal, type JumpPaletteMode } from './features/modals/JumpPaletteModal';
@@ -633,6 +634,7 @@ export function App() {
     SecondaryModalView | '__close__' | null
   >(null);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
+  const secondaryTabsRef = useRef<HTMLDivElement | null>(null);
   const secondaryCardRef = useRef<HTMLDivElement | null>(null);
   const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
   const takeoverCardRef = useRef<HTMLDivElement | null>(null);
@@ -3640,18 +3642,46 @@ export function App() {
             if (e.target === e.currentTarget) requestCloseSecondaryView();
           }}
         >
-          <div ref={secondaryCardRef} className="v3-modal-card xl">
-            <div className="v3-modal-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 0%', minWidth: 0, overflowX: 'auto' }}>
+          <div ref={secondaryCardRef} className="v3-modal-card xl cc-sec-modal-card">
+            <div className="v3-modal-head cc-sec-modal-head">
+              <div className="cc-sec-tabs-scroll">
                 {secondaryView === 'automations' ||
                 secondaryView === 'workflows' ||
                 secondaryView === 'subscriptions' ||
                 secondaryView === 'usage' ? (
-                  <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
+                  <div
+                    ref={secondaryTabsRef}
+                    className="v3-segmented cc-secondary-tabs cc-sec-tabs"
+                    role="tablist"
+                    aria-label="工作台视图"
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+                      const buttons = secondaryTabsRef.current
+                        ? Array.from(
+                            secondaryTabsRef.current.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+                          )
+                        : [];
+                      if (buttons.length === 0) return;
+                      const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+                      if (idx < 0) return;
+                      e.preventDefault();
+                      const nextIdx =
+                        e.key === 'Home'
+                          ? 0
+                          : e.key === 'End'
+                            ? buttons.length - 1
+                            : (idx + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) %
+                              buttons.length;
+                      buttons[nextIdx]?.focus();
+                      buttons[nextIdx]?.click();
+                    }}
+                  >
                     <button
                       type="button"
                       role="tab"
                       aria-selected={secondaryView === 'automations'}
+                      tabIndex={secondaryView === 'automations' ? 0 : -1}
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => {
                         setAutomationsInitialTab('schedules');
@@ -3664,6 +3694,7 @@ export function App() {
                       type="button"
                       role="tab"
                       aria-selected={secondaryView === 'workflows'}
+                      tabIndex={secondaryView === 'workflows' ? 0 : -1}
                       className={secondaryView === 'workflows' ? 'active' : ''}
                       onClick={() => requestSecondaryView('workflows')}
                     >
@@ -3673,6 +3704,7 @@ export function App() {
                       type="button"
                       role="tab"
                       aria-selected={secondaryView === 'subscriptions'}
+                      tabIndex={secondaryView === 'subscriptions' ? 0 : -1}
                       className={secondaryView === 'subscriptions' ? 'active' : ''}
                       onClick={() => requestSecondaryView('subscriptions')}
                     >
@@ -3682,6 +3714,7 @@ export function App() {
                       type="button"
                       role="tab"
                       aria-selected={secondaryView === 'usage'}
+                      tabIndex={secondaryView === 'usage' ? 0 : -1}
                       className={secondaryView === 'usage' ? 'active' : ''}
                       onClick={() => requestSecondaryView('usage')}
                     >
@@ -3689,7 +3722,7 @@ export function App() {
                     </button>
                   </div>
                 ) : (
-                  <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                  <strong className="cc-sec-modal-title">
                     {secondaryView === 'diff'
                       ? '完整 Diff 审查与 PR'
                       : secondaryView === 'plan'
@@ -3700,7 +3733,7 @@ export function App() {
               </div>
               <button
                 type="button"
-                className="v3-modal-close-btn"
+                className="v3-modal-close-btn cc-sec-close-btn"
                 title="关闭 (Esc)"
                 aria-label="关闭"
                 disabled={secondaryBusy}
@@ -3732,6 +3765,7 @@ export function App() {
                 />
               ) : secondaryView === 'subscriptions' ? (
                 <SubscriptionQuotaDashboard
+                  embedded
                   hosts={hosts}
                   quotas={quotas}
                   modelChannels={modelChannels}

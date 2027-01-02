@@ -1,0 +1,72 @@
+/* Fixture-only framing for the Secondary Views Modal & Subscription Quota Dashboard
+ * so full-height screenshots, 744px constrained containers, and selector-free DOM audits
+ * run deterministically without viewport clip artifacts. */
+
+.quotas-fixture-stage {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.quotas-fixture-stage > .v3-modal-backdrop {
+  position: static;
+  inset: auto;
+  min-height: 100vh;
+  width: 100%;
+  box-sizing: border-box;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.quotas-fixture-stage > .v3-modal-backdrop > .v3-modal-card.xl {
+  max-height: none;
+  min-height: 640px;
+  overflow: visible;
+  width: 100%;
+}
+
+.quotas-fixture-stage .v3-secondary-modal-body {
+  overflow-y: visible;
+}
+
+.quotas-fixture-stage.is-constrained {
+  max-width: 744px;
+  margin-inline: auto;
+}
+
+.quotas-fixture-stage.is-constrained > .v3-modal-backdrop {
+  padding: 12px;
+}
+
+.quotas-fixture-stage.is-constrained > .v3-modal-backdrop > .v3-modal-card.xl {
+  max-width: 100%;
+}
+
+.quotas-popover-stage {
+  min-height: 520px;
+  padding: 20px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.quotas-popover-anchor-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-row);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-1);
+  font-size: var(--fs-body);
+}
+
+@media (max-width: 860px) {
+  .quotas-fixture-stage > .v3-modal-backdrop > .v3-modal-card.xl {
+    min-height: calc(100vh - 16px);
+  }
+}

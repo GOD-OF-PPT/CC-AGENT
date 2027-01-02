@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { createPortal } from 'react-dom';
 import { hasActiveConfirmArm } from '../../components/ui/ConfirmArm';
 import { CheckIcon, CloseIcon, CopyIcon, InfoIcon, RefreshIcon } from '../../components/ui/icons';
-import { Badge } from '../../components/ui/primitives';
 import {
   acquireModelSheetBodyLock,
   attachBackdropTouchLock,
@@ -14,6 +13,7 @@ import { useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import type { ResolvedQuotaDisplay } from '../../lib/quotaDisplay';
+import './quotas-dashboard.css';
 
 const POPOVER_HIGHER_OVERLAY_SELECTOR =
   '.v3-confirm-modal-backdrop, .v3-takeover-backdrop, .v3-approval-sheet-backdrop, .cc-feedback-backdrop, .cc-feedback-lightbox, .cc-lightbox-backdrop, .v3-jump-backdrop, .v3-shortcuts-backdrop';
@@ -370,13 +370,15 @@ export function CodexQuotaInfoButton({
       role="dialog"
       aria-modal={isMobile ? 'true' : undefined}
       aria-label="Codex 订阅与额度详情"
-      className={`v4-quota-info-popover ${isMobile ? 'is-mobile-sheet' : ''}`}
+      className={`v4-quota-info-popover cc-qpop ${isMobile ? 'is-mobile-sheet' : ''}`}
       style={isMobile ? undefined : (posStyle ?? unmeasuredDesktopStyle)}
     >
       <div className="v4-quota-info-head">
         <div className="v4-quota-info-title-group">
-          <InfoIcon size={14} />
-          <strong>Codex 订阅与额度详情</strong>
+          <span className="cc-qpop-title-line">
+            <InfoIcon size={14} />
+            <strong>Codex 订阅与额度详情</strong>
+          </span>
           {hostName && <span className="v4-quota-info-host mono">{hostName}</span>}
         </div>
         <button
@@ -407,7 +409,7 @@ export function CodexQuotaInfoButton({
           <section className="v4-quota-info-section">
             <div className="v4-quota-info-sec-head">
               <span className="v4-quota-info-sec-title">自定义通道（Custom Provider）</span>
-              <Badge tone="default">{meta.customProvider.id}</Badge>
+              <span className="cc-qpop-id-code mono">{meta.customProvider.id}</span>
             </div>
             <div className="v4-quota-info-kv-list">
               {meta.customProvider.baseUrlHost && (
@@ -423,7 +425,7 @@ export function CodexQuotaInfoButton({
                 </div>
               )}
             </div>
-            <div className="v4-quota-info-muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+            <div className="cc-qpop-note">
               当前 Codex 对话与配额由自定义网关实时响应头透传，OpenAI 官方 /wham/usage 无法查询该通道的订阅邮箱与重置卡。
             </div>
           </section>
@@ -456,17 +458,14 @@ export function CodexQuotaInfoButton({
                         {emailCopy.state === 'ok' ? (
                           <CheckIcon size={11} />
                         ) : emailCopy.state === 'fail' ? (
-                          <span style={{ fontSize: 10, color: 'var(--red)' }}>!</span>
+                          <span className="cc-sub-status-word is-alert">!</span>
                         ) : (
                           <CopyIcon size={11} />
                         )}
                       </button>
                       <span
-                        className="v4-quota-info-copy-status"
+                        className={`v4-quota-info-copy-status${emailCopy.state === 'fail' ? ' is-fail' : ''}`}
                         aria-live="polite"
-                        style={{
-                          color: emailCopy.state === 'fail' ? 'var(--red)' : 'var(--green)',
-                        }}
                       >
                         {emailCopy.state === 'ok'
                           ? '已复制'
@@ -512,14 +511,9 @@ export function CodexQuotaInfoButton({
                 <div className="v4-quota-info-kv">
                   <span className="v4-quota-info-k">订阅有效期</span>
                   <span
-                    className="v4-quota-info-v mono"
-                    style={
-                      subUrgency === 'expired'
-                        ? { color: 'var(--red)' }
-                        : subUrgency === 'soon'
-                          ? { color: 'var(--amber)' }
-                          : undefined
-                    }
+                    className={`v4-quota-info-v mono${
+                      subUrgency === 'expired' ? ' is-alert' : subUrgency === 'soon' ? ' is-warn' : ''
+                    }`}
                   >
                     {meta.subscriptionActiveStart ? `${formatShortDate(meta.subscriptionActiveStart)} – ` : '至 '}
                     {meta.subscriptionActiveUntil ? formatShortDate(meta.subscriptionActiveUntil) : '—'}
@@ -553,18 +547,22 @@ export function CodexQuotaInfoButton({
           <div className="v4-quota-info-sec-head">
             <span className="v4-quota-info-sec-title">重置卡（Reset Credits）</span>
             {isCustomProvider ? (
-              <Badge tone="default">自定义通道不适用</Badge>
+              <span className="cc-sub-status-word is-soft">自定义通道不适用</span>
             ) : meta.resetCredits !== null ? (
-              <Badge tone={meta.resetCredits.availableCount > 0 ? 'green' : 'default'}>
+              <span
+                className={`cc-sub-status-word ${
+                  meta.resetCredits.availableCount > 0 ? 'is-ok' : 'is-soft'
+                }`}
+              >
                 可用 {meta.resetCredits.availableCount} 张
-              </Badge>
+              </span>
             ) : (
-              <Badge tone="default">未采集</Badge>
+              <span className="cc-sub-status-word is-soft">未采集</span>
             )}
           </div>
 
           {isCustomProvider ? (
-            <div className="v4-quota-info-muted" style={{ fontSize: 12 }}>
+            <div className="cc-qpop-note">
               仅原生 ChatGPT 订阅直连支持查询重置卡；当前主机使用自定义网关通道，已跳过官方账号覆盖。
             </div>
           ) : meta.resetCredits === null ? (
@@ -581,17 +579,17 @@ export function CodexQuotaInfoButton({
                 <div key={card.id} className="v4-quota-reset-card-item">
                   <div className="v4-quota-reset-card-top">
                     <strong>{card.title}</strong>
-                    <Badge
-                      tone={
+                    <span
+                      className={`cc-sub-status-word ${
                         card.status === 'available'
-                          ? 'green'
+                          ? 'is-ok'
                           : card.status === 'redeeming'
-                            ? 'amber'
-                            : 'default'
-                      }
+                            ? 'is-warn'
+                            : 'is-soft'
+                      }`}
                     >
                       {card.statusLabel}
-                    </Badge>
+                    </span>
                   </div>
                   {card.description && (
                     <div className="v4-quota-reset-card-desc">{card.description}</div>
@@ -600,14 +598,13 @@ export function CodexQuotaInfoButton({
                     const cardUrgency = getExpiryUrgency(card.expiresAt);
                     return (
                       <div
-                        className="v4-quota-reset-card-dates mono"
-                        style={
+                        className={`v4-quota-reset-card-dates mono${
                           cardUrgency === 'expired'
-                            ? { color: 'var(--red)' }
+                            ? ' is-alert'
                             : cardUrgency === 'soon'
-                              ? { color: 'var(--amber)' }
-                              : undefined
-                        }
+                              ? ' is-warn'
+                              : ''
+                        }`}
                       >
                         {[
                           card.grantedAt ? `发放：${formatShortDate(card.grantedAt)}` : '',
@@ -624,7 +621,7 @@ export function CodexQuotaInfoButton({
               ))}
             </div>
           ) : (
-            <div className="v4-quota-info-muted" style={{ fontSize: 12 }}>
+            <div className="cc-qpop-note">
               {meta.resetCredits.availableCount > 0
                 ? `当前可用 ${meta.resetCredits.availableCount} 张重置卡（暂无明细条目）。`
                 : '当前账户暂无可用重置卡。'}
@@ -681,9 +678,7 @@ export function CodexQuotaInfoButton({
               {meta.spendControlReached === true && (
                 <div className="v4-quota-info-kv">
                   <span className="v4-quota-info-k">消费上限</span>
-                  <span className="v4-quota-info-v" style={{ color: 'var(--red)' }}>
-                    已触及消费控制上限
-                  </span>
+                  <span className="v4-quota-info-v is-alert">已触及消费控制上限</span>
                 </div>
               )}
 
@@ -715,15 +710,8 @@ export function CodexQuotaInfoButton({
 
       {(refreshError || refreshStatus) && (
         <div
-          className="v4-quota-info-inline-status"
+          className={`v4-quota-info-inline-status${refreshError ? ' is-error' : ''}`}
           role={refreshError ? 'alert' : 'status'}
-          style={{
-            padding: '6px 12px',
-            fontSize: 11.5,
-            color: refreshError ? 'var(--red)' : 'var(--dim)',
-            borderTop: '1px solid var(--hair)',
-            background: refreshError ? 'var(--redwash)' : 'var(--well)',
-          }}
         >
           {refreshError || refreshStatus}
         </div>
@@ -738,8 +726,7 @@ export function CodexQuotaInfoButton({
         {onRefresh && (
           <button
             type="button"
-            className="cc-mini-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            className="cc-qpop-refresh-btn"
             disabled={isBusy}
             onClick={async () => {
               setLocalRefreshing(true);
