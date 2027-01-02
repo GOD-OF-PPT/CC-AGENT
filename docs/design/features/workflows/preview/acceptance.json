@@ -1,0 +1,398 @@
+{
+  "comparison": {
+    "beforeSourceSHA": "6e372ea44d218d281f3a8457f09f4f3f2760b7d6",
+    "capture": "Chromium 1255",
+    "simulatedApi": true
+  },
+  "states": {
+    "expanded-before": {
+      "captures": 456,
+      "overflow": 1248,
+      "siblingCollision": 0,
+      "verticalImbalance": 0,
+      "verticalTextCrush": 0,
+      "density": 270,
+      "contrast": 0,
+      "smallTouch": 3096,
+      "tooltipXor": 0,
+      "interactionLoss": 0,
+      "totalFailures": 4614,
+      "passed": false,
+      "compared": 0,
+      "partialStatesFilterUsed": false,
+      "states": [
+        "secondary-automations-stress",
+        "secondary-workflows-stress",
+        "secondary-subscriptions-stress",
+        "secondary-usage-stress",
+        "workflow-refreshing",
+        "workflow-orchestrator-stress",
+        "workflow-templates-stress",
+        "workflow-launch-inset",
+        "workflow-launch-ready",
+        "workflow-launch-empty",
+        "workflow-launch-loading",
+        "workflow-launch-error",
+        "workflow-launch-offline",
+        "workflow-launch-disabled",
+        "workflow-launch-stress",
+        "workflow-runs-ready",
+        "workflow-runs-stress",
+        "workflow-library-ready",
+        "workflow-library-stress"
+      ]
+    },
+    "workflow-s5": {
+      "captures": 456,
+      "overflow": 0,
+      "siblingCollision": 0,
+      "verticalImbalance": 0,
+      "verticalTextCrush": 0,
+      "density": 0,
+      "contrast": 0,
+      "smallTouch": 0,
+      "tooltipXor": 0,
+      "interactionLoss": 0,
+      "totalFailures": 0,
+      "passed": true,
+      "compared": 456,
+      "partialStatesFilterUsed": false,
+      "states": [
+        "secondary-automations-stress",
+        "secondary-workflows-stress",
+        "secondary-subscriptions-stress",
+        "secondary-usage-stress",
+        "workflow-refreshing",
+        "workflow-orchestrator-stress",
+        "workflow-templates-stress",
+        "workflow-launch-inset",
+        "workflow-launch-ready",
+        "workflow-launch-empty",
+        "workflow-launch-loading",
+        "workflow-launch-error",
+        "workflow-launch-offline",
+        "workflow-launch-disabled",
+        "workflow-launch-stress",
+        "workflow-runs-ready",
+        "workflow-runs-stress",
+        "workflow-library-ready",
+        "workflow-library-stress"
+      ]
+    },
+    "feedback-before": {
+      "captures": 360,
+      "overflow": 0,
+      "siblingCollision": 0,
+      "verticalImbalance": 0,
+      "verticalTextCrush": 0,
+      "density": 0,
+      "contrast": 0,
+      "smallTouch": 0,
+      "tooltipXor": 0,
+      "interactionLoss": 0,
+      "totalFailures": 0,
+      "passed": true,
+      "compared": 0,
+      "partialStatesFilterUsed": false,
+      "states": [
+        "empty",
+        "ready",
+        "stress-submit",
+        "submitting",
+        "offline",
+        "recoverable",
+        "queued",
+        "fab",
+        "fab-empty",
+        "fab-running",
+        "fab-unread",
+        "history-empty",
+        "history-loading",
+        "history-error",
+        "stress-history"
+      ]
+    },
+    "feedback-s5": {
+      "captures": 360,
+      "overflow": 0,
+      "siblingCollision": 0,
+      "verticalImbalance": 0,
+      "verticalTextCrush": 0,
+      "density": 0,
+      "contrast": 0,
+      "smallTouch": 0,
+      "tooltipXor": 0,
+      "interactionLoss": 0,
+      "totalFailures": 0,
+      "passed": true,
+      "compared": 360,
+      "partialStatesFilterUsed": false,
+      "states": [
+        "empty",
+        "ready",
+        "stress-submit",
+        "submitting",
+        "offline",
+        "recoverable",
+        "queued",
+        "fab",
+        "fab-empty",
+        "fab-running",
+        "fab-unread",
+        "history-empty",
+        "history-loading",
+        "history-error",
+        "stress-history"
+      ]
+    }
+  },
+  "candidateProof": {
+    "images": [
+      "0625248dbb8a859df867c0ec8574bc5a0c10a95a1bcf0a94f033cb27a1352f6f",
+      "7c7082191f274d25e9c84b7b52026fcde659db90032edf6bdab3ba1c438d3737",
+      "7270d13e857760fb4e8ab390a4ab75b345cf07aa05f25fc30021de7b92d1ced5",
+      "35867bdce3158d690badc24d51eaf24fb46516a8d809afeeb628287fc9b5b503",
+      "3c4698a391952b70eaa610e4889b9604f3c9c551173117f4739183b5715d5211",
+      "49ced158904098bffcb9b632f4048aa406115c55f10ffc5f14c0290965afaae1"
+    ],
+    "sha256": "b8421eeee4a919a234e1af123a1e1ff78e076289c7f84dd8be23389fd1dfa3b4",
+    "totals": {
+      "feedback-a": {
+        "frames": 240,
+        "horizontalOverflowCount": 0,
+        "verticalTextCrushCount": 0,
+        "densityViolationsCount": 0,
+        "smallTouchTargetsCount": 0
+      },
+      "feedback-b": {
+        "frames": 240,
+        "horizontalOverflowCount": 0,
+        "verticalTextCrushCount": 0,
+        "densityViolationsCount": 0,
+        "smallTouchTargetsCount": 0
+      },
+      "workflow-a": {
+        "frames": 264,
+        "horizontalOverflowCount": 348,
+        "verticalTextCrushCount": 144,
+        "densityViolationsCount": 318,
+        "smallTouchTargetsCount": 1728
+      },
+      "workflow-b": {
+        "frames": 264,
+        "horizontalOverflowCount": 348,
+        "verticalTextCrushCount": 336,
+        "densityViolationsCount": 318,
+        "smallTouchTargetsCount": 1728
+      }
+    }
+  },
+  "constrained": [
+    {
+      "id": "workflow-launch-disabled",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-disabled",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-disabled",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-disabled",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-stress",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-stress",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-stress",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-launch-stress",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-runs-stress",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-runs-stress",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-runs-stress",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-runs-stress",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-templates-stress",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-templates-stress",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-templates-stress",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-templates-stress",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-library-stress",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 0
+    },
+    {
+      "id": "workflow-library-stress",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 0
+    },
+    {
+      "id": "workflow-library-stress",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 0
+    },
+    {
+      "id": "workflow-library-stress",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 0
+    },
+    {
+      "id": "workflow-orchestrator-stress",
+      "width": 320,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-orchestrator-stress",
+      "width": 375,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-orchestrator-stress",
+      "width": 640,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    },
+    {
+      "id": "workflow-orchestrator-stress",
+      "width": 760,
+      "extra": 0,
+      "failures": [],
+      "disclosures": 1
+    }
+  ],
+  "screenshots": [
+    {
+      "name": "workflow-1280.png",
+      "width": 1280,
+      "height": 800,
+      "sha256": "b7419b3b20e1a89e3e9bb39e6795255219f928fb7c138674765fe61ae49217e2"
+    },
+    {
+      "name": "feedback-1280.png",
+      "width": 1280,
+      "height": 800,
+      "sha256": "9ca1493e9643c3635cd7a750f29c11136e758d873964caf46c89a8a62bbd8581"
+    },
+    {
+      "name": "workflow-320.png",
+      "width": 320,
+      "height": 568,
+      "sha256": "4438bfd689d1fdde5fb9d5acd2099ca481744f7780e1d702fb7b623d1f150cc8"
+    },
+    {
+      "name": "feedback-320.png",
+      "width": 320,
+      "height": 568,
+      "sha256": "06706157f7802ed2b3db3b25fcf46f80a864ae7df3ce851e14c9227910b9fcdd"
+    },
+    {
+      "name": "workflow-375.png",
+      "width": 375,
+      "height": 812,
+      "sha256": "02b0bb838492158077d3e782dc297bfa3503fb04710084753debdf853e2c45eb"
+    },
+    {
+      "name": "history-375.png",
+      "width": 375,
+      "height": 812,
+      "sha256": "718d8d6fe6853650eca0ed0e60286abbc3ca4afa461c0cd2d8cccf66f18a254a"
+    }
+  ]
+}

@@ -68,6 +68,7 @@ import {
   type QueueSyncRecord,
 } from './features/workbench/composer/QueueTray';
 import { useWorkspaceFocusCycle } from './lib/useWorkspaceFocusCycle';
+import { SecondaryTabs } from './components/ui/SecondaryTabs';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
   ApiError,
@@ -3647,47 +3648,13 @@ export function App() {
                 secondaryView === 'workflows' ||
                 secondaryView === 'subscriptions' ||
                 secondaryView === 'usage' ? (
-                  <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={secondaryView === 'automations'}
-                      className={secondaryView === 'automations' ? 'active' : ''}
-                      onClick={() => {
-                        setAutomationsInitialTab('schedules');
-                        requestSecondaryView('automations');
-                      }}
-                    >
-                      定时自动化
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={secondaryView === 'workflows'}
-                      className={secondaryView === 'workflows' ? 'active' : ''}
-                      onClick={() => requestSecondaryView('workflows')}
-                    >
-                      工作流
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={secondaryView === 'subscriptions'}
-                      className={secondaryView === 'subscriptions' ? 'active' : ''}
-                      onClick={() => requestSecondaryView('subscriptions')}
-                    >
-                      订阅额度
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={secondaryView === 'usage'}
-                      className={secondaryView === 'usage' ? 'active' : ''}
-                      onClick={() => requestSecondaryView('usage')}
-                    >
-                      用量统计
-                    </button>
-                  </div>
+                  <SecondaryTabs
+                    active={secondaryView}
+                    onSelect={(view) => {
+                      if (view === 'automations') setAutomationsInitialTab('schedules');
+                      requestSecondaryView(view);
+                    }}
+                  />
                 ) : (
                   <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
                     {secondaryView === 'diff'

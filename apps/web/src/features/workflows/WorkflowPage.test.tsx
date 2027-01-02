@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { stressWorkflowItems, stressWorkflowRuns } from '../../dev/fixtures/workflows/workflowFixtureData';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
@@ -221,6 +222,95 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
   afterEach(() => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it('keeps live runs reachable and preserves their order across disclosure, IME and filters', async () => {
+    const paused = { ...stressWorkflowRuns[29]!, status: 'paused' as const, taskTitle: '最后一条待复核' };
+    const past = stressWorkflowRuns.slice(0, 29).map(run => ({ ...run, status: 'completed' as const }));
+    vi.mocked(workflowsApi.listRuns).mockResolvedValue({ items: [...past, paused] });
+    const onOpenTask = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const rows = () => container.querySelectorAll('.cc-wf-run-card');
+    const click = async (el: HTMLElement) => act(async () => { el.click(); });
+    try {
+      await act(async () => {
+        root.render(<WorkflowPage projects={[MOCK_PROJECT]} hosts={[MOCK_HOST]}
+          modelCatalogs={MOCK_CATALOGS} onOpenTask={onOpenTask} />);
+      });
+      const tabs = container.querySelectorAll<HTMLButtonElement>('.cc-wf-top-actions [role="tab"]');
+      const launch = tabs[0]!;
+      launch.focus();
+      const right = async (init: KeyboardEventInit) => act(async () => {
+        launch.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowRight', ...init }));
+      });
+      await right({ isComposing: true });
+      await right({ keyCode: 229 });
+      expect(document.activeElement).toBe(launch);
+      expect(launch.getAttribute('aria-selected')).toBe('true');
+      await right({});
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(rows()).toHaveLength(20);
+      const first = rows()[0]!;
+      expect(first.textContent).toContain(paused.taskTitle);
+      expect(first.textContent).toContain('终止工作流');
+      const details = first.querySelector('details')!;
+      await click(details.querySelector('summary')!);
+      expect(details.open).toBe(true);
+      expect(details.textContent).toContain(paused.id);
+      const expand = container.querySelector<HTMLButtonElement>('.cc-wf-history button[aria-expanded]')!;
+      expect(expand.textContent).toContain('10');
+      await click(expand);
+      expect(rows()).toHaveLength(30);
+      expect(rows()[0]).toBe(first);
+      expect(details.open).toBe(true);
+      const actions = Array.from(first.querySelectorAll('button'));
+      await click(actions.find(button => button.textContent?.includes('查看任务'))!);
+      expect(onOpenTask).toHaveBeenCalledWith(paused.taskId);
+      const filters = container.querySelectorAll<HTMLButtonElement>('[aria-label="筛选执行记录状态"] button');
+      await click(filters[1]!);
+      expect(rows()).toHaveLength(1);
+      await click(filters[0]!);
+      expect(rows()).toHaveLength(20);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('moves focus without silently applying a preset and opens the last template from the library', async () => {
+    vi.mocked(workflowsApi.list).mockResolvedValue({ items: stressWorkflowItems });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const click = async (el: HTMLElement) => act(async () => { el.click(); });
+    try {
+      await act(async () => {
+        root.render(<WorkflowPage projects={[MOCK_PROJECT]} hosts={[MOCK_HOST]}
+          modelCatalogs={MOCK_CATALOGS} onOpenTask={vi.fn()} />);
+      });
+      const scenarios = () => container.querySelectorAll<HTMLButtonElement>('.cc-wf-scenario-grid button');
+      const first = scenarios()[0]!;
+      await act(async () => {
+        first.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      });
+      expect(document.activeElement).toBe(scenarios()[23]);
+      expect(first.getAttribute('aria-selected')).toBe('true');
+      await click(container.querySelectorAll<HTMLButtonElement>('.cc-wf-top-actions [role="tab"]')[2]!);
+      await click(container.querySelectorAll<HTMLButtonElement>('[aria-label="预设库子分区"] button')[1]!);
+      const templates = () => container.querySelectorAll('.cc-wf-lib-row');
+      expect(templates()).toHaveLength(12);
+      const expand = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('展开其余 12 个模板'))!;
+      await click(expand);
+      expect(templates()).toHaveLength(24);
+      const last = templates()[23]!;
+      expect(last.textContent).toContain('复制改编');
+      expect(last.textContent).toContain('编辑');
+      await click(last.querySelector('button')!);
+      expect(scenarios()[23]!.getAttribute('aria-selected')).toBe('true');
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('retargets loop edges by source identity, including duplicate labels and an explicit null limit', async () => {

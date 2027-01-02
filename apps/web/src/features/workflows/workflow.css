@@ -1,0 +1,493 @@
+/* Workflow A. The body can be narrower than the viewport in a secondary modal. */
+.cc-wf-shell {
+  container: workflow / inline-size;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.cc-wf-shell .cc-wf-topbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.cc-wf-topbar .cc-wf-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-4);
+}
+
+.cc-wf-topbar .cc-wf-title {
+  font-size: var(--fs-title);
+  color: var(--text-1);
+}
+
+.cc-wf-guide, .cc-wf-description, .cc-wf-run-details {
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  min-width: 0;
+}
+
+.cc-wf-shell summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  padding-block: var(--space-1);
+  min-height: var(--hit-md);
+  align-content: center;
+}
+
+.cc-wf-heading .cc-wf-guide[open] {
+  flex: 1 0 100%;
+}
+
+.cc-wf-description {
+  margin: 0 0 var(--space-2);
+}
+
+.cc-wf-description p {
+  white-space: pre-wrap;
+  margin: var(--space-2) 0;
+}
+
+.cc-wf-shell .cc-wf-top-actions {
+  justify-content: flex-start;
+}
+
+.cc-wf-shell .cc-wf-top-actions .v3-segmented {
+  margin-inline-end: auto;
+}
+
+.cc-wf-shell .cc-wf-active-strip {
+  grid-template-columns: minmax(0, 1fr);
+  border: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-strip);
+  background: var(--well);
+}
+
+.cc-wf-active-strip .cc-wf-active-strip-meta,
+.cc-wf-active-strip .cc-wf-active-strip-actions,
+.cc-wf-shell .cc-wf-run-actions {
+  min-width: 0;
+  max-width: 100%;
+  flex-shrink: 1;
+}
+
+.cc-wf-active-strip .cc-wf-active-strip-meta {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+}
+
+.cc-wf-active-strip .cc-wf-active-strip-title {
+  max-width: 100%;
+}
+
+.cc-wf-active-strip .cc-wf-active-strip-sub {
+  grid-column: 1 / -1;
+}
+
+.cc-wf-run-meta > span:first-child {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cc-wf-shell .cc-wf-scenario-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  max-block-size: clamp(12rem, 34dvh, 28rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-1);
+}
+
+.cc-wf-scenario-grid > .cc-wf-scenario-card {
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--hit-touch);
+  padding: var(--space-2) var(--space-3);
+  border-color: transparent;
+  border-radius: var(--radius-row);
+  background: transparent;
+  box-shadow: none;
+}
+
+.cc-wf-scenario-grid > .cc-wf-scenario-card.active {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.cc-wf-scenario-card .cc-wf-scenario-head {
+  min-width: 0;
+  justify-content: start;
+}
+
+.cc-wf-scenario-card .cc-wf-scenario-name {
+  font-size: var(--fs-body);
+  color: var(--text-1);
+}
+
+.cc-wf-scenario-card .cc-wf-scenario-meta {
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+}
+
+.cc-wf-launch-stack .cc-wf-steps-grid,
+.cc-wf-shell .cc-wf-team-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cc-wf-shell :is(.cc-wf-step-editor-card, .cc-wf-role-card) {
+  border: 0;
+  box-shadow: none;
+  padding: var(--space-3);
+  border-radius: var(--radius-row);
+  gap: var(--space-2);
+}
+
+.cc-wf-step-editor-card > .cc-wf-exec-picker,
+.cc-wf-role-card > .cc-wf-exec-picker {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+
+.cc-wf-shell .cc-wf-history,
+.cc-wf-shell .cc-wf-run-list,
+.cc-wf-shell .cc-wf-library-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-wf-history .cc-wf-run-list,
+.cc-wf-shell .cc-wf-library-list {
+  max-height: min(68dvh, 52rem);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-inline: var(--space-1);
+}
+
+.cc-wf-run-list > .cc-wf-run-card {
+  grid-template-columns: minmax(0, 1fr);
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+  background: transparent;
+  gap: var(--space-1);
+  padding: var(--space-2) 0;
+}
+
+.cc-wf-run-card .cc-wf-run-title-wrap {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--space-1) var(--space-2);
+  flex: 1 1 min(100%, 21rem);
+}
+
+.cc-wf-run-project {
+  grid-column: 1 / -1;
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-wf-run-title-wrap .cc-badge {
+  white-space: normal;
+  max-width: 100%;
+}
+
+.cc-wf-history .cc-wf-run-details summary {
+  min-height: var(--hit-md);
+  line-height: var(--hit-md);
+  padding: 0;
+}
+
+.cc-wf-step-card-top .cc-mini-btn[aria-expanded] {
+  padding-inline: var(--space-3);
+}
+
+.cc-wf-run-card .cc-wf-run-task-title {
+  min-width: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.cc-wf-run-details .cc-wf-run-meta {
+  font-size: var(--fs-meta);
+  padding-block: var(--space-2);
+}
+
+.cc-wf-run-details .cc-wf-run-trace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.cc-wf-run-trace .cc-wf-trace-pill {
+  min-width: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  font-size: var(--fs-meta);
+}
+
+.cc-wf-lib-row .cc-wf-template-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+  align-items: center;
+  font-size: var(--fs-body);
+}
+
+.cc-wf-template-heading > svg {
+  color: var(--accent);
+}
+
+.cc-wf-template-heading > strong {
+  min-width: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.cc-wf-template-heading > span:last-child {
+  font-size: var(--fs-meta);
+  color: var(--text-2);
+}
+
+.cc-wf-library-list .cc-wf-lib-row {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+  padding: var(--space-3) 0;
+}
+
+.cc-wf-shell .v3-segmented[aria-label="选择团队模板"] {
+  max-height: min(42dvh, 21rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cc-wf-shell .cc-wf-launch-stack,
+.cc-wf-shell .cc-wf-active-strip,
+.cc-wf-shell .cc-wf-top-actions,
+.cc-wf-shell .cc-wf-run-head,
+.cc-wf-shell .cc-wf-run-trace-item,
+.cc-wf-shell .cc-wf-lib-row,
+.cc-wf-shell .cc-wf-run-title-wrap,
+.cc-wf-shell .cc-wf-scenario-card,
+.cc-wf-shell .cc-wf-mode-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-wf-shell :is(.cc-card-header, .cc-wf-launch-stack, .cc-wf-lib-row, .cc-wf-top-actions,
+  .cc-wf-step-editor-card, .cc-wf-role-card, .cc-wf-run-title-wrap, .cc-wf-host-context-main) > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-wf-shell :is(.cc-wf-host-context-main, .cc-wf-context-grid) .cc-new-harness-pills {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cc-wf-shell :is(.cc-wf-host-context-main, .cc-wf-context-grid) .cc-new-harness-pill {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+}
+
+.cc-wf-shell :is(.cc-wf-role-card, .cc-wf-step-editor-card, .cc-wf-run-details) :is(.cc-badge, .cc-wf-run-trace-item) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.cc-wf-shell :is(.cc-btn, .cc-mini-btn) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: var(--hit-sm);
+}
+
+.cc-wf-shell :is(.cc-wf-step-alert, .cc-wf-blocker-hint) {
+  color: var(--text-1);
+}
+
+@container workflow (max-width: 760px) {
+  .cc-wf-top-actions > .v3-segmented {
+    flex: 1 0 100%;
+  }
+
+  .cc-wf-shell :is(.cc-wf-run-head, .cc-wf-active-strip-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .cc-wf-shell .cc-wf-mode-switch {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cc-wf-shell .cc-card {
+    padding: var(--space-3);
+  }
+
+  .cc-wf-shell .cc-wf-scenario-grid > .cc-wf-scenario-card {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+
+  .cc-wf-shell .cc-wf-scenario-head {
+    justify-content: space-between;
+  }
+
+  .cc-wf-shell summary {
+    min-height: var(--hit-touch);
+  }
+}
+
+@container workflow (max-width: 480px) {
+  .cc-wf-shell .v3-segmented {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .cc-wf-shell .v3-segmented button:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .cc-wf-shell .cc-wf-top-actions > .v3-segmented {
+    grid-template-columns: 1fr 1.2fr 1.1fr;
+  }
+
+  .cc-wf-shell .cc-wf-top-actions > .v3-segmented button[role="tab"] {
+    grid-column: auto;
+    text-wrap: balance;
+    flex-direction: column;
+    justify-content: center;
+    gap: var(--space-1);
+    padding: var(--space-1);
+    font-size: var(--fs-meta);
+  }
+
+  .cc-wf-run-count {
+    display: block;
+    font-size: var(--fs-meta);
+  }
+
+  .cc-wf-library-list .cc-wf-lib-row {
+    gap: var(--space-1);
+    padding-block: var(--space-1);
+  }
+
+  .cc-wf-lib-row .cc-wf-template-heading {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--space-1);
+  }
+
+  .cc-wf-lib-row .cc-wf-description {
+    margin: 0;
+  }
+
+  .cc-wf-template-heading > strong {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .cc-wf-shell .cc-wf-run-actions {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Keep four actions on one line when the panel can fit a label under each icon. */
+@container workflow (min-width: 350px) and (max-width: 480px) {
+  .cc-wf-shell .cc-wf-run-actions {
+    grid-template-columns: repeat(auto-fit, minmax(20%, 1fr));
+  }
+
+  .cc-wf-run-actions .cc-btn {
+    padding-inline: var(--space-1);
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+}
+
+@container workflow (max-width: 760px) {
+  .cc-wf-shell {
+    --secondary-hit-floor: var(--hit-touch);
+  }
+
+  .cc-wf-shell :is(button, .cc-mini-btn, input:not([type='checkbox']), .cc-studio-select) {
+    min-height: var(--hit-touch);
+    min-width: var(--hit-touch);
+  }
+
+  .cc-wf-shell .cc-wf-check-label {
+    min-height: var(--hit-touch);
+    gap: 0;
+  }
+
+  .cc-wf-step-editor-card .cc-wf-step-card-top .cc-mini-btn {
+    flex: none;
+  }
+
+  /* The native input owns the hit area. Its aligned marker stays visually compact. */
+  .cc-wf-check-label input[type="checkbox"] {
+    appearance: none;
+    width: var(--hit-touch);
+    height: var(--hit-touch);
+    flex: none;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .cc-wf-check-label input[type="checkbox"]::before {
+    content: "";
+    display: grid;
+    place-items: center;
+    width: var(--space-4);
+    height: var(--space-4);
+    border: 1px solid var(--dim);
+    border-radius: var(--space-1);
+    color: var(--text-1);
+    font-weight: 700;
+  }
+
+  .cc-wf-check-label input[type="checkbox"]:checked::before {
+    content: "✓";
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+}
+
+@media (pointer: coarse), (max-width: 860px) {
+  .cc-wf-shell {
+    --secondary-hit-floor: var(--hit-touch);
+  }
+
+  .cc-wf-shell :is(button, .cc-mini-btn, .cc-btn, .cc-studio-select, .cc-new-harness-pill) {
+    min-height: var(--hit-touch);
+    min-width: var(--hit-touch);
+  }
+}

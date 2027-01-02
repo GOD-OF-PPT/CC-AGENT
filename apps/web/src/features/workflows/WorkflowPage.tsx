@@ -1,5 +1,7 @@
 import type { HarnessKind, PermissionLevel } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { navigateTabs } from '../../components/ui/SecondaryTabs';
+import './workflow.css';
 import {
   ApiError,
   tasksApi,
@@ -2173,6 +2175,18 @@ function StepFallbackChainEditor({
   );
 }
 
+function TemplateDescription({ description }: { description: string }) {
+  if (description.length <= 45 && !/command_error:|allowedFiles|cc-ckpt-|[A-Z]+_[A-Z]+/.test(description)) {
+    return <p className="cc-wf-description">{description}</p>;
+  }
+  return (
+    <details className="cc-wf-description">
+      <summary>场景说明</summary>
+      <p>{description}</p>
+    </details>
+  );
+}
+
 interface WorkflowPageProps {
   projects: ProjectItem[];
   hosts?: HostItem[];
@@ -2273,6 +2287,7 @@ export function WorkflowPage({
   // Runs view state
   const [runFilter, setRunFilter] = useState<'all' | 'active' | 'completed' | 'ended_error'>('all');
   const [showAllRuns, setShowAllRuns] = useState(false);
+  const [showAllTemplates, setShowAllTemplates] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [resumingRunId, setResumingRunId] = useState<string | null>(null);
 
@@ -4012,9 +4027,29 @@ export function WorkflowPage({
     if (runFilter === 'ended_error') return runs.filter((r) => r.status === 'failed' || r.status === 'cancelled');
     return runs;
   }, [runs, runFilter]);
-  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.filter((run, index) =>
-    index < 20 || ['running', 'queued', 'paused'].includes(run.status),
-  );
+  // Live runs stay reachable even when there are more than 20 of them.
+  const { orderedRuns, previewCount } = useMemo(() => {
+    if (filteredRuns.length <= 20 || runFilter !== 'all') {
+      return { orderedRuns: filteredRuns, previewCount: runFilter === 'active' ? filteredRuns.length : 20 };
+    }
+    const live = new Set(activeRuns);
+    return {
+      orderedRuns: [...activeRuns, ...filteredRuns.filter(run => !live.has(run))],
+      previewCount: Math.max(20, activeRuns.length),
+    };
+  }, [filteredRuns, activeRuns, runFilter]);
+  const remainingRuns = orderedRuns.length - previewCount;
+  const visibleRuns = showAllRuns ? orderedRuns : orderedRuns.slice(0, previewCount);
+  const libraryItems = showAllTemplates ? items : items.slice(0, 12);
+
+  useEffect(() => {
+    const grid = scenarioGridRef.current;
+    const selected = grid?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+    if (!grid || !selected) return;
+    // Reveal a template chosen in the library without scrolling the enclosing modal.
+    const offset = selected.getBoundingClientRect().top - grid.getBoundingClientRect().top;
+    if (offset < 0 || offset + selected.offsetHeight > grid.clientHeight) grid.scrollTop += offset;
+  }, [activeWf?.id, activeView, launchMode]);
 
   return (
     <div className="cc-wf-shell">
@@ -4036,12 +4071,15 @@ export function WorkflowPage({
       <div className="cc-wf-topbar">
         <div className="cc-wf-heading">
           <h1 className="cc-wf-title">多 Agent 工作流与总控编排</h1>
-          <p className="cc-wf-sub">
-            支持全自动按步流水线与 5 角色总控对话编排 · 步骤卡直选模型、推理阶梯与备选降级链 · 启动前额度预检
-          </p>
+          <details className="cc-wf-guide">
+            <summary>协作说明</summary>
+            <p className="cc-wf-sub">
+              流水线按步骤自动执行。总控会话可先沟通再派单。步骤卡支持选择模型、推理强度和降级链，启动前会预检额度。
+            </p>
+          </details>
         </div>
         <div className="cc-wf-top-actions">
-          <div className="v3-segmented" role="tablist" aria-label="工作流分区导航">
+          <div className="v3-segmented" role="tablist" onKeyDown={event => navigateTabs(event, true)} aria-label="工作流分区导航">
             <button
               type="button"
               role="tab"
@@ -4060,10 +4098,7 @@ export function WorkflowPage({
               onClick={() => setActiveView('runs')}
             >
               <ClockIcon size={12} />
-              <span>
-                执行记录 ({activeRuns.length > 0 ? `${activeRuns.length} 运行中 / ` : ''}
-                {runs.length})
-              </span>
+              <span>执行记录<span className="cc-wf-run-count"> ({activeRuns.length > 0 ? `${activeRuns.length} 运行中 / ` : ''}{runs.length})</span></span>
             </button>
             <button
               type="button"
@@ -4180,9 +4215,12 @@ export function WorkflowPage({
       )}
       {hostNeedsMcpUpgrade && targetHost && (
         <Banner tone="amber">
-          宿主机「{targetHost.name}」当前版本（v{targetHost.version}）尚未启用{' '}
-          <code className="mono">mcp.inject</code> 自动注入，升级至 <code className="mono">cc-host v0.4.1+</code>{' '}
-          后所有 CLI（Claude / Codex / Droid / Antigravity）将自动挂载 <code className="mono">cc_agent</code> MCP 编排与只读监督工具。
+          <details>
+            <summary>宿主机需升级至 cc-host v0.4.1+ 才能自动注入 MCP</summary>
+            宿主机「{targetHost.name}」当前版本（v{targetHost.version}）尚未启用{' '}
+            <code className="mono">mcp.inject</code> 自动注入，升级至 <code className="mono">cc-host v0.4.1+</code>{' '}
+            后所有 CLI（Claude / Codex / Droid / Antigravity）将自动挂载 <code className="mono">cc_agent</code> MCP 编排与只读监督工具。
+          </details>
         </Banner>
       )}
 
@@ -4200,11 +4238,14 @@ export function WorkflowPage({
                     {formatWorkflowRunStatusLabel(r)}
                   </Badge>
                   <strong className="cc-wf-active-strip-title">{r.taskTitle || wfName}</strong>
-                  <span className="cc-wf-active-strip-sub">
-                    {wfName} · 步骤 {r.currentStepIndex + 1}
-                    {total > 0 ? `/${total}` : ''}
-                    {r.loopCount > 0 ? ` · 第 ${r.loopCount} 轮修复` : ''}
-                  </span>
+                  <details className="cc-wf-active-strip-sub">
+                    <summary>
+                      步骤 {r.currentStepIndex + 1}{total > 0 ? `/${total}` : ''}
+                      {r.loopCount > 0 ? ` · 第 ${r.loopCount} 轮修复` : ''} · 任务详情
+                    </summary>
+                    {r.taskTitle && <div>{r.taskTitle}</div>}
+                    <div>{wfName}</div>
+                  </details>
                 </div>
                 <div className="cc-wf-active-strip-actions">
                   {reviewAction(r)}
@@ -4212,7 +4253,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant="primary"
+                      variant="default"
                       loading={resumingRunId === r.id}
                       loadingLabel="恢复中…"
                       onClick={() => void handleResumeRun(r.id)}
@@ -4245,6 +4286,7 @@ export function WorkflowPage({
               className="cc-mini-btn"
               onClick={() => {
                 setRunFilter('active');
+                setShowAllRuns(false);
                 setActiveView('runs');
               }}
             >
@@ -4257,7 +4299,7 @@ export function WorkflowPage({
       {/* Initial Loading / Error / Empty States */}
       {initialLoading ? (
         <Card title="正在加载工作流与团队预设…">
-          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>读取场景流水线、执行记录与 5 角色绑定…</div>
+          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>读取场景流水线、执行记录与 5 角色绑定…</div>
         </Card>
       ) : !activeWf && loadFailed ? (
         <StatePanel
@@ -4334,7 +4376,7 @@ export function WorkflowPage({
           )}
 
           {/* Mode Switcher: Pipeline vs Interactive Orchestrator Chat */}
-          <div className="cc-wf-mode-switch" role="tablist" aria-label="选择多 Agent 协作模式">
+          <div className="cc-wf-mode-switch" role="tablist" onKeyDown={navigateTabs} aria-label="选择多 Agent 协作模式">
             <button
               type="button"
               role="tab"
@@ -4527,7 +4569,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant={isRolesDirty ? 'primary' : 'default'}
+                      variant="default"
                       loading={pendingAction === 'save'}
                       loadingLabel="保存中…"
                       disabled={!isRolesDirty || teamBusy || refreshing || Boolean(conflict)}
@@ -4813,7 +4855,7 @@ export function WorkflowPage({
                   <label className="cc-field">
                     <span className="cc-label cc-wf-label-row">
                       <span>首条沟通指令（选填 · 留空则直接进入空白总控会话开聊）</span>
-                      <span className="v3-kbd-only" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <span className="v3-kbd-only" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {formatShortcutForOs('⌘⏎')} 快捷进入
                       </span>
                     </span>
@@ -4913,7 +4955,7 @@ export function WorkflowPage({
               {/* Layer 1: Scenario Pipeline Selector + Quick Team Preset */}
               <Card
             title="1. 选择场景流水线与团队预设"
-            subtitle={activeWf.description || '选择最契合当前研发任务的流水线，并在下方步骤卡中直接微调每一步模型。'}
+            subtitle={activeWf.description ? undefined : '选择流水线，再到步骤卡调整模型。'}
             action={
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <Button
@@ -4937,7 +4979,8 @@ export function WorkflowPage({
               </div>
             }
           >
-            <div ref={scenarioGridRef} className="cc-wf-scenario-grid" role="tablist" aria-label="切换工作流场景模板">
+            {activeWf.description && <TemplateDescription description={activeWf.description} />}
+            <div ref={scenarioGridRef} className="cc-wf-scenario-grid" role="tablist" onKeyDown={navigateTabs} aria-label="切换工作流场景模板">
               {items.map((wf) => {
                 const selected = wf.id === activeWf.id;
                 const wfHasLoop = wf.steps.some((s) => typeof s.loopBackToStep === 'number');
@@ -4949,6 +4992,7 @@ export function WorkflowPage({
                     type="button"
                     role="tab"
                     data-wf-id={wf.id}
+                    title={wf.name}
                     aria-selected={selected}
                     className={`cc-wf-scenario-card${selected ? ' active' : ''}`}
                     onClick={() => selectWorkflowForLaunch(wf.id)}
@@ -5049,7 +5093,7 @@ export function WorkflowPage({
                     <Button
                       type="button"
                       size="sm"
-                      variant="primary"
+                      variant="default"
                       loading={savingStepOrch}
                       loadingLabel="保存中…"
                       disabled={savingStepOrch || syncingStepsToTeam || resettingStepOrch}
@@ -5206,7 +5250,7 @@ export function WorkflowPage({
                 <Button
                   type="button"
                   size="sm"
-                  variant={stepsCustomized ? 'primary' : 'default'}
+                  variant="default"
                   loading={savingStepOrch}
                   loadingLabel="保存中…"
                   disabled={!stepsCustomized || teamBusy || savingStepOrch || syncingStepsToTeam || resettingStepOrch}
@@ -5543,7 +5587,7 @@ export function WorkflowPage({
               <label className="cc-field">
                 <span className="cc-label cc-wf-label-row">
                   <span>任务目标（必填 · 将注入 <code className="mono">{'{{task_goal}}'}</code>）</span>
-                  <span className="v3-kbd-only" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                  <span className="v3-kbd-only" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                     {formatShortcutForOs('⌘⏎')} 快捷启动
                   </span>
                 </span>
@@ -5614,7 +5658,7 @@ export function WorkflowPage({
                   )}
                   <Button
                     type="button"
-                    variant="primary"
+                    variant={onOpenAddProject && (realProjects.length === 0 || emptyLaunchHost) ? 'default' : 'primary'}
                     size="sm"
                     loading={pendingAction === 'launch'}
                     loadingLabel="正在启动…"
@@ -5643,7 +5687,7 @@ export function WorkflowPage({
           title={`工作流执行记录 (${filteredRuns.length})`}
           subtitle="实时追踪步骤推进、审查结论与循环次数；运行中的工作流可随时安全终止。"
           action={
-            <div className="v3-segmented" role="tablist" aria-label="筛选执行记录状态">
+            <div className="v3-segmented" role="tablist" onKeyDown={navigateTabs} aria-label="筛选执行记录状态">
               {(
                 [
                   ['all', `全部 (${runs.length})`],
@@ -5658,7 +5702,7 @@ export function WorkflowPage({
                   role="tab"
                   aria-selected={runFilter === k}
                   className={runFilter === k ? 'active' : ''}
-                  onClick={() => setRunFilter(k)}
+                  onClick={() => { setRunFilter(k); setShowAllRuns(false); }}
                 >
                   {lbl}
                 </button>
@@ -5680,140 +5724,146 @@ export function WorkflowPage({
               onAction={runs.length === 0 ? () => setActiveView('launch') : undefined}
             />
           ) : (
-            <div style={{ display: 'grid', gap: 10 }}>
-              {visibleRuns.map((r) => {
-                const wfName = r.workflowName || items.find((w) => w.id === r.workflowId)?.name || '工作流';
-                const projName = r.projectId ? projects.find((p) => p.id === r.projectId)?.name : null;
-                const totalSteps = r.totalSteps || items.find((w) => w.id === r.workflowId)?.steps.length || 0;
-                const isActiveRun = r.status === 'running' || r.status === 'queued' || r.status === 'paused';
-                const armed = cancelRunConfirm.armedKey === r.id;
-                const stepList = r.steps ?? [];
-                const statusTone =
-                  r.status === 'completed'
-                    ? 'green'
-                    : r.status === 'failed'
-                      ? 'red'
-                      : r.status === 'cancelled' || r.status === 'paused'
-                        ? 'amber'
-                        : 'blue';
-                return (
-                  <div key={r.id} className="cc-wf-run-card">
-                    <div className="cc-wf-run-head">
-                      <div className="cc-wf-run-title-wrap">
-                        <Badge tone={statusTone}>{formatWorkflowRunStatusLabel(r)}</Badge>
-                        <strong className="cc-wf-run-task-title">{r.taskTitle || wfName}</strong>
-                        {projName && <Badge tone="default">{projName}</Badge>}
-                      </div>
-                      <div className="cc-wf-run-actions">
-                        {reviewAction(r)}
-                        {r.status === 'paused' && canRetryRun(r) && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            loading={resumingRunId === r.id}
-                            loadingLabel="恢复中…"
-                            onClick={() => void handleResumeRun(r.id)}
-                          >
-                            <PlayIcon size={11} />
-                            继续运行
-                          </Button>
-                        )}
-                        {isActiveRun && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="danger"
-                            loading={cancellingRunId === r.id}
-                            loadingLabel="终止中…"
-                            onClick={() => cancelRunConfirm.trigger(r.id, () => void handleCancelRun(r.id))}
-                          >
-                            <StopSquareIcon size={11} />
-                            {armed ? '确认终止？' : '终止工作流'}
-                          </Button>
-                        )}
-                        <Button type="button" size="sm" variant="ghost" onClick={() => handleRerunFromHistory(r)}>
-                          套用重跑
-                        </Button>
-                        <Button type="button" size="sm" variant="default" disabled={teamBusy} onClick={() => requestOpenWorkflowTask(r.taskId)}>
-                          查看任务 →
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="cc-wf-run-meta">
-                      <span>{wfName}</span>
-                      <span>
-                        · 步骤 {r.currentStepIndex + 1}
-                        {totalSteps > 0 ? `/${totalSteps}` : ''}
-                      </span>
-                      <span>· 修复循环 {r.loopCount} 次</span>
-                      <span>· 开始 {formatDateTimeShort(r.startedAt)}</span>
-                      <span>· 耗时 {formatDurationShort(r.startedAt, r.endedAt)}</span>
-                      <span className="mono" style={{ color: 'var(--quiet)' }}>
-                        {r.id}
-                      </span>
-                    </div>
-
-                    {stepList.length > 0 && (
-                      <div className="cc-wf-run-trace">
-                        {stepList.map((sr, sIdx) => (
-                          <div key={sr.id} className="cc-wf-run-trace-item">
-                            {sIdx > 0 && <ArrowRightIcon size={10} style={{ color: 'var(--quiet)', flexShrink: 0 }} />}
-                            <span
-                              className={`cc-wf-trace-pill is-${sr.status}`}
-                              title={`${sr.stepName} · ${sr.harness}/${sr.model}${sr.verdict ? ` · ${sr.verdict}` : ''}`}
+            <div className="cc-wf-history">
+              <div className="cc-wf-run-list" role="region" aria-label="执行记录列表">
+                {visibleRuns.map((r) => {
+                  const wfName = r.workflowName || items.find((w) => w.id === r.workflowId)?.name || '工作流';
+                  const projName = r.projectId ? projects.find((p) => p.id === r.projectId)?.name : null;
+                  const totalSteps = r.totalSteps || items.find((w) => w.id === r.workflowId)?.steps.length || 0;
+                  const isActiveRun = r.status === 'running' || r.status === 'queued' || r.status === 'paused';
+                  const armed = cancelRunConfirm.armedKey === r.id;
+                  const stepList = r.steps ?? [];
+                  const statusTone =
+                    r.status === 'completed'
+                      ? 'green'
+                      : r.status === 'failed'
+                        ? 'red'
+                        : r.status === 'cancelled' || r.status === 'paused'
+                          ? 'amber'
+                          : 'blue';
+                  return (
+                    <div key={r.id} className="cc-wf-run-card">
+                      <div className="cc-wf-run-head">
+                        <div className="cc-wf-run-title-wrap">
+                          <Badge tone={statusTone}>{formatWorkflowRunStatusLabel(r)}</Badge>
+                          <strong className="cc-wf-run-task-title" title={r.taskTitle || wfName}>{r.taskTitle || wfName}</strong>
+                          {projName && <span className="cc-wf-run-project">{projName}</span>}
+                        </div>
+                        <div className="cc-wf-run-actions">
+                          {reviewAction(r)}
+                          {r.status === 'paused' && canRetryRun(r) && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="default"
+                              loading={resumingRunId === r.id}
+                              loadingLabel="恢复中…"
+                              onClick={() => void handleResumeRun(r.id)}
                             >
-                              {sr.status === 'completed' ? (
-                                <CheckIcon size={10} />
-                              ) : sr.status === 'failed' || sr.status === 'cancelled' ? (
-                                <CloseIcon size={10} />
-                              ) : (
-                                <span className="cc-wf-trace-dot" />
-                              )}
-                              <span>
-                                {sr.stepName}
-                                {sr.iteration > 1 ? ` #${sr.iteration}` : ''}
-                              </span>
-                              <span className="mono cc-wf-trace-model">{sr.model || sr.harness}</span>
-                              {sr.verdict && (
-                                <span
-                                  className={`cc-wf-verdict-tag ${
-                                    sr.verdict === 'PASS' ? 'is-pass' : 'is-warn'
-                                  }`}
-                                >
-                                  {sr.verdict === 'PASS'
-                                    ? 'PASS'
-                                    : sr.verdict === 'MANUAL_PASS'
-                                      ? '人工放行'
-                                      : sr.verdict === 'EMPTY_OUTPUT'
-                                        ? '无有效输出'
-                                        : sr.verdict === 'ARTIFACT_WRITE_FAILED'
-                                          ? '产物写入失败'
-                                          : sr.verdict === 'QUOTA_EXHAUSTED'
-                                            ? '额度耗尽已暂停'
-                                            : sr.verdict === 'INTERRUPTED'
-                                              ? '中断待恢复'
-                                              : REVIEW_REASONS[sr.verdict] ?? sr.verdict}
-                                </span>
-                              )}
-                            </span>
-                          </div>
-                        ))}
+                              <PlayIcon size={11} />
+                              继续运行
+                            </Button>
+                          )}
+                          {isActiveRun && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="danger"
+                              loading={cancellingRunId === r.id}
+                              loadingLabel="终止中…"
+                              onClick={() => cancelRunConfirm.trigger(r.id, () => void handleCancelRun(r.id))}
+                            >
+                              <StopSquareIcon size={11} />
+                              {armed ? '确认终止？' : '终止工作流'}
+                            </Button>
+                          )}
+                          <Button type="button" size="sm" variant="ghost" onClick={() => handleRerunFromHistory(r)}>
+                            套用重跑
+                          </Button>
+                          <Button type="button" size="sm" variant="default" disabled={teamBusy} onClick={() => requestOpenWorkflowTask(r.taskId)}>
+                            查看任务 →
+                          </Button>
+                        </div>
                       </div>
-                    )}
-                  </div>
-                );
-              })}
 
-              {filteredRuns.length > 20 && (
+                      <details className="cc-wf-run-details">
+                        <summary>
+                          步骤 {r.currentStepIndex + 1}{totalSteps > 0 ? `/${totalSteps}` : ''} · {formatDateTimeShort(r.startedAt)} · 执行详情
+                        </summary>
+                        <div className="cc-wf-run-meta">
+                          <span>{wfName}</span>
+                          {r.taskTitle && <span>{r.taskTitle}</span>}
+                          {projName && <span>项目 · {projName}</span>}
+                          <span>· 修复循环 {r.loopCount} 次</span>
+                          <span>· 开始 {formatDateTimeShort(r.startedAt)}</span>
+                          <span>· 耗时 {formatDurationShort(r.startedAt, r.endedAt)}</span>
+                          <span className="mono" style={{ color: 'var(--quiet)' }}>
+                            {r.id}
+                          </span>
+                        </div>
+
+                        {stepList.length > 0 && (
+                          <div className="cc-wf-run-trace">
+                            {stepList.map((sr, sIdx) => (
+                              <div key={sr.id} className="cc-wf-run-trace-item">
+                                {sIdx > 0 && <ArrowRightIcon size={10} style={{ color: 'var(--quiet)', flexShrink: 0 }} />}
+                                <span
+                                  className={`cc-wf-trace-pill is-${sr.status}`}
+                                  title={`${sr.stepName} · ${sr.harness}/${sr.model}${sr.verdict ? ` · ${sr.verdict}` : ''}`}
+                                >
+                                  {sr.status === 'completed' ? (
+                                    <CheckIcon size={10} />
+                                  ) : sr.status === 'failed' || sr.status === 'cancelled' ? (
+                                    <CloseIcon size={10} />
+                                  ) : (
+                                    <span className="cc-wf-trace-dot" />
+                                  )}
+                                  <span>
+                                    {sr.stepName}
+                                    {sr.iteration > 1 ? ` #${sr.iteration}` : ''}
+                                  </span>
+                                  <span className="mono cc-wf-trace-model">{sr.model || sr.harness}</span>
+                                  {sr.verdict && (
+                                    <span
+                                      className={`cc-wf-verdict-tag ${
+                                        sr.verdict === 'PASS' ? 'is-pass' : 'is-warn'
+                                      }`}
+                                    >
+                                      {sr.verdict === 'PASS'
+                                        ? 'PASS'
+                                        : sr.verdict === 'MANUAL_PASS'
+                                          ? '人工放行'
+                                          : sr.verdict === 'EMPTY_OUTPUT'
+                                            ? '无有效输出'
+                                            : sr.verdict === 'ARTIFACT_WRITE_FAILED'
+                                              ? '产物写入失败'
+                                              : sr.verdict === 'QUOTA_EXHAUSTED'
+                                                ? '额度耗尽已暂停'
+                                                : sr.verdict === 'INTERRUPTED'
+                                                  ? '中断待恢复'
+                                                  : REVIEW_REASONS[sr.verdict] ?? sr.verdict}
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </details>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {remainingRuns > 0 && (
                 <button
                   type="button"
                   className="cc-mini-btn"
                   style={{ justifySelf: 'center', marginTop: 4 }}
                   onClick={() => setShowAllRuns((v) => !v)}
+                  aria-expanded={showAllRuns}
                 >
-                  {showAllRuns ? '仅展示最近 20 条' : `展开其余 ${filteredRuns.length - 20} 条执行记录`}
+                  {showAllRuns ? '收起历史记录' : `展开其余 ${remainingRuns} 条执行记录`}
                 </button>
               )}
             </div>
@@ -5823,7 +5873,7 @@ export function WorkflowPage({
         /* ==================== VIEW 3: TEAM PRESETS & CUSTOM WORKFLOW LIBRARY ==================== */
         <div style={{ display: 'grid', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div className="v3-segmented" role="tablist" aria-label="预设库子分区">
+            <div className="v3-segmented" role="tablist" onKeyDown={navigateTabs} aria-label="预设库子分区">
               <button
                 type="button"
                 role="tab"
@@ -5912,7 +5962,7 @@ export function WorkflowPage({
             >
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12 }}>
                 {(teamTemplates.length > 1 || (roleDraft && teamTemplates.length > 0)) && (
-                  <div className="v3-segmented" role="tablist" aria-label="选择团队模板" style={{ justifySelf: 'start' }}>
+                  <div className="v3-segmented" role="tablist" onKeyDown={navigateTabs} aria-label="选择团队模板" style={{ justifySelf: 'start' }}>
                     {teamTemplates.map((tpl) => {
                       const armed = teamSwitchConfirm.armedKey === tpl.id;
                       return (
@@ -6141,7 +6191,7 @@ export function WorkflowPage({
                           </div>
 
                           {fallbacks.length === 0 ? (
-                            <div style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                               未单独指定，限流时沿用全局等效/兜底模型组
                             </div>
                           ) : (
@@ -6234,7 +6284,7 @@ export function WorkflowPage({
                   <Button
                     type="button"
                     size="sm"
-                    variant="primary"
+                    variant="default"
                     onClick={() => openWorkflowEditorFromTemplate(null, false)}
                   >
                     <PlusIcon size={12} />
@@ -6242,21 +6292,23 @@ export function WorkflowPage({
                   </Button>
                 }
               >
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {items.map((wf) => {
+                <div className="cc-wf-library-list">
+                  {libraryItems.map((wf) => {
                     const armed = deleteWfConfirm.armedKey === wf.id;
                     return (
                       <div key={wf.id} className="cc-wf-lib-row">
                         <div style={{ minWidth: 0, flex: '1 1 260px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <WorkflowIcon size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                            <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{wf.name}</strong>
+                          <div className="cc-wf-template-heading">
+                            <WorkflowIcon size={13} />
+                            <strong>{wf.name}</strong>
                             {wf.isBuiltin ? <Badge tone="purple">内置模板</Badge> : <Badge>自定义</Badge>}
-                            <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>{wf.steps.length} 步</span>
+                            <span>{wf.steps.length} 步</span>
                           </div>
-                          {wf.description && (
-                            <p style={{ margin: '3px 0 0', fontSize: 12, color: 'var(--dim)' }}>{wf.description}</p>
-                          )}
+                          <details className="cc-wf-description">
+                            <summary>场景说明</summary>
+                            <strong>{wf.name}</strong>
+                            {wf.description && <p>{wf.description}</p>}
+                          </details>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <Button
@@ -6311,6 +6363,12 @@ export function WorkflowPage({
                     );
                   })}
                 </div>
+                {items.length > 12 && (
+                  <button type="button" className="cc-mini-btn" aria-expanded={showAllTemplates}
+                    onClick={() => setShowAllTemplates(value => !value)}>
+                    {showAllTemplates ? '收起模板' : `展开其余 ${items.length - 12} 个模板`}
+                  </button>
+                )}
               </Card>
 
               {wfEditorOpen && (

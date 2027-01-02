@@ -1,0 +1,49 @@
+/* The tab row lives in an XL modal, including when the desktop window is split. */
+.v3-modal-card.xl .v3-modal-head:has(.cc-secondary-tabs) {
+  padding: var(--space-2) var(--space-3);
+  gap: var(--space-2);
+  container: secondary-head / inline-size;
+}
+
+.v3-modal-head .v3-segmented.cc-secondary-tabs {
+  width: 100%;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.v3-modal-head .cc-secondary-tabs button {
+  flex: 1 1 auto;
+  min-height: var(--hit-md);
+  font-size: var(--fs-body);
+  color: var(--text-2);
+}
+
+.v3-modal-head .cc-secondary-tabs button.active {
+  color: var(--text-1);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+@container secondary-head (max-width: 508px) {
+  .v3-modal-head .v3-segmented.cc-secondary-tabs {
+    flex-wrap: wrap;
+  }
+
+  .v3-modal-head .cc-secondary-tabs button {
+    flex: 1 1 calc(50% - var(--space-1));
+    white-space: normal;
+    height: auto;
+    font-size: var(--fs-meta);
+  }
+}
+
+@media (max-width: 860px), (pointer: coarse) {
+  .v3-modal-head:has(.cc-secondary-tabs), .v3-secondary-modal-body {
+    --secondary-hit-floor: var(--hit-touch);
+  }
+  .v3-modal-head .cc-secondary-tabs button,
+  .v3-modal-head:has(.cc-secondary-tabs) > .v3-modal-close-btn,
+  .v3-secondary-modal-body :is(.cc-usage-shell, .cc-sub-shell) :is(.v3-segmented button, .cc-studio-select, .cc-usage-dim-tab) {
+    min-height: var(--hit-touch);
+    min-width: var(--hit-touch);
+  }
+}
