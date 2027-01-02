@@ -21188,13 +21188,13 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
 
   .cc-new-harness-pill,
   .cc-new-harness-footer .cc-mini-btn {
-    min-height: 36px !important;
+    min-height: var(--secondary-hit-floor, 36px) !important;
     padding: 0 11px !important;
   }
 
   .cc-studio-select.is-input,
   .cc-studio-select.is-inline:not(.v5-deck-select) {
-    min-height: 40px !important;
+    min-height: var(--secondary-hit-floor, 40px) !important;
   }
 
   /* 44px Apple HIG / Material touch targets across shell, timeline, composer, dock & modals */
@@ -21356,7 +21356,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   .v3-ctx-ring-btn,
   .v3-tps-pill-btn,
   .v3-jump-mode-chip {
-    min-height: 32px !important;
+    min-height: var(--secondary-hit-floor, 32px) !important;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
@@ -26085,7 +26085,7 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   .cc-wf-host-context-bar .cc-new-harness-pill,
   .cc-wf-context-grid .cc-new-harness-pill {
     height: auto !important;
-    min-height: 36px !important;
+    min-height: var(--secondary-hit-floor, 36px) !important;
     flex: 0 1 auto !important;
     min-width: 0;
   }
@@ -30264,23 +30264,23 @@ body.v3-mobile-dock-open .cc-feedback-fab {
   }
 
   .cc-usage-filter-bar .v3-segmented button {
-    min-height: 36px !important;
+    min-height: var(--secondary-hit-floor, 36px) !important;
     height: auto !important;
     padding: 4px 10px !important;
   }
 
   .cc-studio-select.cc-usage-filter-select {
-    min-height: 40px !important;
+    min-height: var(--secondary-hit-floor, 40px) !important;
     height: auto !important;
   }
 
   .cc-mini-btn.cc-usage-date-fix-btn {
-    min-height: 34px !important;
+    min-height: var(--secondary-hit-floor, 34px) !important;
     height: auto !important;
   }
 
   .cc-usage-dim-tab {
-    min-height: 38px !important;
+    min-height: var(--secondary-hit-floor, 38px) !important;
     height: auto !important;
   }
 
